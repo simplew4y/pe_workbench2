@@ -334,6 +334,8 @@ export function createSessionService({
       }
     }
 
+    const headerTime = session.sessionManager?.getHeader?.()?.timestamp;
+    const createdAt = headerTime || (file ? undefined : new Date().toISOString());
     entry = {
       reportDraftSnapshot:researchReview.draftSnapshot,
       artifactSnapshot:researchReview.artifactSnapshot,
@@ -349,8 +351,9 @@ export function createSessionService({
       modelId: session.model?.id || config.modelId,
       indexModel: config.indexModel,
       modelPayload: config.modelPayload,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt,
+      // Reopening a session is read-only. Keep its persisted activity until a new turn.
+      updatedAt: file ? undefined : createdAt,
       unsubscribe: null,
       localRunId: null,
     };
@@ -408,20 +411,23 @@ export function createSessionService({
         id: info.id,
         title: info.name || (info.messageCount ? makeTitle(info.firstMessage) : "新会话") || "未命名会话",
         messageCount: info.messageCount,
+        createdAt: Number.isFinite(info.created.getTime()) ? info.created.toISOString() : undefined,
         updatedAt: info.modified.toISOString(),
       }));
 
     for (const entry of live.values()) {
       if (entry.ctx.id !== ctx.id) continue;
       if (/^\[(计划|跟踪|盯)\]/.test(String(entry.session.sessionName || entry.title || ""))) continue;
+      const index = items.findIndex((candidate) => candidate.id === entry.id);
+      const persisted = items[index];
       const item = {
         id: entry.id,
         title: entry.session.sessionName || entry.title || "新会话",
         messageCount: entry.session.messages.length,
-        updatedAt: entry.updatedAt,
+        createdAt: persisted?.createdAt ?? entry.createdAt,
+        updatedAt: entry.updatedAt ?? persisted?.updatedAt ?? entry.createdAt,
         ...sessionModelSettings(entry),
       };
-      const index = items.findIndex((candidate) => candidate.id === entry.id);
       if (index >= 0) items[index] = item;
       else items.unshift(item);
     }

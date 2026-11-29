@@ -16,7 +16,7 @@ export async function handleSessions({ req, res, url, app, ctx }) {
 
   if (pathname === "/api/sessions" && req.method === "POST") {
     const entry = await sessions.createEntry({ id: crypto.randomUUID(), ctx });
-    return json(res, 201, { id: entry.id, title: entry.title, messageCount: 0, updatedAt: entry.updatedAt, ...sessionModelSettings(entry) });
+    return json(res, 201, { id: entry.id, title: entry.title, messageCount: 0, createdAt: entry.createdAt, updatedAt: entry.updatedAt, ...sessionModelSettings(entry) });
   }
 
   if (pathname === "/api/events" && req.method === "GET") {

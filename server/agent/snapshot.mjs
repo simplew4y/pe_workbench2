@@ -476,6 +476,7 @@ export function serializeSession(entry) {
     type: "snapshot",
     pendingMerges: entry.automated ? [] : pendingMerges(readLedgerSync(entry.ctx.root, entry.id)),
     sessionId: entry.id,
+    createdAt: entry.createdAt,
     title: entry.title,
     messages: snapshotMessages(entry.session, entry.ctx, entry),
     streaming: Boolean(entry.session.isStreaming || entry.postAnswerPending),

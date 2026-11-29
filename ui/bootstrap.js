@@ -185,16 +185,17 @@ function trapFocus(e) {
 /* ---------- real backend ---------- */
 
 function decorateSession(item) {
-  const updated = new Date(item.updatedAt || Date.now());
+  const created = new Date(item.createdAt || item.updatedAt || NaN);
+  if (!Number.isFinite(created.getTime())) return { ...item, group: '更早', time: '' };
   const now = new Date();
-  const sameDay = updated.toDateString() === now.toDateString();
-  const diffDays = (now - updated) / 86400000;
+  const sameDay = created.toDateString() === now.toDateString();
+  const diffDays = (now - created) / 86400000;
   const group = sameDay ? '今天' : diffDays < 7 ? '本周' : '更早';
   const time = sameDay
-    ? `${String(updated.getHours()).padStart(2, '0')}:${String(updated.getMinutes()).padStart(2, '0')}`
+    ? `${String(created.getHours()).padStart(2, '0')}:${String(created.getMinutes()).padStart(2, '0')}`
     : diffDays < 7
-      ? `周${'日一二三四五六'[updated.getDay()]}`
-      : `${updated.getMonth() + 1}/${updated.getDate()}`;
+      ? `周${'日一二三四五六'[created.getDay()]}`
+      : `${created.getMonth() + 1}/${created.getDate()}`;
   return { ...item, group, time };
 }
 
@@ -431,7 +432,7 @@ async function loadSessions({ requestedId = null, historyMode = 'replace' } = {}
 async function createSession({ historyMode = 'push' } = {}) {
   const projectId = state.project.id;
   const created = await api('/api/sessions', { method: 'POST' });
-  const item = decorateSession({ ...created, updatedAt: created.updatedAt || new Date().toISOString() });
+  const item = decorateSession(created);
   if (state.project.id !== projectId) return item;
   state.sessions.unshift(item);
   openSession(item.id, historyMode);
@@ -518,7 +519,7 @@ function handleServerEvent(ev) {
       scheduleSnapshotPoll(800);
       updateSessionItem(ev.sessionId, {
         title: ev.title,
-        updatedAt: new Date().toISOString(),
+        ...(ev.createdAt ? { createdAt: ev.createdAt } : {}),
         ...modelSettingsPatch(ev),
       });
       syncStop();
@@ -599,7 +600,7 @@ function handleServerEvent(ev) {
     case 'session.updated':
       updateSessionItem(ev.id, {
         title: ev.title,
-        updatedAt: ev.updatedAt || new Date().toISOString(),
+        ...(ev.updatedAt ? { updatedAt: ev.updatedAt } : {}),
         ...modelSettingsPatch(ev),
       });
       renderSessions();

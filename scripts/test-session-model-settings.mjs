@@ -49,8 +49,15 @@ try {
   assert.equal((await read(first.id)).model,"deepseek-flash");
   await change(second.id,{model:alt.id});
   assert.equal((await read(second.id)).thinkingLevel,"off");
+  const dates = items => items.map(({id,createdAt,updatedAt}) => ({id,createdAt,updatedAt}));
+  const beforeRestart = dates(await request("/api/sessions"));
+  assert.ok(first.createdAt && second.createdAt);
+  assert.equal(beforeRestart.find(row=>row.id===first.id).createdAt, first.createdAt);
   await app.close();
   await open();
+  assert.deepEqual(dates(await request("/api/sessions")), beforeRestart);
+  assert.equal((await read(first.id)).createdAt, first.createdAt);
+  assert.deepEqual(dates(await request("/api/sessions")), beforeRestart, "opening history preserves both dates and list order");
   assert.equal((await read(first.id)).thinkingLevel,"low","empty session retains its choice after restart");
   assert.equal((await read(second.id)).model,alt.id,"empty session restores its model independently");
   assert.equal((await read(second.id)).thinkingLevel,"off");
