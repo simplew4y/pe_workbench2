@@ -31,6 +31,7 @@ import { validCitations } from '../../lib/contracts/citation.mjs';
 import { markStaleVersions, registerToolResult } from '../../lib/fact-register.mjs';
 import { frameworkForTurn, referencedJudgments, textOfContent, transcriptMessages } from './snapshot.mjs';
 import { locateChatTopics, recentTopicDialogue } from './topic-locator.mjs';
+import { DEEP_RESEARCH_SECTIONS, deepResearchGuidance, resolveDeepResearchTarget } from './deep-research.mjs';
 import { researchIntentHint, resolveResearchIntent } from './research-intent.mjs';
 import { updateTopicsFromFacts } from '../../lib/topic-index.mjs';
 
@@ -53,7 +54,7 @@ function promptWithAttachments(text, attachments) {
 }
 
 export function runWithPostAnswer(entry, text, options = {}, broadcast = () => {}) {
-  const { runId, attachments, thinkingMode, ...promptOptions } = options;
+  const { runId, attachments, thinkingMode, researchMode, researchTarget, ...promptOptions } = options;
   const prompt = promptWithAttachments(text, attachments);
   if (entry.automated) return entry.session.prompt(prompt, promptOptions);
   const previous = entry.postAnswerRun;
@@ -65,7 +66,7 @@ export function runWithPostAnswer(entry, text, options = {}, broadcast = () => {
   const execute = async () => {
     if (turn.queued) activateQueuedTurn(entry, turn.turnId);
     entry.managedChat = true;
-    const active = entry.activeTurn = { ...turn, attachments, thinkingMode, cancelled: false };
+    const active = entry.activeTurn = { ...turn, attachments, thinkingMode, researchMode, researchTarget, cancelled: false };
     broadcast({ type: 'turn.started', turnId: turn.turnId, question: text, startedAt: turn.startedAt });
     let outcome;
     try {
@@ -90,7 +91,8 @@ export function runWithPostAnswer(entry, text, options = {}, broadcast = () => {
       }
       const scenarios = active.workbookScenarios;
       const budget = requestedAnswerLength(text);
-      if ((outcome.status === 'partial' || (asksModelOverview(text) && scenarios?.rebased &&
+      if (scenarios?.callIds?.some(id => !outcome.scenarioToolCallIds?.includes(id)) &&
+          (outcome.status === 'partial' || (asksModelOverview(text) && scenarios?.rebased &&
           missingScenarioResult(outcome.text,scenarios.results))) &&
           !outcome.reviewedReportHash && !outcome.deliveryBundle && !active.calculation && scenarios?.text &&
           (!budget || answerCharCount(outcome.text + scenarios.text) <= budget.chars)) {
@@ -228,6 +230,10 @@ function evidenceCaveat(answer, findings) {
 async function generateAnswer(entry, promptText, options, active) {
   const { turnId, question } = active;
   const timeline = turnTimeline(entry.session);
+  const target = active.researchTarget && resolveDeepResearchTarget(entry, timeline, active.researchTarget);
+  if (active.researchTarget && !target) {
+    return { status: 'failed', text: '', citations: [], reason: '这条复核问题已不可用。请从当前会话中的框架重新发起。' };
+  }
   const previous = timeline.findLast(item => item.kind === 'delivery')?.record;
   const selected = previous?.status === 'completed' ? resolveResearchChoice(question, previous.text) : null;
   const text = selected ?? question;
@@ -241,7 +247,7 @@ async function generateAnswer(entry, promptText, options, active) {
   const firstTurn = !previous && !entry.session.messages.some(message => message.role === 'user');
   const namedWorkbookLookup = firstTurn && /\.xls[xm]\b/i.test(text) &&
     /^.{1,250}的[^、，,。？！?！\n]+(?:是|为)?多少[？?。]?$/u.test(text);
-  if (resolver && !namedWorkbookLookup && !asksHistoricalSource(text)) {
+  if (resolver && !target && !namedWorkbookLookup && !asksHistoricalSource(text)) {
     const priorIntent = timeline.findLast(item => item.kind === 'delivery' && item.record.researchIntent)?.record.researchIntent;
     try {
       const history = transcriptMessages(entry.session, entry.ctx, {beforeTurnId:turnId}).slice(-8)
@@ -262,7 +268,7 @@ async function generateAnswer(entry, promptText, options, active) {
     }
   }
   const intentHint = researchIntentHint(active.intent);
-  if (!active.intent && firstTurn && !asksModelOverview(question)) {
+  if (!target && !active.intent && firstTurn && !asksModelOverview(question)) {
     const clarification = initialWorkbookClarification(question, active.attachments);
     if (clarification) return { status: 'completed', text: clarification, citations: [] };
   }
@@ -272,7 +278,10 @@ async function generateAnswer(entry, promptText, options, active) {
   let evidenceRetryCount = 0;
   let continuationCount = 0;
   const userHistory=entry.session.messages.filter(m=>m.role==='user' && !m.peInternal && !m.customType).map(m=>textOfContent(m.content)).join('\n');
-  const researchTurn=active.intent ? ['direct', 'report'].includes(active.intent.mode) : isResearchQuestion(text,userHistory);
+  const researchTurn = Boolean(target) || (active.intent ? ['direct', 'report'].includes(active.intent.mode) : isResearchQuestion(text,userHistory));
+  const deepSynthesis = active.researchMode === 'deep' && researchTurn && !namedWorkbookLookup && !asksHistoricalSource(text);
+  const deepHint = active.researchMode === 'deep'
+    ? deepResearchGuidance(target, active.startedAt, { synthesis: deepSynthesis }) : '';
   active.queueReviewCorrection=request=>{
     if(active.cancelled || correctionCount || recoveryCount || !researchTurn || active.compactAnswer ||
        active.reviewCorrection || !entry.session.sendCustomMessage)return false;
@@ -299,6 +308,25 @@ async function generateAnswer(entry, promptText, options, active) {
       const { data, chars, record } = beforeSoftCompaction;
       recordLint({ ...data, compaction: { draftChars: chars, deliveredChars: chars, reason: failureReason(reason) } });
       return record;
+    }
+    if (deepSynthesis && !active.cancelled && !safeText && !calculation &&
+        !entry.reportDraftSnapshot?.()?.saveRequested) {
+      const reads = toolCalls.filter(call => ['workbook_query', 'workbook_trace'].includes(call.name));
+      const citations = collectCitationsFromToolCalls(reads);
+      const versions = { ...entry.materialVersions };
+      for (const { materialId, version } of citations) {
+        versions[materialId] = entry.ctx?.store?.getLatestMaterialVersion?.(materialId)?.v ??
+          Math.max(versions[materialId] || 0, version || 0);
+      }
+      const receipt = workbookScenarioDelivery(toolCalls, citations, versions, { includeFormulaContext: false });
+      const notice = '完整分析未完成。以下是本轮可追溯的重算回执。证据解读和投资判断仍待核对。';
+      const body = [notice, receipt.text].join('\n\n');
+      if (receipt.text && (!length || visibleAnswerChars(body) <= length.chars)) {
+        return {
+          status: 'partial', text: body, citations: receipt.citations,
+          scenarioToolCallIds: receipt.callIds, reason: failureReason(reason),
+        };
+      }
     }
     return {
       status: active.cancelled ? 'cancelled' : safeText ? 'partial' : 'failed',
@@ -416,6 +444,7 @@ async function generateAnswer(entry, promptText, options, active) {
   const requiredSections = Array.isArray(options.requiredSections)
     ? options.requiredSections
     : Array.isArray(entry.requiredSections) ? entry.requiredSections :
+      deepSynthesis ? DEEP_RESEARCH_SECTIONS :
       pdfDisclosure?.kind === 'dividends' ? ['品牌定价','渠道','现金转化'].filter(label => text.includes(label) && !disclosureHeadings.includes(label)) : null;
   const injectedLintContext = { ...(entry.answerLintContext || {}), ...(options.answerLintContext || {}) };
   const asksDeviation = injectedLintContext.userAsksDeviation ?? asksDeviationQuestion(active.intent?.request || text);
@@ -443,7 +472,7 @@ async function generateAnswer(entry, promptText, options, active) {
     if (active.cancelled) return interrupted('用户已取消本次回答。');
     // Older fake sessions may omit custom messages: context injection is skipped there.
     if (entry.session.sendCustomMessage) {
-      const content = [intentHint, context.content, argumentHint, priorAnswerHint, lengthHint, calculationHint, disclosureHint, reportPeriodHint, gapsHint, directionHint, summaryHint].filter(Boolean).join('\n\n');
+      const content = [intentHint, deepHint, context.content, argumentHint, priorAnswerHint, lengthHint, calculationHint, disclosureHint, reportPeriodHint, gapsHint, directionHint, summaryHint].filter(Boolean).join('\n\n');
       await entry.session.sendCustomMessage({ customType: 'pe_turn_context', content, display: false, details: { turnId, routes: context.routes } }, { deliverAs: 'nextTurn' });
     }
     if (active.cancelled) return interrupted('用户已取消本次回答。');
@@ -563,7 +592,7 @@ async function generateAnswer(entry, promptText, options, active) {
       const locatorEvidence = candidate => reportedLocatorEvidence(candidate, text, turnCitations, historical, workbookEvidence);
       const sourceReport = locatorEvidence(answer);
       const available = sourceReport.citations;
-      if (researchTurn && !asksHistoricalSource(text) && (asksModelOverview(text) || /驱动|敏感|情景|重算|投资框架|估值构成|估值拆解|估值模型/.test(text)))
+      if (researchTurn && !asksHistoricalSource(text) && (deepSynthesis || asksModelOverview(text) || /驱动|敏感|情景|重算|投资框架|估值构成|估值拆解|估值模型/.test(text)))
         active.workbookScenarios = workbookScenarioDelivery(calls, [...turnCitations,...workbookEvidence], currentVersions,{overview:asksModelOverview(text)});
       const reconciled = new Map();
       const findingsFor = (candidate, checkContext = lintContext) => {
@@ -604,6 +633,13 @@ async function generateAnswer(entry, promptText, options, active) {
             ? {...f,severity:'warning',evidenceStatus:'parser_unresolved',message:'语义复核已完成，自动数值对应仍需补核'} : f));
       };
       const executionGaps = pdfDisclosure ? [] : researchExecutionGaps(text, calls);
+      if (deepSynthesis && !calls.some(call => ['fact_query', 'read', 'workbook_query', 'workbook_trace', 'pdf_read',
+        'web_fetch', 'deepseek_fetch', 'westock_query', 'anysearch_search', 'model_whatif'].includes(call.name))) {
+        executionGaps.push({
+          expected: '按本轮研究问题至少尝试读取一项直接相关的项目资料或公开原始出处',
+          message: '本轮尚未查证研究问题所需的资料。',
+        });
+      }
       if (executionGaps.length && evidenceRetryCount < 1 && !active.cancelled && entry.session.sendCustomMessage) {
         evidenceRetryCount++;
         latestMessage = null;
@@ -779,7 +815,7 @@ async function generateAnswer(entry, promptText, options, active) {
       const facingAnswer = [
         '直接回答用户原问题，交付一份独立、完整的回答，保留已有依据的结论与解释。修订前逐项核对原题和可用回执；对有冲突的复合句，只重建有据的计算步骤，把对应出处放在旁边。删改前提后重新读该段，补上所指指标或撤回其依赖判断，保留独立的口径说明。若用户主动要求复核旧答，请说明改了什么以及依据。出处写在句子里，工作簿坐标采用 [文件名]Sheet!A1。用户要求查证而资料不足的事项，在对应结论后写一句“未核验：缺少的具体资料，因此无法判断什么”。',
         PLAIN_ANSWER_GUIDANCE, asksModelOverview(text)?overviewGuidance:'',
-        intentHint, argumentHint, priorAnswerHint, lengthHint, calculationHint, disclosureHint, reportPeriodHint, gapsHint, directionHint, summaryHint,
+        intentHint, deepHint, argumentHint, priorAnswerHint, lengthHint, calculationHint, disclosureHint, reportPeriodHint, gapsHint, directionHint, summaryHint,
       ].filter(Boolean).join('\n');
       let prompt;
       let customType = 'pe_answer_correct';

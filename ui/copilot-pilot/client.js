@@ -455,7 +455,7 @@ export class CopilotPilotClient {
       });
   }
 
-  async send({ text, attachments = [] } = {}) {
+  async send({ text, attachments = [], researchMode, researchTarget } = {}) {
     const sessionId = state.activeSession;
     if (!sessionId) throw new Error("还没有会话");
     if (this.connectPromise) await this.connectPromise;
@@ -505,6 +505,7 @@ export class CopilotPilotClient {
         forwardedProps: {
           projectId: this.projectId,
           attachments: Array.isArray(attachments) ? attachments : [],
+          researchMode, researchTarget,
         },
       });
     } catch (error) {

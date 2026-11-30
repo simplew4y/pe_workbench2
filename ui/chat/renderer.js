@@ -300,7 +300,7 @@ function messageHTML(m, { openGroups } = {}) {
   } else if (!isUser && m.failure?.detail) body = `<p class="msg-failure">${esc(m.failure.detail)}</p>`;
   const showFramework = !isUser && !cancelled && (!delivered || m.status === 'completed' || m.status === 'partial');
   const framework = showFramework ? renderFrameworkPresentation(m.analysisState, {
-    highlightBudget, turnStartedAt: m.turnStartedAt, asOf: m.finishedAt,
+    highlightBudget, turnId: m.turnId, turnStartedAt: m.turnStartedAt, asOf: m.finishedAt,
     pendingMerge: delivered ? m.analysisStatePendingMerge === true
       : typeof state !== 'undefined' && (state.pendingMerges || []).some(item => item.path === m.analysisStatePath),
   }) : '';

@@ -19,10 +19,40 @@ const upsertMaterial = (material) => runtime.upsertMaterial?.(material);
 const syncStop = () => runtime.syncStop?.();
 const createSession = () => runtime.createSession?.();
 
+let researchTarget;
+let researchPrompt;
+
+function setDeepResearch(enabled, target, question) {
+  $('#deepResearchBtn')?.setAttribute('aria-pressed', String(enabled));
+  researchTarget = enabled ? target : undefined;
+  if (question) {
+    const draft = inputEl.value.trim();
+    const hasPreviousPrompt = researchPrompt && (draft === researchPrompt || draft.startsWith(researchPrompt + '\n\n'));
+    const suffix = hasPreviousPrompt ? draft.slice(researchPrompt.length).trimStart() : draft;
+    inputEl.value = [question, suffix].filter(Boolean).join('\n\n');
+    autosize();
+    syncComposer();
+    inputEl.focus();
+  }
+  researchPrompt = question;
+}
+
+function resetDeepResearch() {
+  if (researchPrompt && inputEl.value.trim() === researchPrompt) {
+    inputEl.value = '';
+    autosize();
+    syncComposer();
+  }
+  setDeepResearch(false);
+}
+
 async function send() {
   if (state.uploading) return;
   const text = inputEl.value.trim();
   const attached = state.pending.slice();
+  const research = $('#deepResearchBtn')?.getAttribute('aria-pressed') === 'true'
+    ? { researchMode: 'deep', researchTarget }
+    : {};
   if (!text && !attached.length) return;
   if (state.agentTransport === 'copilotkit' && !runtime.pilot) {
     toast('CopilotKit 试点未就绪，请检查构建或关闭试点参数');
@@ -56,6 +86,7 @@ async function send() {
   state.messages.push({ role: 'user', pendingDelivery: true, text: text || '看一下这几个文件。', time: nowHM() });
   state.pending = [];
   inputEl.value = '';
+  setDeepResearch(false);
   autosize();
   syncComposer();
   renderAttachments();
@@ -74,7 +105,7 @@ async function send() {
       return;
     }
     try {
-      await runtime.pilot.send({ text: text || '看一下这几个文件。', attachments: paths });
+      await runtime.pilot.send({ text: text || '看一下这几个文件。', attachments: paths, ...research });
     } catch (error) {
       state.streaming = false;
       syncStop();
@@ -92,7 +123,7 @@ async function send() {
   try {
     await api(`/api/sessions/${sessionId}/messages`, {
       method: 'POST',
-      body: { text, attachments: paths },
+      body: { text, attachments: paths, ...research },
     });
   } catch (error) {
     state.streaming = false;
@@ -297,5 +328,5 @@ function addFiles(fileList) {
 
 export {
   send, uploadPending, updateChipProgress, autosize, renderAttachments,
-  syncReferenceButton, syncComposer, addFiles,
+  syncReferenceButton, syncComposer, addFiles, setDeepResearch, resetDeepResearch,
 };

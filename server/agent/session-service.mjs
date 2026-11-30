@@ -30,6 +30,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { recoverInterruptedTurns, cancelActiveTurn, turnTimeline } from "./turn-delivery.mjs";
+import { blockDeepResearchWrite } from "./deep-research.mjs";
 import { runWithPostAnswer } from "./post-answer.mjs";
 import { createFrameworkEditTool } from "./framework-edit.mjs";
 import { PiAgUiAdapter } from "../../lib/agent-protocol/pi-ag-ui-adapter.mjs";
@@ -308,6 +309,8 @@ export function createSessionService({
     }
 
     session.agent.beforeToolCall = async ({ toolCall, args }) => {
+      const deepResearchBlock = entry?.activeTurn?.researchMode === 'deep' && blockDeepResearchWrite(toolCall.name);
+      if (deepResearchBlock) return deepResearchBlock;
       const outside = blockOutsideProject(ctx, toolCall.name, args);
       if (outside) return outside;
       return blockOutsideWriteRoots(ctx, toolCall.name, args, writeRoots) ??

@@ -254,6 +254,7 @@ svg{display:block}
 .thinking-mode input:checked + span{background:var(--surface-2);color:var(--ink-2);font-weight:600}
 .thinking-mode input:focus-visible + span{outline:2px solid currentColor}
 .attach:hover{background:rgba(17,17,17,.05);color:var(--ink-2)}
+.research-toggle[aria-pressed="true"]{color:var(--ink-2);background:var(--surface-2);box-shadow:inset 0 0 0 1px currentColor}
 kbd{font-family:"SF Mono",ui-monospace,"JetBrains Mono",monospace;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;background:var(--bone);padding:2px 5px;line-height:1;white-space:nowrap}
 .send{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;background:#111;color:#fff;transition:background .14s,transform .1s}
 .send:disabled{background:#EDEBE6;color:#B3AFA7;cursor:default}

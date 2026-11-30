@@ -30,7 +30,7 @@ import {
   renderThread, scheduleThread, retainLiveUntilSnapshot, resetLive, clearCaches, mdToHtml,
 } from './chat/renderer.js';
 import {
-  renderAttachments, syncReferenceButton, syncComposer, autosize, addFiles, send,
+  renderAttachments, syncReferenceButton, syncComposer, autosize, addFiles, send, setDeepResearch, resetDeepResearch,
 } from './chat/composer.js';
 import {
   renderPanel, refreshFileCards, upsertMaterial, upsertPlan, loadFoundation,
@@ -446,6 +446,7 @@ function openSession(id, historyMode = 'push') {
     win.classList.remove('side-open');
     return;
   }
+  resetDeepResearch();
   state.activeSession = id;
   state.messages = [];
   state.pendingMerges = [];
@@ -697,6 +698,9 @@ async function init() {
     void createSession().catch(error => toast(error.message || '新建会话失败'));
   });
 
+  $('#deepResearchBtn').addEventListener('click', e => {
+    setDeepResearch(e.currentTarget.getAttribute('aria-pressed') !== 'true');
+  });
   $('#composer').addEventListener('submit', e => {
     e.preventDefault();
     send();
@@ -740,6 +744,14 @@ async function init() {
     if (f) referenceMaterials([f], { closeDialog: true });
   });
   threadEl.addEventListener('click', e => {
+    const research = e.target.closest('[data-research-review]');
+    if (research) {
+      const { researchTurn: turnId, researchReview: reviewId } = research.dataset;
+      const message = state.messages.find(item => item.role === 'assistant' && item.turnId === turnId);
+      const review = message?.analysisState?.presentation?.review_items?.find(item => item.id === reviewId);
+      if (review) setDeepResearch(true, { turnId, reviewId }, `查证这条：${review.question}`);
+      return;
+    }
     const cellCite = e.target.closest('[data-cell-cite]');
     if (cellCite) {
       const version = Number(cellCite.dataset.version);

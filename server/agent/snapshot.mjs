@@ -313,7 +313,20 @@ export function frameworkStatePath(ctx, value) {
 // Replay the file as it was in the turn. A read can seed edits, but only
 // successful writes and edits attach a card to the answer.
 function replayFrameworkTool(ctx, block, result, stateContents, current, capturedEdit) {
-  if (!result || result.isError || !["read", "write", "edit"].includes(block.name)) return;
+  if (!result || result.isError) return;
+  if (block.name === 'framework_commit') {
+    const receipt = result.details;
+    const published = receipt?.framework;
+    const exported = receipt?.exports?.find(item => item.status === 'published' &&
+      item.framework_id === published?.framework_id && item.revision === published?.revision);
+    if (exported && published.framework_id === block.arguments?.framework_id &&
+        typeof published.state?.presentation?.verdict?.text === 'string') {
+      current.analysisState = published.state;
+      current.analysisStatePath = frameworkStatePath(ctx, `${exported.path}/analysis-state.json`);
+    }
+    return;
+  }
+  if (!["read", "write", "edit"].includes(block.name)) return;
   const args = block.arguments || {};
   const statePath = frameworkStatePath(ctx, args.path);
   if (statePath) {
