@@ -1,0 +1,31 @@
+[package]
+name = "pe-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe-agent = { path = "../pe-agent" }
+pe-core.workspace = true
+pe-excel.workspace = true
+pe-store.workspace = true
+pe-verify.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+anyhow = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+chrono = { version="0.4", default-features=false, features=["std"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros","rt-multi-thread","net","io-util","sync","time","fs","signal","process"] }
+tokio-util = { version = "0.7", features = ["io","rt"] }
+url = "2"
+percent-encoding = "2"
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","json","stream"] }
+
+[dev-dependencies]
+sha2.workspace = true

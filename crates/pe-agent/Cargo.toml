@@ -1,0 +1,20 @@
+[package]
+name = "pe-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe-core.workspace = true
+pe-excel.workspace = true
+pe-store.workspace = true
+pe-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+anyhow = "1"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+tempfile.workspace = true

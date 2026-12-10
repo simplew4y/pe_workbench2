@@ -1,0 +1,90 @@
+# PE Workbench
+
+一个本地运行的 Rust 投研工作台，用来核对财务材料、完成多轮问答、发布带证据的报告，并将已确认的公告数据经人工审批写入 Excel 工作副本。[架构与交付边界](docs/architecture.md)
+
+## 首次运行
+
+需要 Rust stable 工具链（含 Cargo、rustfmt 和 Clippy）、Python 3 及 pip。本地 PDF worker 使用 PyMuPDF 和 OpenCC。全量测试还会启动真实无头浏览器，需要 Node.js、Playwright 和可用的 Chromium 或 Google Chrome。发布服务直接提供 `web/` 静态文件。
+
+在仓库根目录执行。离线 Cargo 构建需要在本机缓存中备齐 `Cargo.lock` 锁定的依赖。
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r runtime/requirements.txt
+cp -n .env.example .env.local
+CARGO_NET_OFFLINE=true cargo build --locked --release -p pe-server -p pe-agent
+./scripts/start.sh
+```
+
+离线安装 Python 依赖时，使用已备好的本地 wheel 目录代替上面的 pip 命令。浏览器测试同样使用本机已装的浏览器和 Playwright。
+
+```sh
+python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requirements.txt
+```
+
+启动脚本可从任意目录调用。脚本读取本仓库根目录的 `.env.local`，缺少发布二进制时自动按锁文件离线构建。监听成功后终端打印实际访问地址；默认地址为 `http://127.0.0.1:8787`。健康检查在 `/api/health`，浏览项目和健康检查均可在尚未配置模型密钥时使用。
+
+```sh
+# 手动运行，在仓库根目录执行。按需将配置导出到当前 shell。
+./target/release/pe-server --host 127.0.0.1 --port 8787 --data-dir data_rs --web-dir web
+```
+
+## 服务配置
+
+启动脚本按“命令行参数 → 调用者已经导出的变量 → 本地配置文件 → 内置默认值”的顺序取值。配置文件支持 `NAME=value`、可选的 `export` 前缀、成对的单或双引号、整行注释。值按字面读取，密码中的 `$`、反引号和 `#` 可以原样填写。该文件只接受下表的服务变量。密钥通过环境传给服务，命令行参数和启动输出均不含密钥。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `PE_HOST` | `127.0.0.1` | 监听地址 |
+| `PE_PORT` | `8787` | 监听端口，`0` 由系统分配 |
+| `PE_DATA_DIR` | `data_rs/` | 项目数据、SQLite、材料与导出 |
+| `PE_WEB_DIR` | `web/` | 静态前端目录 |
+| `PE_MODEL` | `deepseek-flash` | 上游接受的模型 ID |
+| `PE_ENDPOINT` | `https://api.deepseek.com/chat/completions` | OpenAI 兼容聊天接口的完整 URL，包括路径 |
+| `PE_API_KEY` | 空 | 显式提供给所选模型端点的 Bearer 密钥，优先于官方密钥 |
+| `DEEPSEEK_API_KEY` | 空 | 仅在源为 `https://api.deepseek.com` 且没有显式密钥时使用；更换域名、协议或非默认端口均不会继承 |
+| `PE_ASYNC_CHAT_AUDIT` | `1` | 普通聊天在本地核验后先交付待审正文，随后推送审校与修订；设为 `0` 使用同步链路 |
+| `PE_ENABLE_WEB` | `1` | 允许联网工具；离线演示设为 `0` 并指定本机模型端点 |
+| `PE_SCHEDULER_INTERVAL_MS` | `30000` | 检查跟踪任务的间隔，必须为正整数，单位毫秒 |
+| `PE_ASR_ENABLED` | `0` | 开关音视频转文字服务 |
+| `PE_ASR_API_BASE` | 未设置 | 启用转写时必填，可给基址或完整转写路径；接受 HTTPS 或本机回环 HTTP |
+| `PE_ASR_API_KEY` | 空 | 转写服务专用密钥，按上游要求填写 |
+
+例如，使用自定义网关时，将 `PE_ENDPOINT` 设为该网关给出的完整聊天 URL，`PE_MODEL` 设为该网关的模型 ID，`PE_API_KEY` 填入它签发的密钥。地址和模型名由操作者选择，网关自己的密钥要与地址一起更换。
+
+## 构建与测试
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_NET_OFFLINE=true
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p pe-server -p pe-agent
+```
+
+测试中模型、检索与转写请求由本机模拟端点响应，HTTP 和浏览器测试需要回环端口。浏览器库可在 Node 的模块解析路径中提供，也可显式设置位置。PDF worker 使用开发环境已有的 `target/research-venv/bin/python`，否则调用 `PATH` 中的 `python3`；启动脚本会将仓库 `.venv/bin` 加入 `PATH`。
+
+以下变量在对应工具的进程环境中设置。`pe-cli` 随 `pe-agent` 构建，可用 `target/release/pe-cli --help` 查看入口。
+
+| 工具及变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| Cargo · `CARGO_NET_OFFLINE` | Cargo 默认配置 | 设为 `true` 时仅使用本机依赖缓存；启动脚本首次编译固定使用离线模式 |
+| CLI · `PE_LLM_ENDPOINT` | 同官方聊天地址 | CLI 使用的完整模型 URL，任务清单可覆盖 |
+| CLI · `PE_LLM_API_KEY` | 空 | 自定义非回环 HTTPS 端点密钥；CLI 访问官方源使用 `DEEPSEEK_API_KEY`，本机模拟端点免密钥 |
+| CLI · `PE_TOOL_THINKING`、`PE_PRIMARY_THINKING` | 均为 `off` | 工具阶段、主回答阶段的思考档位，可选 `off/low/high` |
+| CLI · `PE_AUDIT_THINKING`、`PE_REPAIR_THINKING` | 均为 `low` | 独立审校、修订阶段的思考档位 |
+| CLI · `PE_ASYNC_CHAT_AUDIT`、`PE_ENABLE_WEB` | CLI 均为 `0` | 可通过环境或任务清单单独开启；表上方的默认值适用于服务 |
+| CLI · `PYTHON_BIN` | 按上述 PDF worker 规则选择 | 显式指定 CLI 的 Python 解释器 |
+| 浏览器测试 · `PE_PLAYWRIGHT_PATH` | Node 可解析的 Playwright，或本机工具缓存 | 指向 Playwright 模块入口文件 |
+| 浏览器测试 · `PE_CHROME_PATH` | macOS 已装的 Chrome，或 Playwright 的 Chromium | 指向浏览器可执行文件 |
+
+## 数据与迁移边界
+
+- 服务面向单机使用，默认回环监听，无用户登录鉴权。将它绑定到其他网卡会扩大可访问范围。数据目录使用独占锁，每个实例应选择自己的数据目录。
+- Rust 服务在 `data_rs/` 初始化自己的数据库和材料版本。迁移旧 JS 项目时，通过材料上传入口导入原始附件并重新建立跟踪；旧版 `data/`、会话数据库和凭据文件不作为服务数据目录。
+- PDF 文本和物理页由随仓库提供的本地 Python worker 解析；工作簿计算、审校编排、跟踪及 HTTP 服务在 Rust 中执行。发布二进制与 `web/`、`runtime/` 配套使用，移动源码后应在新位置重新构建。
+- `crates/pe-server/offline/httpdate` 是 Cargo 的本地补丁，为 Hyper 响应头提供 `SystemTime` 到 HTTP `Date` 的格式化；它独立于六个工作区成员，只覆盖服务使用的接口。
+- 默认前端通过 HTTP/SSE 连接 Rust 服务。`web/ui/copilot-pilot/` 保留旧 CopilotKit 前端试点入口，Rust 健康检查将该功能标为关闭，常规启动和验收使用原生传输。

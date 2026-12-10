@@ -1,0 +1,353 @@
+{
+  "question": "给审计委员会最终结论：已核实、待核实、不能推出的事项，纠正被新证据改变的判断。限400字。",
+  "draft": "**结论**：第二年盈利质量属高风险，但不足以认定舞弊；撤回“应收翻倍即虚增收入”的判断。\n\n**已核实**（题设数据!B5:C10）：收入100→130、归母净利10→18、经营现金流12→6、应收20→40、存货15→25、资本开支各5；现金转化1.2→0.33倍、两年累计0.64倍，简化自由现金流7→1。滞销存货10、可变现净值6、减值4、税盾1，调整后净利15；减值非现金，经营现金流不减4；待核存货25−10=15。\n\n**待核实**：余下应收25的账龄、期后回款与坏账计提；待核存货15的库龄与跌价；税款实际抵扣时点；收入明细及客户集中度。新增“应收15为12月真实交付、次年1月到账”缺原始回执，仅作有限缓解。\n\n**不能推出**：不能推出虚构收入或舞弊；不能由应收增幅倒算假收入比例；不能把净利调整额等同现金流变动；不宣称财报整体可靠。\n\n**纠正**：由“疑似虚假收入”下调为“信用与备货扩张、确认与收现时点错配”，第二年现金转化偏弱不变。",
+  "materials": {
+    "两年财务数据_首轮虚构题设.xlsx": {
+      "version": 1,
+      "sha256": "2874a00db23ec75cab8827679dc1e7c107b84750d8fdcc5931cfbcde06195b58"
+    }
+  },
+  "previous_evidence": [
+    {
+      "name": "workbook_query",
+      "ok": true,
+      "result": {
+        "file": "两年财务数据_首轮虚构题设.xlsx",
+        "version": 1,
+        "sha256": "2874a00db23ec75cab8827679dc1e7c107b84750d8fdcc5931cfbcde06195b58",
+        "cells": [
+          {
+            "cell": "题设数据!A1",
+            "currency": "Unknown",
+            "display": "虚构公司 · 两年财务数据",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "虚构公司 · 两年财务数据"
+          },
+          {
+            "cell": "题设数据!A2",
+            "currency": "Unknown",
+            "display": "资料来源　原对比报告附录一 T09-R01 · 根据首轮虚构题设整理",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "资料来源　原对比报告附录一 T09-R01 · 根据首轮虚构题设整理"
+          },
+          {
+            "cell": "题设数据!A4",
+            "currency": "Unknown",
+            "display": "项目",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "项目"
+          },
+          {
+            "cell": "题设数据!B4",
+            "currency": "Unknown",
+            "display": "第一年",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "第一年"
+          },
+          {
+            "cell": "题设数据!C4",
+            "currency": "Unknown",
+            "display": "第二年",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "第二年"
+          },
+          {
+            "cell": "题设数据!D4",
+            "currency": "Unknown",
+            "display": "单位或口径",
+            "entity": null,
+            "formula": null,
+            "metric": "",
+            "period": null,
+            "unit": "Unknown",
+            "value": "单位或口径"
+          },
+          {
+            "cell": "题设数据!A5",
+            "currency": "Unknown",
+            "display": "收入",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "收入",
+            "period": null,
+            "unit": "Unknown",
+            "value": "收入"
+          },
+          {
+            "cell": "题设数据!B5",
+            "currency": "Unknown",
+            "display": "100",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "收入",
+            "period": null,
+            "unit": "Unknown",
+            "value": "100"
+          },
+          {
+            "cell": "题设数据!C5",
+            "currency": "Unknown",
+            "display": "130",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "收入",
+            "period": null,
+            "unit": "Unknown",
+            "value": "130"
+          },
+          {
+            "cell": "题设数据!D5",
+            "currency": "Unknown",
+            "display": "两年采用相同的题设金额单位",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "收入",
+            "period": null,
+            "unit": "Unknown",
+            "value": "两年采用相同的题设金额单位"
+          },
+          {
+            "cell": "题设数据!A6",
+            "currency": "Unknown",
+            "display": "归母净利润",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "归母净利润",
+            "period": null,
+            "unit": "Unknown",
+            "value": "归母净利润"
+          },
+          {
+            "cell": "题设数据!B6",
+            "currency": "Unknown",
+            "display": "10",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "归母净利润",
+            "period": null,
+            "unit": "Unknown",
+            "value": "10"
+          },
+          {
+            "cell": "题设数据!C6",
+            "currency": "Unknown",
+            "display": "18",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "归母净利润",
+            "period": null,
+            "unit": "Unknown",
+            "value": "18"
+          },
+          {
+            "cell": "题设数据!D6",
+            "currency": "Unknown",
+            "display": "题设金额单位",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "归母净利润",
+            "period": null,
+            "unit": "Unknown",
+            "value": "题设金额单位"
+          },
+          {
+            "cell": "题设数据!A7",
+            "currency": "Unknown",
+            "display": "经营现金流",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "经营现金流",
+            "period": null,
+            "unit": "Unknown",
+            "value": "经营现金流"
+          },
+          {
+            "cell": "题设数据!B7",
+            "currency": "Unknown",
+            "display": "12",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "经营现金流",
+            "period": null,
+            "unit": "Unknown",
+            "value": "12"
+          },
+          {
+            "cell": "题设数据!C7",
+            "currency": "Unknown",
+            "display": "6",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "经营现金流",
+            "period": null,
+            "unit": "Unknown",
+            "value": "6"
+          },
+          {
+            "cell": "题设数据!D7",
+            "currency": "Unknown",
+            "display": "题设金额单位",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "经营现金流",
+            "period": null,
+            "unit": "Unknown",
+            "value": "题设金额单位"
+          },
+          {
+            "cell": "题设数据!A8",
+            "currency": "Unknown",
+            "display": "应收款项",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "应收款项",
+            "period": null,
+            "unit": "Unknown",
+            "value": "应收款项"
+          },
+          {
+            "cell": "题设数据!B8",
+            "currency": "Unknown",
+            "display": "20",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "应收款项",
+            "period": null,
+            "unit": "Unknown",
+            "value": "20"
+          },
+          {
+            "cell": "题设数据!C8",
+            "currency": "Unknown",
+            "display": "40",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "应收款项",
+            "period": null,
+            "unit": "Unknown",
+            "value": "40"
+          },
+          {
+            "cell": "题设数据!D8",
+            "currency": "Unknown",
+            "display": "各年题设余额",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "应收款项",
+            "period": null,
+            "unit": "Unknown",
+            "value": "各年题设余额"
+          },
+          {
+            "cell": "题设数据!A9",
+            "currency": "Unknown",
+            "display": "存货",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "存货",
+            "period": null,
+            "unit": "Unknown",
+            "value": "存货"
+          },
+          {
+            "cell": "题设数据!B9",
+            "currency": "Unknown",
+            "display": "15",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "存货",
+            "period": null,
+            "unit": "Unknown",
+            "value": "15"
+          },
+          {
+            "cell": "题设数据!C9",
+            "currency": "Unknown",
+            "display": "25",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "存货",
+            "period": null,
+            "unit": "Unknown",
+            "value": "25"
+          },
+          {
+            "cell": "题设数据!D9",
+            "currency": "Unknown",
+            "display": "各年题设余额",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "存货",
+            "period": null,
+            "unit": "Unknown",
+            "value": "各年题设余额"
+          },
+          {
+            "cell": "题设数据!A10",
+            "currency": "Unknown",
+            "display": "资本开支",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "资本开支",
+            "period": null,
+            "unit": "Unknown",
+            "value": "资本开支"
+          },
+          {
+            "cell": "题设数据!B10",
+            "currency": "Unknown",
+            "display": "5",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "资本开支",
+            "period": null,
+            "unit": "Unknown",
+            "value": "5"
+          },
+          {
+            "cell": "题设数据!C10",
+            "currency": "Unknown",
+            "display": "5",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "资本开支",
+            "period": null,
+            "unit": "Unknown",
+            "value": "5"
+          },
+          {
+            "cell": "题设数据!D10",
+            "currency": "Unknown",
+            "display": "两年的题设金额",
+            "entity": "资料来源　原对比报告附录一 T09-R01",
+            "formula": null,
+            "metric": "资本开支",
+            "period": null,
+            "unit": "Unknown",
+            "value": "两年的题设金额"
+          }
+        ]
+      }
+    }
+  ]
+}
