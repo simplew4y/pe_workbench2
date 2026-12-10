@@ -57,8 +57,8 @@ export async function loadConfig({ env = process.env, root = REPO_ROOT } = {}) {
     input: ["text"],
     reasoning: true,
     thinkingLevelMap: { minimal: null, low: null, medium: null },
-    contextWindow: 131072,
-    maxTokens: 16384,
+    contextWindow: 524288,
+    maxTokens: 65536,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false },
   } : undefined;

@@ -40,6 +40,7 @@ try {
   assert.equal(health.model,"deepseek-flash");
   assert.deepEqual(health.models.find(model=>model.id===qwen4.id).thinkingLevels,["off","high"]);
   assert.equal(qwen4.baseUrl,"http://127.0.0.1:8008/v1");
+  assert.equal(qwen4.contextWindow,524288);
   const first=await request("/api/sessions",{},201);
   const second=await request("/api/sessions",{},201);
   assert.equal(first.thinkingLevel,"high");
@@ -81,6 +82,7 @@ try {
     await qwenSession.session.prompt("Test Qwen4 request");
     const payload=payloads.at(-1);
     assert.equal(payload?.model,qwen4.id);
+    assert.equal(payload?.max_completion_tokens,65536);
     assert.equal(payload?.chat_template_kwargs?.enable_thinking,level==="high");
     assert.equal(payload?.reasoning_effort,undefined);
   }
