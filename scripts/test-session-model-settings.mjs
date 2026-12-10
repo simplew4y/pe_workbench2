@@ -9,12 +9,10 @@ const root = await mkdtemp(path.join(tmpdir(),"pe-model-settings-"));
 process.env.DEEPSEEK_API_KEY = "offline-fixture";
 const config = {...await loadConfig({root,env:{
   DEEPSEEK_API_KEY:"offline-fixture",
+  PI_QWEN4_BASE_URL:"http://127.0.0.1:8008/v1/",
   ASR:"0",WATCH_SCHEDULER:"0",TRACKING_SCHEDULER:"0",MONITOR_SCHEDULER:"0",SOURCE_SCHEDULER:"0",
 }})};
-const alt = {...config.model,id:"fixture-off-only",name:"Fixture model",reasoning:false};
-const resolveModel = config.resolveModel;
-config.allowedModels = new Set([...config.allowedModels,alt.id]);
-config.resolveModel = id => id === alt.id ? alt : resolveModel(id);
+const qwen4 = config.qwen4Model;
 const payloads = [];
 config.modelPayload = payload => {
   payloads.push(payload);
@@ -39,15 +37,18 @@ try {
   await open();
   const health = await request("/api/health");
   assert.deepEqual(health.models.find(model=>model.id==="deepseek-flash").thinkingLevels,["off","low","high","max"]);
+  assert.equal(health.model,"deepseek-flash");
+  assert.deepEqual(health.models.find(model=>model.id===qwen4.id).thinkingLevels,["off","high"]);
+  assert.equal(qwen4.baseUrl,"http://127.0.0.1:8008/v1");
   const first=await request("/api/sessions",{},201);
   const second=await request("/api/sessions",{},201);
   assert.equal(first.thinkingLevel,"high");
   assert.equal((await change(first.id,{thinkingLevel:"low"})).thinkingLevel,"low");
   assert.equal((await change(second.id,{thinkingLevel:"max"})).thinkingLevel,"max");
   await change(first.id,{thinkingLevel:"medium"},400);
-  await change(first.id,{model:alt.id,thinkingLevel:"high"},400);
+  await change(first.id,{model:qwen4.id,thinkingLevel:"low"},400);
   assert.equal((await read(first.id)).model,"deepseek-flash");
-  await change(second.id,{model:alt.id});
+  await change(second.id,{model:qwen4.id,thinkingLevel:"off"});
   assert.equal((await read(second.id)).thinkingLevel,"off");
   const dates = items => items.map(({id,createdAt,updatedAt}) => ({id,createdAt,updatedAt}));
   const beforeRestart = dates(await request("/api/sessions"));
@@ -59,7 +60,7 @@ try {
   assert.equal((await read(first.id)).createdAt, first.createdAt);
   assert.deepEqual(dates(await request("/api/sessions")), beforeRestart, "opening history preserves both dates and list order");
   assert.equal((await read(first.id)).thinkingLevel,"low","empty session retains its choice after restart");
-  assert.equal((await read(second.id)).model,alt.id,"empty session restores its model independently");
+  assert.equal((await read(second.id)).model,qwen4.id,"empty session restores its model independently");
   assert.equal((await read(second.id)).thinkingLevel,"off");
   const entry = await app.sessions.ensureEntry(first.id);
   entry.postAnswerPending = true;
@@ -73,7 +74,18 @@ try {
     assert.equal(payload?.thinking?.type,level==="off"?"disabled":"enabled");
     assert.equal(payload?.reasoning_effort,level==="off"?undefined:level);
   }
-  console.log("session model settings: four wire modes, independent sessions, empty-session restart and busy guard passed");
+  const qwenSession = await app.sessions.ensureEntry(second.id);
+  for (const level of ["off","high"]) {
+    await change(second.id,{thinkingLevel:level});
+    payloads.length=0;
+    await qwenSession.session.prompt("Test Qwen4 request");
+    const payload=payloads.at(-1);
+    assert.equal(payload?.model,qwen4.id);
+    assert.equal(payload?.chat_template_kwargs?.enable_thinking,level==="high");
+    assert.equal(payload?.reasoning_effort,undefined);
+  }
+  assert.equal((await change(second.id,{model:"deepseek-flash"})).model,"deepseek-flash");
+  console.log("session model settings: DeepSeek and Qwen4 wire modes, model switching, session restart and busy guard passed");
 } finally {
   await app?.close();
   await rm(root,{recursive:true,force:true});

@@ -13,6 +13,9 @@ import { getModel } from "@earendil-works/pi-ai/compat";
 import { sofficeInfo } from "../lib/calc-engine.mjs";
 import { DEFAULT_PROJECT_ID } from "../store.mjs";
 
+export const QWEN4_PROVIDER = "workbench-qwen4";
+const QWEN4_MODEL_ID = "qwen4-35b-a3b-fp8";
+
 export const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export function loadEnvFile(file, env = process.env) {
@@ -41,11 +44,29 @@ export async function loadConfig({ env = process.env, root = REPO_ROOT } = {}) {
     throw new Error("PI_OPENROUTER_MODELS requires explicit :free model IDs");
   }
   const modelProvider = openRouterModels.length ? "openrouter" : "deepseek";
-  const allowedModels = openRouterModels.length ? new Set(openRouterModels) : deepSeekModels;
+  const primaryModels = openRouterModels.length ? new Set(openRouterModels) : deepSeekModels;
   const requestedId = openRouterModels[0] || env.PI_MODEL || "deepseek-flash";
-  const modelId = allowedModels.has(requestedId) ? requestedId : ([...allowedModels][0] || "deepseek-flash");
+  const modelId = primaryModels.has(requestedId) ? requestedId : [...primaryModels][0];
+  const qwen4BaseUrl = env.PI_QWEN4_BASE_URL?.trim().replace(/\/+$/, "");
+  const qwen4Model = qwen4BaseUrl ? {
+    id: QWEN4_MODEL_ID,
+    name: "Qwen4 35B A3B FP8",
+    provider: QWEN4_PROVIDER,
+    api: "openai-completions",
+    baseUrl: qwen4BaseUrl,
+    input: ["text"],
+    reasoning: true,
+    thinkingLevelMap: { minimal: null, low: null, medium: null },
+    contextWindow: 131072,
+    maxTokens: 16384,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false },
+  } : undefined;
+  const allowedModels = new Set(primaryModels);
+  if (qwen4Model) allowedModels.add(qwen4Model.id);
   const resolveModel = id => {
-    if (!allowedModels.has(id)) return undefined;
+    if (qwen4Model && id === qwen4Model.id) return qwen4Model;
+    if (!primaryModels.has(id)) return undefined;
     if (modelProvider === "deepseek") return getModel("deepseek", id);
     return getModel("openrouter", id) ?? {
       ...getModel("openrouter", "openrouter/free"),
@@ -103,6 +124,8 @@ export async function loadConfig({ env = process.env, root = REPO_ROOT } = {}) {
     modelProvider,
     modelKeyName: modelProvider === "openrouter" ? "OPENROUTER_API_KEY" : "DEEPSEEK_API_KEY",
     modelPayload,
+    qwen4Model,
+    qwen4ApiKey: env.PI_QWEN4_API_KEY?.trim() || "local-vllm",
     resolveModel,
     indexModelId,
     indexModel: resolveModel(indexModelId),

@@ -26,9 +26,11 @@ import {
   createAgentSession,
   createWriteToolDefinition,
   DefaultResourceLoader,
+  ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 
+import { QWEN4_PROVIDER } from "../config.mjs";
 import { recoverInterruptedTurns, cancelActiveTurn, turnTimeline } from "./turn-delivery.mjs";
 import { runWithPostAnswer } from "./post-answer.mjs";
 import { createFrameworkEditTool } from "./framework-edit.mjs";
@@ -198,9 +200,23 @@ export function createSessionService({
         : SessionManager.create(ctx.root, ctx.sessionsDir, id ? { id } : undefined);
       const loader = makeLoader(ctx);
       await loader.reload();
+      let modelRuntime;
+      if (config.qwen4Model) {
+        modelRuntime = await ModelRuntime.create({
+          authPath: path.join(config.agentDir, "auth.json"),
+          modelsPath: path.join(config.agentDir, "models.json"),
+        });
+        modelRuntime.registerProvider(QWEN4_PROVIDER, {
+          api: config.qwen4Model.api,
+          baseUrl: config.qwen4Model.baseUrl,
+          apiKey: config.qwen4ApiKey,
+          models: [config.qwen4Model],
+        });
+      }
       const created = await createAgentSession({
         cwd: ctx.root,
         agentDir: config.agentDir,
+        modelRuntime,
         model: selectedModel,
         thinkingLevel: selectedLevel,
         sessionManager,
@@ -223,8 +239,15 @@ export function createSessionService({
         const response = await stream(model, request, {
           ...options,
           onPayload: async (payload, requestModel) => {
-            const transformed = await options?.onPayload?.(payload, requestModel);
-            const outgoing = config.modelPayload ? await config.modelPayload(transformed ?? payload, requestModel) : transformed ?? payload;
+            const transformed = await options?.onPayload?.(payload, requestModel) ?? payload;
+            const providerPayload = model.provider === QWEN4_PROVIDER ? {
+              ...transformed,
+              chat_template_kwargs: {
+                ...transformed.chat_template_kwargs,
+                enable_thinking: options?.reasoning === "high",
+              },
+            } : transformed;
+            const outgoing = config.modelPayload ? await config.modelPayload(providerPayload, requestModel) : providerPayload;
             // Only count a page batch when the provider request actually includes its full text.
             // Persist call IDs on this branch so compaction does not force a second reading.
             const pdfReads = transcript.messages.filter(m => m.role === "toolResult" && m.toolName === "pdf_read" &&
