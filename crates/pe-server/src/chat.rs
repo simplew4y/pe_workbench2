@@ -456,7 +456,7 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
         row["listedLinks"] = json!(listed);
     }
     if !approved {
-        if let Some((body, notice)) = pe_agent::qualified_answer(out) {
+        if let Some((body, notice)) = pe_agent::workbench_answer(out) {
             row["text"] = json!(body);
             row["citations"] = json!(citations(out));
             row["reason"] = json!(notice.title);
@@ -874,6 +874,7 @@ fn submit_inner(
     config.require_chat_review = !manual;
     // Scheduled jobs cannot consume a targeted check as a publication grant.
     config.check_chat_revisions &= manual;
+    config.recheck_workbooks = manual;
     config.primary_thinking = level;
     config.tool_thinking = level;
     let mut request = TurnRequest::new(&id, question);
@@ -998,6 +999,23 @@ mod evidence_tests {
             assert_eq!(row["text"], "");
             assert!(!row.to_string().contains(body), "{row}");
         }
+    }
+
+    #[test]
+    fn rejected_workbook_receipts_hide_old_claims_and_reviewer_quotes_without_rewriting_history() {
+        let body = "原稿错把指标归给甲公司。";
+        let sha = pe_verify::publish::hash(body.as_bytes());
+        let out = json!({"status":"partial","report_requested":false,"text":body,
+            "audit":[{"status":"Rejected","issues":["甲公司归属有误"]}],"reviewed_sha256":sha,
+            "sources":[{"ok":true,"name":"workbook_query"}],
+            "verification":{"blocking_issues":[{"code":"UnknownCell","claim":"IS!C7:C10"}],"draft_sha256":sha}});
+        let mut row = json!({});
+        delivery(&mut row, &out);
+        assert_eq!(row["status"], "partial");
+        assert_eq!(row["reviewNotice"]["title"], "工作簿分析待核实");
+        assert!(!row.to_string().contains("甲公司"));
+        assert_eq!(out["text"], body);
+        assert!(pe_agent::released_answer(&out).is_none());
     }
 
     #[test]

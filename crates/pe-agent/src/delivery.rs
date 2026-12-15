@@ -7,6 +7,8 @@ use pe_verify::review_packet::looks_like_audit_json;
 use serde::Serialize;
 use serde_json::Value;
 
+pub(crate) const WORKBOOK_HOLD: &str = "这份回答的关键数字或引用未能核实，已隐藏有争议的正文。可以指定工作表、指标或年份，分项核对原表和公式。";
+
 #[derive(Debug, Serialize)]
 pub struct ReviewNotice {
     pub title: String,
@@ -288,6 +290,16 @@ fn revision_notice(out: &Value, body: &str, prose: &str) -> ReviewNotice {
 /// Return only one terminal answer bound to its local verification. Diagnostics,
 /// discarded revisions, alternative answers and raw review objects stay private.
 pub fn qualified_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
+    qualified(out, false)
+}
+
+/// Apply the same visibility policy on delivery, reload and later follow-ups,
+/// including to receipts that predate the workbook correction flow.
+pub fn workbench_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
+    qualified(out, true)
+}
+
+fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, ReviewNotice)> {
     let status = out["status"].as_str()?;
     if !matches!(
         status,
@@ -312,6 +324,53 @@ pub fn qualified_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
     let last = out["audit"].as_array()?.last();
     let current = out["reviewed_sha256"] == checked["draft_sha256"]
         || (out["reviewed_sha256"].is_null() && out["pending_delivery_ms"].is_null());
+    // Also protect older failed workbook deliveries, without rewriting their
+    // receipts. Never put disputed quotes back into the UI or dialogue history.
+    let legacy_rejection = hide_rejected_workbooks
+        && matches!(status, "partial" | "reviewed_with_issues")
+        && out["report_requested"] != true
+        && (!blockers.is_empty() || current && last.is_some_and(|v| v["status"] == "Rejected"))
+        && out["sources"].as_array().is_some_and(|sources| {
+            sources.iter().any(|r| {
+                matches!(
+                    r["name"].as_str(),
+                    Some("workbook_query" | "workbook_trace")
+                )
+            })
+        });
+    if out["withheld_workbook"].is_object() || legacy_rejection {
+        let detail = if out["model_failure"] == "interrupted" {
+            "模型连接中断，修订或复审未完成。"
+        } else if last.is_some_and(|v| v["status"] == "Unavailable") {
+            "独立审校未完成，暂时无法确认修订后的结论。"
+        } else if !blockers.is_empty()
+            || out["withheld_workbook"]["blockers"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            "本地核验仍有疑点，请核对引用范围、原值和计算口径。"
+        } else {
+            "未能确认审校提出的问题已经解决，请核对原表中的行列、单位和公式。"
+        };
+        return Some((
+            WORKBOOK_HOLD,
+            ReviewNotice {
+                title: "工作簿分析待核实".into(),
+                items: vec![ReviewItem {
+                    quotes: vec![],
+                    detail: if http_status(out).is_some()
+                        || out["model_failure"].is_string() && out["model_failure"] != "interrupted"
+                    {
+                        model_failure_message(out).unwrap_or_else(|| detail.into())
+                    } else {
+                        detail.into()
+                    },
+                    explanation: None,
+                }],
+                checked_edit: None,
+            },
+        ));
+    }
     let mut items = Vec::new();
     let prose = visible_prose(body);
     if let Some(v) = last.filter(|v| current && v["status"] == "Rejected") {
@@ -470,11 +529,15 @@ pub fn qualified_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
 
 /// Project only the exact body and notices the client is allowed to render.
 /// Never read diagnostic reasons, old drafts or arbitrary reviewer metadata.
-pub(crate) fn conversation(row: &Value, turn: usize) -> Option<pe_verify::UnverifiedAnswer> {
+pub(crate) fn conversation(
+    row: &Value,
+    turn: usize,
+    recheck_workbooks: bool,
+) -> Option<pe_verify::UnverifiedAnswer> {
     if row["report_requested"] == true {
         return None;
     }
-    let (text, notice) = qualified_answer(row)?;
+    let (text, notice) = qualified(row, recheck_workbooks)?;
     let question = row["question"].as_str()?;
     let doubts = notice
         .items

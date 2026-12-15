@@ -164,6 +164,206 @@ async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once()
     Ok(())
 }
 
+async fn workbook_turn(a: &Server, id: &str) -> Result<Value> {
+    a.upload("book.xlsx", std::fs::read(support::book())?)
+        .await?;
+    let mut stream = a.events(Some(id)).await?;
+    a.post(
+        &format!("/api/sessions/{id}/messages"),
+        json!({"text":"分析收入增速和口径，说明依据。","attachments":["uploads/book.xlsx"]}),
+    )
+    .await?
+    .error_for_status()?;
+    let row = stream.until("turn.delivered").await?["record"].clone();
+    let state = a.state(id).await?;
+    assert_eq!(state["messages"][1]["text"], row["text"]);
+    assert_eq!(state["messages"][1]["reviewNotice"], row["reviewNotice"]);
+    Ok(row)
+}
+
+#[tokio::test]
+async fn workbook_repair_reads_recomputes_and_recovers_from_new_hard_error() -> Result<()> {
+    let correct = "营业收入从100亿元增至120亿元，增速为20%，见 IS!B2:C2。";
+    let mock = Mock::new(vec![
+        Script::text("营业收入翻倍，增速很高，见 IS!B2:C2。"),
+        Script::text(REJECT),
+        Script::calls(
+            vec![
+                (
+                    "workbook_query",
+                    json!({"file":"uploads/book.xlsx","mode":"range","address":"IS!B2"}),
+                ),
+                ("calc", json!({"expression":"(120-100)/100"})),
+            ],
+            "private-reasoning",
+        ),
+        Script::text("原值 IS!B2=999，预计收入翻倍。"),
+        Script::text(correct),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let a = Server::configured(vec![], |c| c.qwen4 = Some(local(&mock).unwrap())).await?;
+    let s: Value = a
+        .post(
+            "/api/sessions",
+            json!({"model":LocalQwen4::MODEL,"thinkingLevel":"high"}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let row = workbook_turn(&a, s["id"].as_str().unwrap()).await?;
+    assert_eq!(row["text"], correct, "{}", row["reason"]);
+    assert_eq!(row["verificationMethod"], "independent");
+    assert_eq!(row["timing"]["revision_rounds"], 2);
+    assert_eq!(row["timing"]["repair_calls"], 3);
+    assert_eq!(row["timing"]["audit_calls"], 2);
+    let req = mock.requests();
+    assert_eq!(req.len(), 6);
+    assert!(req[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("IS!B2:C2"));
+    for r in &req[2..5] {
+        assert_eq!(r["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(r["thinking_token_budget"], 16384);
+        let tools = r["tools"].to_string();
+        assert!(tools.contains("workbook_trace") && !tools.contains("report_save"));
+    }
+    let msg = req[3]["messages"].as_array().unwrap();
+    assert_eq!(msg.last().unwrap()["role"], "tool");
+    let packet = |i: usize| {
+        serde_json::from_str::<Value>(req[i]["messages"][1]["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        packet(4)["discarded_findings"][0]["code"],
+        "EvidenceMismatch"
+    );
+    assert_eq!(packet(5)["draft"], correct);
+    assert!(packet(5)["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "calc" && r["ok"] == true));
+    assert!(!req[5].to_string().contains("private-reasoning"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_repeated_rejections_withhold_wrong_claims_on_reload_and_followup() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text("疑似翻倍的收入预测。"),
+        Script::text(REJECT),
+        Script::text("疑似翻倍的收入预测，需看口径。"),
+        Script::text(REJECT),
+        Script::text("疑似翻倍的收入预测，需看会计期间。"),
+        Script::text(REJECT),
+        Script::text("还需要核对回款和账龄。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let id = a.session().await?;
+    let row = workbook_turn(&a, &id).await?;
+    assert_eq!(row["status"], "partial");
+    assert_eq!(row["timing"]["revision_rounds"], 2);
+    assert_eq!(row["timing"]["audit_calls"], 3);
+    assert_eq!(row["reviewNotice"]["title"], "工作簿分析待核实");
+    assert!(!row.to_string().contains("疑似翻倍"));
+    assert!(row["text"].as_str().unwrap().contains("已隐藏"));
+    assert!(row["researchViews"].is_null());
+    let mut stream = a.events(Some(&id)).await?;
+    a.send(&id, "还要看什么？").await?;
+    stream.until("turn.delivered").await?;
+    assert!(!a.mock.requests()[6].to_string().contains("疑似翻倍"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_repair_rejects_unadvertised_calls_before_executing_the_batch() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text("收入预计翻倍。"),
+        Script::text(REJECT),
+        Script::calls(
+            vec![
+                ("calc", json!({"expression":"1+1"})),
+                ("report_save", json!({"path":"bad.md","text":"不应写入"})),
+            ],
+            "",
+        ),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "partial");
+    // The only execution should be the host's income search before drafting.
+    let packet: Value = serde_json::from_str(
+        a.mock.requests()[1]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(packet["evidence"][0]["name"], "workbook_query");
+    assert_eq!(packet["evidence"][0]["args"]["keyword"], "收入");
+    assert_eq!(
+        row["timing"]["tool_calls"],
+        packet["evidence"].as_array().unwrap().len()
+    );
+    assert!(!row.to_string().contains("翻倍"));
+    assert!(row["report"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_repair_caps_tool_rounds_and_rechecks_the_exact_answer() -> Result<()> {
+    let answer = "收入增长情况见 IS!B2:C2。增速还需核实可比口径。";
+    let mut scripts = vec![
+        Script::text("收入翻倍，见 IS!B2:I2。"),
+        Script::text(REJECT),
+    ];
+    scripts.extend((0..4).map(|i| {
+        Script::calls(
+            vec![("calc", json!({"expression":format!("120-{i}")}))],
+            "internal",
+        )
+    }));
+    scripts.extend([Script::text(answer), Script::text(APPROVE)]);
+    let a = Server::start(scripts).await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["timing"]["revision_rounds"], 1);
+    assert_eq!(row["timing"]["repair_calls"], 5);
+    let req = a.mock.requests();
+    let original: Value = serde_json::from_str(req[1]["messages"][1]["content"].as_str().unwrap())?;
+    assert!(original["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["args"]["address"] == "IS!B2:I2"));
+    assert!(req[6]["tools"].is_null());
+    assert_eq!(req[6]["messages"].as_array().unwrap().len(), 2);
+    assert!(req[6]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("120-3"));
+    assert_eq!(row["text"], answer);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_failed_reaudit_cannot_inherit_the_first_verdict() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text("原表显示 IS!B2=999。"),
+        Script::text(APPROVE),
+        Script::text("原表显示 IS!B2=100。"),
+        Script::text("格式错误"),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "partial");
+    assert_eq!(row["verificationStatus"], "unavailable");
+    assert_eq!(row["timing"]["audit_calls"], 2);
+    assert!(!row["text"].as_str().unwrap().contains("原表显示"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn local_repair_can_return_a_full_length_answer() -> Result<()> {
     let corrected = "应分别核对应收和存货的剩余金额。";

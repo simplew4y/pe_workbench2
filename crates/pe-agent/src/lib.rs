@@ -12,7 +12,7 @@ mod research;
 mod revision;
 pub use revision::RevisionCheck;
 mod scenario;
-pub use delivery::{model_failure_message, qualified_answer, ReviewNotice};
+pub use delivery::{model_failure_message, qualified_answer, workbench_answer, ReviewNotice};
 pub use official::{unread_filings, verified_filing_url};
 pub use research::journal::{released_views, source_versions};
 pub use research::original as has_source_content;
@@ -97,6 +97,9 @@ pub struct AgentConfig {
     pub require_chat_review: bool,
     /// Revisit the reviewer's specific objections after an accepted chat edit.
     pub check_chat_revisions: bool,
+    /// Interactive Workbench sessions can spend additional calls on source
+    /// lookups and full re-audits. CLI and scheduled jobs keep their budgets.
+    pub recheck_workbooks: bool,
     pub enable_web: bool,
     pub public_dns_fallback: bool,
     pub timeout: Duration,
@@ -180,6 +183,7 @@ impl AgentConfig {
             async_chat_audit: false,
             require_chat_review: false,
             check_chat_revisions: true,
+            recheck_workbooks: false,
             public_dns_fallback: true,
             enable_web: false,
             timeout: Duration::from_secs(150),
@@ -319,6 +323,13 @@ pub struct DeliveryGuard {
     pub recovered: bool,
 }
 
+/// Retain the identity and local findings of a withheld answer, never its prose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WithheldWorkbook {
+    pub draft_sha256: String,
+    pub blockers: Vec<pe_verify::Finding>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub id: String,
@@ -332,6 +343,8 @@ pub struct TurnOutcome {
     pub model_http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_guard: Option<DeliveryGuard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_workbook: Option<WithheldWorkbook>,
     pub model: String,
     pub timing: TurnTiming,
     pub prompt_cache_hit_tokens: u64,
@@ -371,6 +384,7 @@ pub fn released_answer(out: &serde_json::Value) -> Option<&str> {
         .as_u64()
         .is_some_and(|n| n > 0);
     if out["status"] != "completed"
+        || !out["withheld_workbook"].is_null()
         || !out["revision_check"].is_null()
         || !pe_verify::readable_body(text)
         || (out["report_requested"] == true && !out["report"].is_object())

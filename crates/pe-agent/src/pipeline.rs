@@ -15,6 +15,8 @@ use pe_verify::{
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
 
+mod workbook;
+
 fn message(role: &str, content: impl Into<String>) -> Value {
     json!({"role":role,"content":content.into()})
 }
@@ -141,7 +143,9 @@ pub(crate) async fn run(
             });
         }
         if withheld && !stale && !report {
-            if let Some(entry) = crate::delivery::conversation(h, offset + pos + 1) {
+            if let Some(entry) =
+                crate::delivery::conversation(h, offset + pos + 1, rt.config.recheck_workbooks)
+            {
                 h["conversation_only"] = json!(&entry);
                 if entry.truncated {
                     h["visible_only"] = h["text"].take();
@@ -260,6 +264,7 @@ pub(crate) async fn run(
         model_failure: None,
         model_http_status: None,
         delivery_guard: None,
+        withheld_workbook: None,
         model: rt.config.model.clone(),
         status: Status::Failed,
         timing: Default::default(),
@@ -281,6 +286,11 @@ pub(crate) async fn run(
         rt: rt.clone(),
         stream: TurnStream {
             report,
+            workbook_chat: rt.config.recheck_workbooks
+                && !report
+                && bound
+                    .values()
+                    .any(|a| matches!(a.kind.as_str(), "xlsx" | "xlsm")),
             start,
             timing: Default::default(),
             cancel,
@@ -986,6 +996,9 @@ impl Turn {
     fn accept_revision(&mut self, body: String) -> Result<()> {
         let text = crate::official::cite_copies(&self.req, body);
         let checked = self.check_text(&text);
+        self.adopt_revision(text, checked)
+    }
+    fn adopt_revision(&mut self, text: String, checked: VerifyReport) -> Result<()> {
         ensure!(
             !checked
                 .blocking_issues
@@ -1090,7 +1103,7 @@ impl Turn {
             .rt
             .request(
                 Request {
-                    phase: Phase::Repair,
+                    phase: Phase::Repair(0),
                     level: if self.req.report {
                         self.rt.config.report_repair_thinking
                     } else {
@@ -1156,6 +1169,12 @@ impl Turn {
             self.complete_tables(start).await?;
             self.prepared.take();
             self.set_text(self.out.text.clone());
+        }
+        if self.stream.workbook_chat {
+            let gaps = self.out.verification.blocking_issues.clone();
+            if self.read_missing_cells(&gaps).await? {
+                self.refresh_verification();
+            }
         }
         Ok(())
     }
@@ -1365,7 +1384,7 @@ impl Turn {
         }
         // Audit the chosen text, including when shortening makes it look like
         // a simple lookup. Keep the original chat answer if shortening fails.
-        // A known hard error goes straight to review and one budgeted repair.
+        // A known hard error goes straight to review and correction.
         let mut compression_failure = None;
         if check.blocking_issues.is_empty() && check.over_limit_by > 0 {
             if let Err(error) = self.compress(self.req.limit.unwrap()).await {
@@ -1384,7 +1403,9 @@ impl Turn {
             bail!("独立审校未完成。{}", self.out.reason);
         }
         let hard = !self.out.verification.blocking_issues.is_empty();
-        if hard || matches!(verdict, AuditVerdict::Rejected(_)) {
+        if self.stream.workbook_chat && (hard || matches!(verdict, AuditVerdict::Rejected(_))) {
+            verdict = self.repair_workbook(verdict).await?;
+        } else if hard || matches!(verdict, AuditVerdict::Rejected(_)) {
             let issues = match &verdict {
                 AuditVerdict::Rejected(items) => items.as_slice(),
                 _ => &[],
@@ -1499,6 +1520,7 @@ impl Turn {
     fn persist(&mut self) -> Result<()> {
         self.out.model_failure = self.stream.model_failure;
         self.out.model_http_status = self.stream.model_http_status;
+        self.hold_unresolved_workbook();
         self.guard_delivery();
         self.out.sources.clone_from(&self.req.evidence);
         self.out.citation_versions = self

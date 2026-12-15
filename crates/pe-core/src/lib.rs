@@ -51,7 +51,7 @@ pub struct TurnTiming {
     pub primary_ms: u64,
     #[serde(default)]
     pub intent_ms: u64,
-    /// Logical rounds are charged once per request, before transport retries.
+    /// Logical rounds exclude transport retries and tool follow-ups within a revision.
     #[serde(default)]
     pub audit_rounds: u32,
     #[serde(default)]

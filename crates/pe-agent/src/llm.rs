@@ -13,7 +13,8 @@ use std::{
 pub(crate) enum Phase {
     Inputs,
     Primary,
-    Repair,
+    /// Zero starts a revision. Subsequent steps consume read-only tool results.
+    Repair(u8),
     Reconcile,
     Audit,
     AuditFormat,
@@ -24,7 +25,7 @@ impl Phase {
         match self {
             Self::Inputs => "inputs",
             Self::Primary => "primary",
-            Self::Repair => "repair",
+            Self::Repair(_) => "repair",
             Self::Reconcile => "reconcile",
             Self::Audit => "audit",
             Self::AuditFormat => "audit_format",
@@ -35,7 +36,7 @@ impl Phase {
         *match self {
             Self::Inputs => &mut t.intent_calls,
             Self::Primary => &mut t.primary_calls,
-            Self::Repair => &mut t.repair_calls,
+            Self::Repair(_) => &mut t.repair_calls,
             Self::Reconcile => &mut t.reconcile_calls,
             Self::Audit => &mut t.audit_calls,
             Self::AuditFormat => &mut t.audit_format_calls,
@@ -43,9 +44,12 @@ impl Phase {
         } += 1;
     }
 }
+pub(crate) const WORKBOOK_REVISIONS: u32 = 2;
+pub(crate) const REPAIR_LOOKUPS: u8 = 4;
 pub(crate) struct TurnStream {
     pub start: Instant,
     pub report: bool,
+    pub workbook_chat: bool,
     pub timing: TurnTiming,
     pub events: EventSink,
     pub cancel: CancellationToken,
@@ -310,10 +314,15 @@ impl Runtime {
         // length edits. Retries reuse the immutable body below this guard.
         match phase {
             Phase::Audit => {
-                ensure!(
-                    state.timing.audit_rounds < if state.report { 2 } else { 1 },
-                    "本轮审校已完成"
-                );
+                let t = &state.timing;
+                let limit = if state.workbook_chat {
+                    1 + t.revision_rounds.min(WORKBOOK_REVISIONS)
+                } else if state.report {
+                    2
+                } else {
+                    1
+                };
+                ensure!(t.audit_rounds < limit, "本轮审校已完成");
                 state.timing.audit_rounds += 1;
             }
             Phase::Compression => {
@@ -328,12 +337,25 @@ impl Runtime {
                     t.revision_rounds += 1;
                 }
             }
-            Phase::Repair => {
+            Phase::Repair(step) => {
+                let t = &mut state.timing;
+                let limit = if state.workbook_chat {
+                    WORKBOOK_REVISIONS
+                } else {
+                    1
+                };
                 ensure!(
-                    state.timing.audit_rounds == 1 && state.timing.revision_rounds == 0,
-                    "仅允许在首次审校后修订一次"
+                    t.audit_rounds > 0
+                        && if step == 0 {
+                            t.revision_rounds < limit
+                        } else {
+                            state.workbook_chat && t.revision_rounds > 0 && step <= REPAIR_LOOKUPS
+                        },
+                    "修订超出本轮审校预算"
                 );
-                state.timing.revision_rounds += 1;
+                if step == 0 {
+                    t.revision_rounds += 1;
+                }
             }
             Phase::AuditFormat => {
                 ensure!(
@@ -359,7 +381,7 @@ impl Runtime {
         let thinking = req.level != ThinkingLevel::Off;
         let max_tokens = match req.level {
             // A repair returns the entire answer, not just the edited paragraphs.
-            _ if matches!(phase, Phase::Primary | Phase::Repair)
+            _ if matches!(phase, Phase::Primary | Phase::Repair(_))
                 && self.config.local_qwen4.is_some() =>
             {
                 crate::LocalQwen4::OUTPUT
@@ -417,8 +439,8 @@ impl Runtime {
             // vLLM counts reasoning and visible text against the same maximum.
             // Reserve space for the actual answer or verdict after context fitting.
             if thinking
-                && req.tools.is_empty()
-                && matches!(phase, Phase::Primary | Phase::Audit | Phase::Repair)
+                && (matches!(phase, Phase::Repair(_))
+                    || req.tools.is_empty() && matches!(phase, Phase::Primary | Phase::Audit))
             {
                 let available = body["max_tokens"]
                     .as_u64()
@@ -600,7 +622,7 @@ impl Runtime {
             Phase::Primary => (&mut t.stage_tokens.primary, &mut t.primary_ms),
             Phase::Audit => (&mut t.stage_tokens.audit, &mut t.audit_ms),
             Phase::AuditFormat => (&mut t.stage_tokens.audit_format, &mut t.audit_format_ms),
-            Phase::Repair => (&mut t.stage_tokens.repair, &mut t.repair_ms),
+            Phase::Repair(_) => (&mut t.stage_tokens.repair, &mut t.repair_ms),
             Phase::Reconcile => (&mut t.stage_tokens.reconcile, &mut t.reconcile_ms),
             Phase::Compression => (&mut t.stage_tokens.compression, &mut t.compression_ms),
         };
