@@ -34,6 +34,14 @@ fn exact_six_uploaded_cells() {
         assert_eq!(f.raw_value, Value::Number(n(raw)));
         assert_eq!(f.display_value, display);
         assert_eq!(f.entity.as_deref(), Some("甲公司"));
+        assert!(f
+            .column_header
+            .as_deref()
+            .is_some_and(|title| Period::parse(title) == f.period.clone().unwrap()));
+        assert!(f
+            .row_label
+            .as_ref()
+            .is_some_and(|label| label.starts_with(metric)));
         assert_eq!(f.currency, Currency::Cny);
         assert_eq!(
             f.period,
@@ -161,6 +169,10 @@ fn styles_rich_strings_shared_formulas_merges_and_charts() {
     assert_eq!(b.display_value, "35.00%");
     assert_eq!(b.metric, "毛利率");
     assert_eq!(b.currency, Currency::Hkd);
+    // The reader can still *show* a merged period, but neither column
+    // qualifies as a uniquely located source for indexing.
+    assert!(b.column_header.is_none());
+    assert!(w.fact(&addr("A!C2")).unwrap().column_header.is_none());
     assert_eq!(
         w.fact(&addr("A!C2")).unwrap().period,
         Some(Period::Quarter(2024, 1))
@@ -312,4 +324,73 @@ fn controlled_writer_preserves_unrelated_parts_and_reproduces_outputs() {
         .is_err());
     }
     assert_eq!(fs::read(&source).unwrap(), content);
+}
+
+#[test]
+fn whatif_refreshes_stale_baseline_and_unchanged_formula_dependencies() {
+    let mut w = Workbook::open(fixture("星河科技经营模型_虚构演示.xlsx")).unwrap();
+    let a = |s: &str| addr(&format!("经营模型!{s}"));
+    let sh = w.sheets.get_mut("经营模型").unwrap();
+    for (cell, cache) in [("D6", "1200"), ("D8", "420")] {
+        sh.cells.get_mut(&a(cell).coord).unwrap().value = Value::Number(n(cache));
+    }
+    let result = w.whatif(&[(a("D7"), n("0.4"))], &[a("D6"), a("D8")]);
+    assert!(result.targets.iter().all(|row| row.reliable));
+    assert_eq!(result.targets[0].before, Some(n("1416")));
+    assert_eq!(result.targets[0].after, Some(n("1416")));
+    assert_eq!(result.targets[1].before, Some(n("495.6")));
+    assert_eq!(result.targets[1].after, Some(n("566.4")));
+    assert_eq!(result.targets[1].delta, Some(n("70.8")));
+    assert_eq!(w.cell(&a("D8")).unwrap().value, Value::Number(n("420")));
+}
+
+#[test]
+fn approval_rejects_an_unbalanced_total_even_when_the_formula_recalculates() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("balance.xlsx");
+    let staged = dir.path().join("staged.xlsx");
+    let bytes = package(&[
+        ("xl/worksheets/a.xml", r#"<worksheet><sheetData>
+        <row r="6"><c r="C6"><v>1200</v></c></row>
+        <row r="10"><c r="C10"><v>1200</v></c></row>
+        <row r="11"><c r="A11" t="str"><v>勾稽校验</v></c><c r="C11"><f>C6-C10</f><v>50</v></c></row>
+        </sheetData></worksheet>"#),
+        ("xl/worksheets/b.xml","<worksheet/>"),
+    ]).into_inner();
+    std::fs::write(&source, &bytes).unwrap();
+    let mut inputs = std::collections::BTreeMap::from([(addr("A!C6"), n("1250"))]);
+    let targets = [addr("A!C11")];
+    let err = pe_excel::write_verified_inputs(&source, &staged, &inputs, &targets).unwrap_err();
+    assert!(
+        err.to_string().contains("勾稽校验未通过 A!C11（0 → 50）"),
+        "{err}"
+    );
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    inputs.insert(addr("A!C10"), n("1250"));
+    let verified = pe_excel::write_verified_inputs(&source, &staged, &inputs, &targets).unwrap();
+    assert_eq!(verified[&targets[0]], Decimal::ZERO);
+}
+
+#[test]
+fn qualifiers_are_not_units_and_a_merged_value_cannot_belong_to_one_year() {
+    let w = workbook(&[
+        (
+            "xl/worksheets/a.xml",
+            r#"<worksheet><sheetData>
+        <row r="1"><c r="A1" t="str"><v>甲公司 · 单位：人民币万元</v></c><c r="B1" t="str"><v>2024年</v></c><c r="C1" t="str"><v>2023年</v></c></row>
+        <row r="2"><c r="A2" t="str"><v>净利润（归属于普通股股东）</v></c><c r="B2"><v>80</v></c><c r="C2"><v>40</v></c></row>
+        <row r="3"><c r="A3" t="str"><v>资产（亿元）</v></c><c r="B3"><v>99</v></c></row>
+        </sheetData><mergeCells><mergeCell ref="B3:C3"/></mergeCells></worksheet>"#,
+        ),
+        ("xl/worksheets/b.xml", "<worksheet><sheetData/></worksheet>"),
+    ]);
+    let f = w.fact(&addr("A!B2")).unwrap();
+    assert_eq!(f.metric, "净利润（归属于普通股股东）");
+    assert_eq!(f.unit, Unit::WanYuan);
+    assert_eq!(f.currency, Currency::Cny);
+    assert_eq!(f.column_header.as_deref(), Some("2024年"));
+    let m = w.fact(&addr("A!B3")).unwrap();
+    assert_eq!(m.raw_value, Value::Number(n("99")));
+    assert!(m.column_header.is_none());
 }

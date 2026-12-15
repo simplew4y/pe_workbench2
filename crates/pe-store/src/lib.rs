@@ -35,11 +35,13 @@ pub struct Fact {
     pub basis_type: BasisType,
     pub quantity: Quantity,
     pub source_kind: SourceKind,
+    pub origin: pe_core::CellOrigin,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredFact {
     pub fact: Fact,
     pub fact_version: u32,
+    pub sha256: String,
     pub lifecycle: String,
 }
 #[derive(Debug, Default)]
@@ -47,6 +49,7 @@ pub struct FactQuery<'a> {
     pub text: Option<&'a str>,
     pub material: Option<&'a MaterialId>,
     pub metric: Option<&'a str>,
+    pub entity: Option<&'a str>,
     pub period: Option<&'a Period>,
     pub basis_type: Option<BasisType>,
     pub lifecycle: Option<&'a str>,
@@ -213,6 +216,13 @@ impl Store {
             size_bytes: size,
         })
     }
+    pub fn material_name(&self, p: &ProjectId, m: &MaterialId) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT name FROM materials WHERE project_id=? AND id=?",
+            params![p.0, m.0],
+            |row| row.get(0),
+        )?)
+    }
     pub fn latest_material_version(
         &self,
         p: &ProjectId,
@@ -260,8 +270,16 @@ impl Store {
             let mut values = Vec::<SqlValue>::with_capacity(1 + 13 * count);
             values.push(p.0.clone().into());
             for f in batch {
-                if !f.source_kind.is_authoritative_fact() {
-                    return Err(Error::Invalid("search lead is not an authoritative fact"));
+                if !f.source_kind.is_authoritative_fact()
+                    || (f.source_kind == SourceKind::PdfTableCell) != f.origin.page.is_some()
+                    || f.entity.trim().is_empty()
+                    || !f.origin.has_axes(&f.metric, &f.period)
+                    || matches!(f.basis_type, BasisType::Assumption | BasisType::Forecast)
+                    || !f
+                        .origin
+                        .matches(&f.locator, f.quantity.unit, f.quantity.value)
+                {
+                    return Err(Error::Invalid("fact requires a typed, located source cell"));
                 }
                 values.extend([
                     f.fact_id.clone().into(),
@@ -299,14 +317,19 @@ impl Store {
     }
     pub fn query_facts(&self, p: &ProjectId, q: &FactQuery<'_>) -> Result<Vec<StoredFact>> {
         let mut sql =
-            String::from("SELECT f.payload_json,f.fact_version,f.lifecycle FROM facts f ");
+            String::from("SELECT f.payload_json,f.fact_version,f.lifecycle,v.blob_sha256 FROM facts f
+             JOIN material_versions v ON v.project_id=f.project_id AND v.material_id=f.material_id AND v.version=f.material_version ");
         let text = q.text.map(str::trim).filter(|t| !t.is_empty());
         if text.is_some() {
             sql.push_str("JOIN facts_fts ON facts_fts.rowid=f.rowid ")
         }
         sql.push_str("WHERE f.project_id=?1 AND f.lifecycle=?2 AND (?3 IS NULL OR f.material_id=?3) AND (?4 IS NULL OR f.metric=?4) AND (?5 IS NULL OR f.period_key=?5) AND (?7 IS NULL OR f.basis_type=?7) ");
+        // Legacy records remain intact for old clients but never supply values to new queries.
+        sql.push_str(
+            "AND json_type(f.payload_json,'$.origin')='object' AND (?8 IS NULL OR f.entity=?8) ",
+        );
         if text.is_some() {
-            sql.push_str("AND facts_fts MATCH ?8 ")
+            sql.push_str("AND facts_fts MATCH ?9 ")
         }
         sql.push_str("ORDER BY f.rowid LIMIT ?6");
         let mut stmt = self.db.prepare_cached(&sql)?;
@@ -318,10 +341,12 @@ impl Store {
         let mut rows = if let Some(t) = text {
             let phrase = format!("\"{}\"*", t.replace('"', "\"\""));
             stmt.query(params![
-                p.0, lifecycle, mat, q.metric, period, limit, basis, phrase
+                p.0, lifecycle, mat, q.metric, period, limit, basis, q.entity, phrase
             ])?
         } else {
-            stmt.query(params![p.0, lifecycle, mat, q.metric, period, limit, basis])?
+            stmt.query(params![
+                p.0, lifecycle, mat, q.metric, period, limit, basis, q.entity
+            ])?
         };
         let mut out = vec![];
         while let Some(r) = rows.next()? {
@@ -333,6 +358,7 @@ impl Store {
                 fact: serde_json::from_str(raw)?,
                 fact_version: r.get(1)?,
                 lifecycle: r.get(2)?,
+                sha256: r.get(3)?,
             });
         }
         Ok(out)

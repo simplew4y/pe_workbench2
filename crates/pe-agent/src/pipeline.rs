@@ -1,18 +1,19 @@
 use crate::{
     llm::{Phase, Request, TurnStream},
-    prompts,
+    prompts, research,
     tools::{self, Scope},
     CancellationToken, EventSink, Runtime, Status, StreamEvent, TurnOutcome, TurnRequest,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use futures_util::future::join_all;
 use pe_verify::{
-    review_packet::{audit_packet, looks_like_audit_json, parse_audit_verdict, repair_packet},
+    review_packet::{
+        audit_packet, input_turns, looks_like_audit_json, parse_review, repair_packet,
+    },
     AuditVerdict, Code, Finding, PreparedVerification, Receipt, Task, VerifyReport, VerifyRequest,
 };
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
-use tokio::task::JoinSet;
 
 fn message(role: &str, content: impl Into<String>) -> Value {
     json!({"role":role,"content":content.into()})
@@ -25,7 +26,10 @@ struct Turn {
     scope: Arc<Scope>,
     out: TurnOutcome,
     report_path: Option<String>,
-    compressions_left: u8,
+    needs_source: bool,
+    anonymous_case: bool,
+    completed_turns: usize,
+    context_rows: Vec<usize>,
     prepared: std::sync::OnceLock<PreparedVerification>,
 }
 pub(crate) async fn run(
@@ -33,39 +37,211 @@ pub(crate) async fn run(
     turn: TurnRequest,
     cancel: CancellationToken,
     events: EventSink,
-    jobs: &mut JoinSet<Result<()>>,
 ) -> Result<TurnOutcome> {
     let start = Instant::now();
     ensure!(
         !turn.id.is_empty() && !turn.question.trim().is_empty(),
         "问题和轮次 ID 不能为空"
     );
-    let history = rt.tools.history()?;
+    let mut history = rt.tools.history()?;
+    let completed_turns = history.len();
     rt.tools.check_new_id(&turn.id)?;
-    let prev = tools::previous(&history)?;
-    let all = rt.tools.materials(
-        turn.files.iter().cloned().chain(
-            prev.iter()
-                .filter_map(|r| r.result["file"].as_str().map(str::to_owned)),
-        ),
-    )?;
-    let report = turn.task == Task::Report || prompts::wants_report(&turn.question);
-    let online = rt.config.enable_web
-        && turn.online != Some(false)
-        && !["不联网", "不得联网", "禁止联网", "无需联网"]
+    let mut files = turn.files;
+    if !turn.explicit_scope && files.is_empty() {
+        files = history
             .iter()
-            .any(|s| turn.question.contains(s));
+            .rev()
+            .find_map(|row| {
+                let names = row["sources"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|r| r["result"]["file"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                (!names.is_empty()).then_some(names)
+            })
+            .unwrap_or_default();
+    }
+    let anonymous_case = research::anonymous_case(&turn.question, &mut history, &mut files);
+    let premise_only = research::premise_only(&turn.question);
+    if research::exclude_files(&turn.question) {
+        files.clear();
+    }
+    // A sensitivity analysis changes parameters, not the source of the
+    // remaining inputs. Only an independent fictional premise drops the
+    // previously read originals. Explicit exclusions were applied above.
+    let independent = research::independent(&turn.question);
+    if independent {
+        // An independent hypothetical starts a new scope. Keep the original
+        // session intact so an explicit return can still recover it.
+        history.clear();
+    }
+    let all = rt.tools.materials(files)?;
+    let report =
+        !turn.read_only && (turn.task == Task::Report || prompts::wants_report(&turn.question));
+    let offset = completed_turns - history.len();
+    let mut dialogue = Vec::new();
+    // Apply the same binding to model context, history_search and audit.
+    // This filters the local copy for this turn, never stored history.
+    for (pos, h) in history.iter_mut().enumerate() {
+        h["turn_number"] = json!(offset + pos + 1);
+        if premise_only {
+            h["text"] = Value::Null;
+            h["sources"] = json!([]);
+            continue;
+        }
+        // A discarded answer is neither a premise nor a source. Keep the
+        // original question and independently read receipts for follow-ups.
+        let withheld = crate::released_answer(h).is_none();
+        let mut stale = research::journal::outdated(h, &all);
+        if let Some(receipts) = h["sources"].as_array_mut() {
+            receipts.retain(|r| {
+                let v = &r["result"];
+                if let Some(file) = v["official_filing"]["local"].as_str() {
+                    let same = all.get(file).is_some_and(|asset| {
+                        v["official_filing"]["localSha256"] == asset.material.sha256
+                    });
+                    if !same {
+                        stale = true;
+                        return false;
+                    }
+                }
+                r["ok"] == true
+                    && r["partial"] != true
+                    && (!withheld
+                        || research::original(r["name"].as_str().unwrap_or(""), &r["result"]))
+                    // An earlier arithmetic tool only checked the model's
+                    // expression. Recompute against this turn's premises.
+                    // Workbook-native calculations also carry source cells.
+                    && !(r["name"] == "calc" && !v["cells"].as_array().is_some_and(|c| !c.is_empty()))
+                    && !(r["name"] == "pdf_read"
+                        && matches!(
+                            r["args"]["mode"].as_str(),
+                            Some("search" | "locate" | "overview")
+                        ))
+                    && !matches!(
+                        r["name"].as_str(),
+                        Some(
+                            "deepseek_search"
+                                | "anysearch_search"
+                                | "filing_search"
+                                | "history_search"
+                                | "report_save"
+                                | "materials"
+                                | "fact_query"
+                        )
+                    )
+                    && v["file"].as_str().is_none_or(|f| {
+                        all.get(f).is_some_and(|a| {
+                            let matches = v["version"] == a.material.version
+                                && v["sha256"] == a.material.sha256;
+                            stale |= !matches;
+                            matches
+                        })
+                    })
+            });
+        }
+        if withheld && !stale && !report {
+            if let Some(entry) = crate::delivery::conversation(h, offset + pos + 1) {
+                h["conversation_only"] = json!(&entry);
+                if entry.truncated {
+                    h["visible_only"] = h["text"].take();
+                }
+                dialogue.push((pos, entry));
+            }
+        }
+        if withheld || stale {
+            // The prose can repeat a superseded figure even after its receipt
+            // was removed. Never mutate the user's stored conversation.
+            h["text"] = Value::Null;
+            h["superseded"] = json!(stale);
+            h["review_issues"] = json!([]);
+            h["reason"] = Value::Null;
+        }
+    }
+    // Keep the origin, the latest exchange and the most relevant remaining
+    // exchange. No untrusted text is added to prior_answers or prior_views.
+    let prior_unverified = research::journal::select_dialogue(dialogue, &turn.question);
+    let context_rows =
+        research::journal::window(&history, &turn.question, &prior_unverified, offset);
+    let context: Vec<_> = context_rows.iter().map(|&i| &history[i]).collect();
+    let prior_turn_numbers = if context_rows.len() == completed_turns {
+        vec![]
+    } else {
+        context_rows.iter().map(|i| i + offset + 1).collect()
+    };
+    let mut prev = tools::previous(&context)?;
+    let mut seen = std::collections::HashSet::new();
+    prev.reverse();
+    prev.retain(|r| {
+        seen.insert((
+            r.name.clone(),
+            r.args.to_string(),
+            r.result["sha256"].to_string(),
+        ))
+    });
+    prev.reverse();
+    let online = !premise_only
+        && !anonymous_case
+        && rt.config.enable_web
+        && turn.online != Some(false)
+        && ![
+            "不联网",
+            "不得联网",
+            "禁止联网",
+            "无需联网",
+            "不要联网",
+            "不用联网",
+            "不必联网",
+            "不要上网",
+            "不能联网",
+            "不准联网",
+            "不要搜索",
+            "不需要联网",
+            "不要访问网络",
+            "禁止上网",
+            "只用附件",
+            "仅用附件",
+            "仅限附件",
+            "只看附件",
+            "仅依据附件",
+            "仅根据附件",
+            "只根据附件",
+            "不允许联网",
+        ]
+        .iter()
+        .any(|s| turn.question.contains(s));
+    let (prior_views, prior_anchors) =
+        research::journal::index(&history, completed_turns - history.len(), &turn.question);
     let req = VerifyRequest {
+        prior_views,
+        prior_unverified,
+        prior_anchors,
+        prior_turn_numbers,
+        prior_input_turns: input_turns(context.iter().enumerate().filter_map(|(i, h)| {
+            if premise_only || independent {
+                return None;
+            }
+            let q = h["question"].as_str()?;
+            (!research::independent(q) && !research::premise_only(q)).then_some((i, q))
+        })),
         question: turn.question.clone(),
         task: turn.task,
         report,
-        prior_questions: history
+        prior_questions: context
             .iter()
-            .filter_map(|r| r["question"].as_str().map(str::to_owned))
-            .collect(),
-        prior_answers: history
+            .map(|h| {
+                h["question"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("历史记录缺少问题"))
+            })
+            .collect::<Result<_>>()?,
+        // Never shift an answer onto the preceding, unanswered question.
+        prior_answers: context
             .iter()
-            .filter_map(|r| r["text"].as_str().map(str::to_owned))
+            .map(|h| {
+                research::journal::excerpt(h["text"].as_str().unwrap_or(""), "", 3000).to_owned()
+            })
             .collect(),
         limit: turn.limit.or_else(|| prompts::limit(&turn.question)),
         previous_evidence: prev,
@@ -75,23 +251,27 @@ pub(crate) async fn run(
             .collect(),
         ..Default::default()
     };
-    let bound = all
-        .into_iter()
-        .filter(|(n, _)| turn.files.contains(n))
-        .collect();
+    let bound = all;
     let out = TurnOutcome {
         id: turn.id,
         question: turn.question,
         text: String::new(),
         reason: String::new(),
+        model_failure: None,
+        delivery_guard: None,
         model: rt.config.model.clone(),
         status: Status::Failed,
         timing: Default::default(),
         audit: vec![],
-        review_issues: Vec::new(),
+        revision_check: None,
+        reviewed_sha256: None,
+        views: vec![],
+        skipped_views: 0,
         sources: vec![],
+        context_sources: vec![],
         citation_versions: Default::default(),
         report: None,
+        report_requested: report,
         verification: VerifyReport::default(),
         prompt_cache_hit_tokens: 0,
         pending_delivery_ms: None,
@@ -99,60 +279,44 @@ pub(crate) async fn run(
     let mut t = Turn {
         rt: rt.clone(),
         stream: TurnStream {
+            report,
             start,
             timing: Default::default(),
             cancel,
             events,
+            model_failure: None,
+            stopped_body: None,
         },
-        scope: Arc::new(Scope::new(bound, history, online, report)),
+        scope: Arc::new(Scope::new(
+            bound,
+            history,
+            online,
+            report,
+            rt.config.wire_style(),
+        )),
         req,
         out,
         report_path: None,
-        compressions_left: 1,
+        needs_source: false,
+        anonymous_case,
+        completed_turns,
+        context_rows,
         prepared: Default::default(),
     };
-    if let Err(e) = t.prepare().await {
+    if let Err(e) = t.prepare(!turn.read_only).await {
         t.stream.check()?;
+        if t.out.text.is_empty() && t.stream.model_failure == Some(crate::ModelFailure::Interrupted)
+        {
+            if let Some(body) = t.stream.stopped_body.take() {
+                t.set_text(body);
+            }
+        }
         t.out.reason = e.to_string();
         if !t.out.text.is_empty() {
             t.out.status = Status::Partial;
         }
-        t.persist(false)?;
+        t.persist()?;
         return Ok(t.out);
-    }
-    if rt.config.async_chat_audit && !report && t.out.verification.blocking_issues.is_empty() {
-        t.out.status = Status::Pending;
-        t.out.reason = "独立审校进行中".into();
-        t.persist(false)?;
-        let provisional = t.out.clone();
-        jobs.spawn(async move {
-            let pending = t.out.text.clone();
-            let issues = match t.background_review().await {
-                Ok(issues) => issues,
-                Err(err) => {
-                    t.out.status = Status::ReviewedWithIssues;
-                    t.out.reason = err.to_string();
-                    let mut items = match t.out.audit.last() {
-                        Some(AuditVerdict::Rejected(items)) => items.clone(),
-                        _ => Vec::new(),
-                    };
-                    items.push(t.out.reason.clone());
-                    items
-                }
-            };
-            t.out.review_issues.clone_from(&issues);
-            t.persist(true)?;
-            let revised = pending != t.out.text;
-            (t.stream.events)(StreamEvent::AuditUpdated {
-                id: t.out.id.clone(),
-                status: t.out.status,
-                text: revised.then(|| t.out.text.clone()),
-                revised,
-                issues,
-            });
-            Ok(())
-        });
-        return Ok(provisional);
     }
     if let Err(e) = t.finish().await {
         t.stream.check()?;
@@ -160,42 +324,484 @@ pub(crate) async fn run(
         t.out.reason = e.to_string();
     }
     t.stream.check()?;
-    t.persist(false)?;
+    t.persist()?;
     Ok(t.out)
 }
 impl Turn {
-    fn messages(&self) -> Vec<Value> {
-        let mut m = vec![message("system", prompts::SYSTEM)];
-        let mut index = Vec::new();
-        for h in &self.scope.history {
-            if let (Some(q), Some(s)) = (h["question"].as_str(), h["text"].as_str()) {
-                m.push(message("user", q));
-                m.push(message("assistant", s));
-            }
-            for r in h["sources"].as_array().into_iter().flatten() {
-                index.push(json!({"turn":h["id"],"tool":r["name"],"file":r["result"]["file"],"version":r["result"]["version"],"page":r["result"]["page"],"address":r["args"]["address"],"url":r["result"]["url"]}));
+    fn messages(&mut self) -> Vec<Value> {
+        let mut system = prompts::SYSTEM.to_owned();
+        let web_tools = self
+            .scope
+            .schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .filter(|name| {
+                matches!(
+                    *name,
+                    "web_fetch" | "anysearch_search" | "deepseek_search" | "deepseek_fetch"
+                )
+            })
+            .collect::<Vec<_>>();
+        if !web_tools.is_empty() {
+            system.push_str(&format!("本轮可用联网工具为 {}。", web_tools.join("、")));
+        }
+        let mut m = vec![message("system", system)];
+        if research::premise_only(&self.req.question) && !self.req.prior_questions.is_empty() {
+            m.push(message(
+                "user",
+                format!(
+                    "此前用户题设，仅在本题明确承接时使用。\n{}",
+                    json!(self.req.prior_questions)
+                ),
+            ));
+        }
+        for (index, &pos) in self.context_rows.iter().enumerate() {
+            let h = &self.scope.history[pos];
+            if let Some(q) = h["question"].as_str() {
+                if h["text"].is_string() {
+                    let turn = self.req.turn_number(index + 1);
+                    let q = if self.req.prior_turn_numbers.is_empty() {
+                        q.to_string()
+                    } else {
+                        format!("第{turn}轮用户提问。{q}")
+                    };
+                    m.push(message("user", q));
+                    m.push(message("assistant", &self.req.prior_answers[index]));
+                } else if self
+                    .req
+                    .prior_unverified
+                    .iter()
+                    .any(|v| v.turn == self.req.turn_number(index + 1))
+                {
+                    m.push(message("user",format!("前轮待复核回答。仅供回溯说过的话和疑点，不可作证或代入计算，按原件重新核对。\n{}",h["conversation_only"])));
+                } else if !research::premise_only(&self.req.question) {
+                    m.push(message(
+                        "user",
+                        format!("前轮题设，尚无可靠结论。只可沿用用户给定条件，推导请重算。\n{q}"),
+                    ));
+                }
             }
         }
+        let index=self.req.previous_evidence.iter().rev().take(60).map(|r|json!({"tool":r.name,"file":r.result["file"],"version":r.result["version"],"page":r.result["page"],"address":r.args["address"],"url":r.result["url"]})).collect::<Vec<_>>();
         m.push(message(
             "system",
             format!(
                 "本轮绑定材料：{}。前文证据索引（可调用 history_search）：{}。{}",
                 self.scope
                     .assets
-                    .keys()
-                    .cloned()
+                    .values()
+                    .map(|a| if a.name == a.display_name {
+                        a.name.clone()
+                    } else {
+                        format!("{}（工具 file 参数使用 {}）", a.display_name, a.name)
+                    })
                     .collect::<Vec<_>>()
                     .join("，"),
                 json!(index),
                 prompts::budget(self.req.limit)
             ),
         ));
+        if !self.req.prior_views.is_empty() {
+            m.push(message(
+                "user",
+                format!(
+                    "前文判断原句，仅供相关追问回溯，不能作事实依据。以本轮证据为准。\n{}",
+                    json!(&self.req.prior_views)
+                ),
+            ));
+        }
+        let excerpts = research::context(&self.req);
+        self.out.context_sources=excerpts.iter().map(|item|{
+            let text=item["原文节选"].as_str().unwrap_or_default();
+            json!({"file":item["文件"],"version":item["版本"],"page":item["PDF物理页"],
+                "chars":text.chars().count(),"excerpt_sha256":pe_verify::publish::hash(text.as_bytes())})
+        }).collect();
+        if !excerpts.is_empty() || self.needs_source {
+            let mut data = json!({"原件":excerpts});
+            let scans = self
+                .req
+                .evidence
+                .iter()
+                .filter(|r| r.ok && r.result["text_unavailable"] == true)
+                .map(|r| json!([r.result["file"], r.result["page"]]))
+                .collect::<Vec<_>>();
+            if !scans.is_empty() {
+                data["未能提取文字的文件和物理页（不能据此判断未披露）"] = json!(scans);
+            }
+            let margins = pe_verify::segment_margins(&self.req);
+            if !margins.is_empty() {
+                data["分部行定位线索，须对照原文（header_page 表头页，page 数据页，margin_pct 毛利率，change_pp 同比百分点）"] = json!(margins);
+            }
+            m.push(message(
+                "user",
+                format!("本地原件只读节选。缺项可继续查工具。\n{data}"),
+            ));
+        }
+        let mut links = crate::official::links(&self.req.evidence);
+        if crate::official::requested(&self.req.question) {
+            for link in crate::official::links(&self.req.previous_evidence) {
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+            }
+        }
+        if !links.is_empty() {
+            m.push(message("user",format!("已读官方原件。引用时给出完整链接。sameBytes 为 false 时只核对了主体、期间和报告类型，不能声称线上页码一致。\n{}",json!(links))));
+        }
+        let calculations = self
+            .req
+            .evidence
+            .iter()
+            .filter(|r| r.name == "scenario_calc")
+            .map(|r| &r.result)
+            .collect::<Vec<_>>();
+        if !calculations.is_empty() {
+            m.push(message("user",format!("本地测算记录。根据题设核对 inputs 和基准，不符时用 scenario_calc 重算。输出的百分比数值已乘 100。\n{}",json!(calculations))));
+        }
+        let inputs: Vec<_> = self
+            .req
+            .prior_inputs()
+            .map(|(i, q)| (self.req.turn_number(i), q))
+            .collect();
+        if self.req.prior_questions.len() > 1 && !inputs.is_empty() {
+            m.push(message(
+                "user",
+                format!(
+                    "用户前问原话。逐项核对哪些更正仍生效、哪些仅为假设。\n{}",
+                    json!(inputs)
+                ),
+            ));
+        }
+        let mut plan = String::new();
+        if self.anonymous_case {
+            plan.push_str("只按虚构案例的代号和给定条件分析。不得将代号对应到真实发行人。");
+        }
+        if research::assumed(&self.req.question) {
+            plan.push_str("按题设分析，未给出的条件不能当作已知事实。");
+        }
+        if !self.req.prior_questions.is_empty() {
+            plan.push_str("按时间顺序核对用户新增条件。前轮回答不能充当证据。");
+        }
+        if !plan.is_empty() {
+            m.push(message("system", plan));
+        }
         m.push(message("user", &self.req.question));
         m
     }
+    async fn execute(&mut self, batch: Vec<crate::llm::Call>) -> Result<Vec<Receipt>> {
+        let rt = &self.rt;
+        let begin = Instant::now();
+        let calls = batch
+            .into_iter()
+            .map(|call| {
+                let scope = self.scope.clone();
+                let events = self.stream.events.clone();
+                async move {
+                    let name = call.function.name;
+                    let id = call.id;
+                    (events)(StreamEvent::ToolStart {
+                        id: id.clone(),
+                        name: name.clone(),
+                    });
+                    let args = serde_json::from_str::<Value>(&call.function.arguments);
+                    let (args, result) = match args {
+                        Ok(a) => {
+                            let r = rt.tool(&name, a.clone(), scope).await;
+                            (a, r)
+                        }
+                        Err(e) => (Value::Null, Err(e.into())),
+                    };
+                    let ok = result.is_ok();
+                    let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    let partial = result["partial"] == true
+                        || result["truncated"] == true
+                        || result["status"] == "partial";
+                    (events)(StreamEvent::ToolEnd {
+                        id: id.clone(),
+                        name: name.clone(),
+                        ok,
+                    });
+                    Receipt {
+                        id,
+                        name,
+                        args,
+                        ok,
+                        result,
+                        partial,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        self.stream.timing.tool_calls += calls.len() as u32;
+        let receipts = tokio::select! {biased; _=self.stream.cancel.cancelled()=>bail!("轮次已取消"), v=join_all(calls)=>v};
+        self.stream.timing.tool_ms += begin.elapsed().as_millis() as u64;
+        Ok(receipts)
+    }
+    // Only supplement newly read pages, including explicit model lookups and citation repairs.
+    async fn complete_tables(&mut self, first: usize) -> Result<()> {
+        if first == self.req.evidence.len() {
+            return Ok(());
+        }
+        let headers = research::missing_table_headers(&self.req, first);
+        if !headers.is_empty() {
+            let read = self.execute(headers).await?;
+            self.req.evidence.extend(read);
+        }
+        Ok(())
+    }
+    async fn read_materials(&mut self) -> Result<()> {
+        let mut planned =
+            research::plan(&self.scope, &self.req.question, &self.req.previous_evidence);
+        if self.req.previous_evidence.is_empty()
+            && self.scope.assets.len() == 1
+            && pe_verify::review_packet::closed_task(&self.req)
+            && pe_verify::markdown::page_numbers(&self.req.question)
+                .next()
+                .is_none()
+            && !self.req.question.contains('!')
+            && !research::premise_only(&self.req.question)
+            && !research::assumed(&self.req.question)
+        {
+            let file = self.scope.assets.values().next().unwrap();
+            if let Some(period) = pe_verify::evidence::lookup_period(&self.req.question)
+                .filter(|_| matches!(file.kind.as_str(), "pdf" | "xlsx" | "xlsm"))
+            {
+                self.stream.timing.index_lookups += 1;
+                match self
+                    .rt
+                    .tools
+                    .indexed_read(file, &self.req.question, &period)
+                {
+                    Ok(Some(index)) => {
+                        let read = self.execute(vec![index.call.clone()]).await?;
+                        if index.confirmed(&read, &self.req.materials) {
+                            self.stream.timing.index_hits += 1;
+                            self.needs_source = true;
+                            planned.clear();
+                        }
+                        self.req.evidence.extend(read);
+                    }
+                    Ok(None) => {}
+                    Err(err) => eprintln!("无法读取材料索引，继续从原件查找：{err}"),
+                }
+            }
+        }
+        if !planned.is_empty() {
+            self.needs_source = true;
+            let located = self.execute(planned).await?;
+            let pages = research::pages(&located);
+            self.req.evidence.extend(located);
+            if !pages.is_empty() {
+                let read = self.execute(pages).await?;
+                self.req.evidence.extend(read);
+            }
+        }
+        self.complete_tables(0).await?;
+        // The same local page may be read again after a follow-up question.
+        // Only remove a previous receipt when the entire read result matches.
+        self.req.previous_evidence.retain(|old| {
+            !self.req.evidence.iter().any(|r| {
+                r.ok && !r.partial
+                    && r.name == old.name
+                    && r.args == old.args
+                    && r.result == old.result
+            })
+        });
+        Ok(())
+    }
+    // Directory queries are host-only. They are not model-selectable tools.
+    async fn read_directory(&mut self, filings: &mut Vec<crate::official::Filing>) -> Result<()> {
+        let start = Instant::now();
+        let lookups = filings.iter().enumerate().filter_map(|(i, f)| {
+            let query = f.directory(&self.req.evidence)?;
+            let events = self.stream.events.clone();
+            let recheck = self.rt.config.public_dns_fallback;
+            Some(async move { (i, query.read(recheck, &events).await) })
+        });
+        let results = tokio::select! {biased; _=self.stream.cancel.cancelled()=>bail!("轮次已取消"), v=join_all(lookups)=>v};
+        self.stream.timing.tool_ms += start.elapsed().as_millis() as u64;
+        self.stream.timing.tool_calls += results.len() as u32;
+        let mut reads = vec![];
+        let mut slots = vec![];
+        for (i, record) in results {
+            if let Some(url) = record.result["results"][0]["url"].as_str() {
+                reads.push(research::call(
+                    "web_fetch",
+                    json!({"url":url,"filing_probe":true}),
+                ));
+                slots.push(i);
+            }
+            self.req.evidence.push(record);
+        }
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let mut fetched = self.execute(reads).await?;
+        for (i, r) in slots.into_iter().zip(&mut fetched).rev() {
+            if filings[i].verify(r, &self.req.evidence) {
+                filings.remove(i);
+            }
+        }
+        self.req.evidence.extend(fetched);
+        Ok(())
+    }
+
+    async fn public_filings(&mut self) -> Result<()> {
+        let mut filings = crate::official::filings(&self.scope, &self.req.question);
+        if !filings.is_empty() {
+            self.read_directory(&mut filings).await?;
+        }
+        if filings.is_empty() {
+            return Ok(());
+        }
+        let deepseek = self.rt.config.wire_style() == crate::ApiStyle::DeepSeek;
+        let search_tool = if deepseek {
+            "deepseek_search"
+        } else {
+            "anysearch_search"
+        };
+        let searches = self
+            .execute(filings.iter().map(|f| f.search(search_tool)).collect())
+            .await?;
+        let mut candidates = filings
+            .iter()
+            .zip(&searches)
+            .map(|(f, r)| f.candidates(r))
+            .collect::<Vec<_>>();
+        let mut retry = vec![];
+        let mut slots = vec![];
+        for (i, filing) in filings.iter().enumerate() {
+            if candidates[i].is_empty() {
+                if let Some(call) =
+                    filing.targeted_search(&searches[i], &self.req.evidence, search_tool)
+                {
+                    retry.push(call);
+                    slots.push(i);
+                }
+            }
+        }
+        self.req.evidence.extend(searches);
+        if !retry.is_empty() {
+            for (i, r) in slots.into_iter().zip(self.execute(retry).await?) {
+                candidates[i] = filings[i].candidates(&r);
+                self.req.evidence.push(r);
+            }
+        }
+        let mut pending = filings
+            .iter()
+            .zip(candidates)
+            .filter(|(_, urls)| !urls.is_empty())
+            .map(|(f, urls)| (f, urls, Vec::new()))
+            .collect::<Vec<_>>();
+        for index in 0..2 {
+            let reads = pending
+                .iter()
+                .filter_map(|(_, urls, _)| urls.get(index))
+                .map(|url| research::call("web_fetch", json!({"url":url,"filing_probe":true})))
+                .collect::<Vec<_>>();
+            if reads.is_empty() {
+                break;
+            }
+            let mut direct = self.execute(reads).await?;
+            let mut records = direct.iter_mut();
+            pending.retain_mut(|(filing, urls, unread)| {
+                let Some(url) = urls.get(index) else {
+                    return true;
+                };
+                let receipt = records.next().expect("one receipt per URL");
+                if !research::read(receipt) {
+                    unread.push(url.clone())
+                }
+                !filing.verify(receipt, &self.req.evidence)
+            });
+            self.req.evidence.extend(direct);
+        }
+        // An unavailable page is a lead. A readable but unrelated document
+        // is rejected, and must not be advertised even as a lead.
+        pending.retain(|(_, _, unread)| !unread.is_empty());
+        if !deepseek {
+            for (filing, _, urls) in pending {
+                // Record a lead on the failed read; don't call model-hosted
+                // DeepSeek tools on an unrelated provider.
+                if let Some(r) = self
+                    .req
+                    .evidence
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.name == "web_fetch" && r.args["url"] == urls[0])
+                {
+                    filing.mark_unread(r, &urls);
+                }
+            }
+        } else if !pending.is_empty() {
+            let calls = pending
+                .iter()
+                .map(|(_, _, urls)| research::call("deepseek_fetch", json!({"url":urls[0]})))
+                .collect();
+            let mut results = self.execute(calls).await?;
+            for ((filing, _, urls), record) in pending.into_iter().zip(&mut results) {
+                if !filing.verify(record, &self.req.evidence) {
+                    filing.mark_unread(record, &urls);
+                }
+            }
+            self.req.evidence.extend(results);
+        }
+        Ok(())
+    }
+    async fn calculate_inputs(&mut self) -> Result<()> {
+        let Some(request) = crate::scenario::input_request(&self.req) else {
+            return Ok(());
+        };
+        let supplied = pe_verify::explicit_capacity(&self.req.question)
+            .or_else(|| pe_verify::explicit_margin(&self.req.question))
+            .map(|s| (s, None))
+            .or_else(|| pe_verify::explicit_portfolio(&self.req));
+        if let Some((inputs, baseline)) = supplied {
+            let mut args = json!(inputs);
+            if let Some(base) = baseline {
+                args["baseline"] = json!(base);
+            }
+            let receipts = self
+                .execute(vec![research::call("scenario_calc", args)])
+                .await?;
+            self.req.evidence.extend(receipts);
+            return Ok(());
+        }
+        let msgs = [
+            message("system", crate::scenario::INPUTS),
+            message("user", request),
+        ];
+        let result = self
+            .rt
+            .request(
+                Request {
+                    phase: Phase::Inputs,
+                    level: crate::ThinkingLevel::Off,
+                    messages: &msgs,
+                    tools: &[],
+                },
+                &mut self.stream,
+            )
+            .await;
+        self.stream.check()?;
+        // A provider with no JSON mode must still be able to answer via the normal tools.
+        let Some(mut args) = result
+            .ok()
+            .and_then(|r| serde_json::from_str::<Value>(&r.content).ok())
+            .filter(|v| v["kind"].is_string())
+        else {
+            return Ok(());
+        };
+        pe_verify::bind_comparison(&self.req.question, &self.req.previous_evidence, &mut args);
+        let receipts = self
+            .execute(vec![research::call("scenario_calc", args)])
+            .await?;
+        self.req.evidence.extend(receipts);
+        Ok(())
+    }
     async fn generate(&mut self) -> Result<String> {
         let mut msgs = self.messages();
-        let rt = &self.rt;
+        let rt = self.rt.clone();
         for step in 0..=12 {
             let schemas = if step < 12 {
                 self.scope.schemas.as_slice()
@@ -223,53 +829,8 @@ impl Turn {
                 return Ok(reply.content);
             }
             ensure!(!schemas.is_empty(), "工具循环超出上限");
-            msgs.push(reply.history());
-            let begin = Instant::now();
-            let calls = reply
-                .calls
-                .into_values()
-                .map(|call| {
-                    let scope = self.scope.clone();
-                    let events = self.stream.events.clone();
-                    async move {
-                        let name = call.function.name;
-                        let id = call.id;
-                        (events)(StreamEvent::ToolStart {
-                            id: id.clone(),
-                            name: name.clone(),
-                        });
-                        let args = serde_json::from_str::<Value>(&call.function.arguments);
-                        let (args, result) = match args {
-                            Ok(a) => {
-                                let r = rt.tool(&name, a.clone(), scope).await;
-                                (a, r)
-                            }
-                            Err(e) => (Value::Null, Err(e.into())),
-                        };
-                        let ok = result.is_ok();
-                        let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-                        let partial = result["partial"] == true
-                            || result["truncated"] == true
-                            || result["status"] == "partial";
-                        (events)(StreamEvent::ToolEnd {
-                            id: id.clone(),
-                            name: name.clone(),
-                            ok,
-                        });
-                        Receipt {
-                            id,
-                            name,
-                            args,
-                            ok,
-                            result,
-                            partial,
-                        }
-                    }
-                })
-                .collect::<Vec<_>>();
-            self.stream.timing.tool_calls += calls.len() as u32;
-            let receipts = tokio::select! {biased; _=self.stream.cancel.cancelled()=>bail!("轮次已取消"), v=join_all(calls)=>v};
-            self.stream.timing.tool_ms += begin.elapsed().as_millis() as u64;
+            msgs.push(reply.history(rt.config.wire_style()));
+            let receipts = self.execute(reply.calls.into_values().collect()).await?;
             let mut formal = None;
             for r in receipts {
                 if r.name == "report_save" && r.ok {
@@ -279,7 +840,9 @@ impl Turn {
                 }
                 let result = serde_json::to_string(&r.result)?;
                 msgs.push(json!({"role":"tool","tool_call_id":r.id,"content":result}));
-                if tools::source(&r.name) {
+                if r.name == "history_search" && r.ok {
+                    research::journal::record_search(&mut self.req, &r.result);
+                } else if tools::source(&r.name) {
                     self.req.evidence.push(r);
                 }
             }
@@ -296,35 +859,136 @@ impl Turn {
         let ledger = self
             .prepared
             .get_or_init(|| PreparedVerification::new(&self.req));
-        let report = ledger.verify(body, self.req.limit, self.req.report);
+        let mut report = ledger.verify(body, self.req.limit, self.req.report);
+        let scan = self
+            .req
+            .evidence
+            .iter()
+            .find(|r| r.ok && r.result["text_unavailable"] == true);
+        if scan.is_some() {
+            report.can_skip_llm_audit = false;
+        }
+        if self.needs_source
+            && !self.req.evidence.iter().any(research::read)
+            && !(scan.is_some() && self.req.previous_evidence.iter().any(research::read))
+        {
+            if let Some(scan) =
+                scan.filter(|_| !report.warnings.iter().any(|f| f.code == Code::UnreadPage))
+            {
+                report.warnings.push(Finding {
+                    severity: pe_verify::Severity::Warning,
+                    code: Code::UnreadPage,
+                    claim: format!(
+                        "{} 第{}页",
+                        scan.result["file"].as_str().unwrap_or("PDF"),
+                        scan.result["page"]
+                    ),
+                    correction: "该页未能提取文字，不能据此判定是否披露。请补充可读原件。".into(),
+                });
+            } else if scan.is_none() {
+                report.blocking_issues.push(Finding{
+                severity:pe_verify::Severity::Blocking,code:Code::MissingPrimarySource,
+                claim:"未读到有效原文".into(),correction:"请核对附件是否可解析、页面是否含文字，或提供可直接核实的原始资料。检索摘要和目录不能支撑披露结论。".into()
+            });
+            }
+            report.can_skip_llm_audit = false;
+        }
         self.stream.timing.l0_verify_calls += 1;
         self.stream.timing.l0_verify_ms += started.elapsed().as_millis() as u64;
         report
     }
     fn set_text(&mut self, body: String) {
+        let body = crate::official::cite_copies(&self.req, body);
         let checked = self.check_text(&body);
         self.accept_text(body, checked);
     }
+    // Never trade the last readable answer for an incomplete reply, reviewer
+    // JSON, a generic placeholder or a revision introducing a new hard error.
+    fn accept_revision(&mut self, body: String) -> Result<()> {
+        let text = crate::official::cite_copies(&self.req, body);
+        let checked = self.check_text(&text);
+        ensure!(
+            !checked
+                .blocking_issues
+                .iter()
+                .any(|f| matches!(f.code, Code::InternalMetaLeak | Code::EmptyDraft)),
+            "修订未取得可交付的研究正文，已保留此前的正文"
+        );
+        ensure!(text != self.out.text, "未获得实质修改");
+        if !self
+            .out
+            .verification
+            .blocking_issues
+            .iter()
+            .any(|f| matches!(f.code, Code::InternalMetaLeak | Code::EmptyDraft))
+        {
+            ensure!(
+                checked.blocking_issues.iter().all(|f| self
+                    .out
+                    .verification
+                    .blocking_issues
+                    .contains(f)),
+                "修订新增可确定的错误，已保留可用正文"
+            );
+        }
+        self.preserve_substance(&text, &checked)?;
+        self.accept_text(text, checked);
+        Ok(())
+    }
+    // A short disclaimer cannot replace an entire sourced answer. This
+    // check is intentionally limited to wholesale loss of evidence and
+    // figures. Legitimate corrections can change individual values.
+    fn preserve_substance(&self, text: &str, next: &VerifyReport) -> Result<()> {
+        let old = &self.out.verification;
+        let grounded = |v: &VerifyReport| {
+            !v.verified_facts.is_empty()
+                || !v.matched_anchors.is_empty()
+                || !v.content_anchors.is_empty()
+        };
+        if old.blocking_issues.is_empty()
+            && grounded(old)
+            && !grounded(next)
+            && next.visible_chars.saturating_mul(3) < old.visible_chars
+            && self.out.text.contains(|c: char| c.is_ascii_digit())
+            && !text.contains(|c: char| c.is_ascii_digit())
+        {
+            bail!("修订遗漏全部数值与依据，已保留可用正文");
+        }
+        Ok(())
+    }
     fn accept_text(&mut self, body: String, checked: VerifyReport) {
+        self.out.views.clear();
+        self.out.skipped_views = 0;
         self.out.verification = checked;
         self.req.draft.clone_from(&body);
         self.out.text = body;
     }
-    fn blockers(&self) -> Vec<String> {
-        self.out
-            .verification
-            .blocking_issues
-            .iter()
-            .map(|f| format!("{}　{}", f.claim, f.correction))
-            .collect()
-    }
     fn findings(&self) -> Vec<Finding> {
         let v = &self.out.verification;
-        v.blocking_issues
+        let (unbound, others): (Vec<_>, Vec<_>) = v
+            .warnings
             .iter()
-            .chain(&v.warnings)
+            .partition(|f| f.code == Code::UnsupportedValue);
+        let mut list = v
+            .blocking_issues
+            .iter()
+            .chain(others)
             .cloned()
-            .collect()
+            .collect::<Vec<_>>();
+        // A missed local binding is a review cue, not a list of errors.
+        if !unbound.is_empty() {
+            list.push(Finding {
+                severity: pe_verify::Severity::Warning,
+                code: Code::UnsupportedValue,
+                claim: unbound
+                    .iter()
+                    .map(|f| f.claim.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                correction: "这些数值或算式未唯一绑定，按题设、原件和推导独立判断。".into(),
+            });
+        }
+        list
     }
     fn report_draft(&self) -> Option<&str> {
         self.report_path.as_ref().map(|_| self.out.text.as_str())
@@ -336,128 +1000,170 @@ impl Turn {
             &self.findings(),
             issues,
         ))?;
-        let mut msgs = vec![
+        let msgs = [
             message(
                 "system",
                 format!("{}{}", prompts::REPAIR, prompts::budget(self.req.limit)),
             ),
             message("user", payload),
         ];
-        for attempt in 0..2 {
-            let reply = self
-                .rt
-                .request(
-                    Request {
-                        phase: Phase::Repair,
-                        level: self.rt.config.repair_thinking,
-                        messages: &msgs,
-                        tools: &[],
+        let reply = self
+            .rt
+            .request(
+                Request {
+                    phase: Phase::Repair,
+                    level: if self.req.report {
+                        self.rt.config.report_repair_thinking
+                    } else {
+                        self.rt.config.repair_thinking
                     },
-                    &mut self.stream,
-                )
-                .await?;
-            ensure!(
-                reply.calls.is_empty() && !reply.content.trim().is_empty(),
-                "修订未得到完整答文"
-            );
-            if !looks_like_audit_json(&reply.content) {
-                let checked = self.check_text(&reply.content);
-                ensure!(
-                    !checked
-                        .blocking_issues
-                        .iter()
-                        .any(|f| f.code == Code::InternalMetaLeak),
-                    "修订仍含内部过程，已保留原稿"
-                );
-                self.accept_text(reply.content, checked);
-                return Ok(());
-            }
-            if attempt == 0 {
-                msgs.push(message(
-                    "user",
-                    "上次返回了审稿对象。请直接回答原题，交付修订后的研究正文。",
-                ));
-            }
-        }
-        bail!("连续两次修订均返回审稿对象，已保留修订前的正文")
+                    messages: &msgs,
+                    tools: &[],
+                },
+                &mut self.stream,
+            )
+            .await?;
+        ensure!(
+            reply.finish == "stop"
+                && reply.calls.is_empty()
+                && !looks_like_audit_json(&reply.content)
+                && !reply.content.trim().is_empty(),
+            "修订未取得可交付的研究正文"
+        );
+        self.accept_revision(reply.content)
     }
-    async fn prepare(&mut self) -> Result<()> {
+    async fn prepare(&mut self, auto_read: bool) -> Result<()> {
+        if auto_read {
+            self.read_materials().await?;
+            self.public_filings().await?;
+            self.calculate_inputs().await?;
+        }
+        let start = self.req.evidence.len();
         let body = self.generate().await?;
+        self.complete_tables(start).await?;
         ensure!(
             !looks_like_audit_json(&body),
             "初稿返回审稿对象，未取得可交付正文"
         );
         self.set_text(body);
-        let hard = self.blockers();
-        if !hard.is_empty() {
-            self.repair(&hard).await?;
+        // Refresh the ledger once, before review. Reading a page is not
+        // proof of a claim. It must also reach the local checks and reviewer.
+        let reads = self
+            .out
+            .verification
+            .missing_pages
+            .iter()
+            .map(|(file, page)| {
+                research::call("pdf_read", json!({"mode":"page","file":file,"page":page}))
+            })
+            .chain(
+                self.out
+                    .verification
+                    .missing_lines
+                    .iter()
+                    .map(|(file, start, count)| {
+                        research::call(
+                            "text_read",
+                            json!({"file":file,"start":start,"count":count}),
+                        )
+                    }),
+            )
+            .take(3)
+            .collect::<Vec<_>>();
+        if !reads.is_empty() {
+            let pages = self.execute(reads).await?;
+            let start = self.req.evidence.len();
+            self.req.evidence.extend(pages);
+            self.complete_tables(start).await?;
+            self.prepared.take();
+            self.set_text(self.out.text.clone());
         }
         Ok(())
     }
     async fn review(&mut self) -> Result<AuditVerdict> {
-        let mut msgs = vec![
+        self.out.reason.clear();
+        let findings = self.findings();
+        let packet = audit_packet(&self.req, self.report_draft(), &findings);
+        let msgs = [
             message("system", prompts::AUDIT),
-            message(
-                "user",
-                serde_json::to_string(&audit_packet(
-                    &self.req,
-                    self.report_draft(),
-                    &self.findings(),
-                ))?,
-            ),
+            message("user", serde_json::to_string(&packet)?),
         ];
         (self.stream.events)(StreamEvent::AuditStarted);
+        let result = self
+            .rt
+            .request(
+                Request {
+                    phase: Phase::Audit,
+                    level: self.rt.config.audit_thinking,
+                    messages: &msgs,
+                    tools: &[],
+                },
+                &mut self.stream,
+            )
+            .await;
+        self.stream.check()?;
         let mut verdict = AuditVerdict::Unavailable;
-        let mut diagnostic = String::new();
-        for attempt in 0..2 {
-            let reply = self
-                .rt
-                .request(
-                    Request {
-                        phase: Phase::Audit,
-                        level: if attempt == 0 {
-                            self.rt.config.audit_thinking
-                        } else {
-                            crate::ThinkingLevel::Off
-                        },
-                        messages: &msgs,
-                        tools: &[],
-                    },
-                    &mut self.stream,
-                )
-                .await;
-            let m = match reply {
-                Ok(m) => m,
-                Err(e) => {
-                    if !diagnostic.is_empty() {
-                        diagnostic.push_str("；格式重试请求失败：");
-                    }
-                    diagnostic.push_str(&e.to_string());
-                    break;
+        match result {
+            Ok(reply) => {
+                let (decision, suggestions) = parse_review(&reply.content, Some(&reply.finish));
+                verdict = decision;
+                if let Some(items) = suggestions {
+                    (self.out.views, self.out.skipped_views) = pe_verify::views::bind(
+                        &items,
+                        &self.out.text,
+                        self.completed_turns,
+                        &self.req.prior_views,
+                    );
                 }
-            };
-            verdict = parse_audit_verdict(&m.content, Some(&m.finish));
-            if verdict != AuditVerdict::Unavailable {
-                break;
+                if verdict == AuditVerdict::Unavailable
+                    && self.stream.timing.audit_format_calls == 0
+                {
+                    if let Some(format) = pe_verify::review_packet::FormatRequest::from_response(
+                        &reply.content,
+                        &reply.finish,
+                    ) {
+                        let messages = [
+                            message("system", prompts::FORMAT),
+                            message("user", serde_json::to_string(&format)?),
+                        ];
+                        if let Ok(fixed) = self
+                            .rt
+                            .request(
+                                Request {
+                                    phase: Phase::AuditFormat,
+                                    level: crate::ThinkingLevel::Off,
+                                    messages: &messages,
+                                    tools: &[],
+                                },
+                                &mut self.stream,
+                            )
+                            .await
+                        {
+                            verdict = format.confirm(&fixed.content, &fixed.finish);
+                        }
+                    }
+                }
+                if verdict == AuditVerdict::Unavailable {
+                    self.out.reason = match reply.finish.as_str() {
+                        "stop" => "未收到明确且有效的审校判定",
+                        "length" => "审校达到长度限制，未取得完整判定",
+                        _ => "审校结果不完整",
+                    }
+                    .into();
+                }
             }
-            let preview: String = m.content.chars().take(200).collect();
-            diagnostic = format!("finish_reason={}，响应前200字符：{}", m.finish, preview);
-            if attempt == 0 {
-                msgs.push(message("user", r#"上一次审校响应未按严格 JSON 输出。请重新核对同一份材料，仅输出 {"pass":true,"issues":[]} 或 {"pass":false,"issues":["具体问题与改法"]}。"#));
-            }
+            Err(e) => self.out.reason = e.to_string(),
         }
-        let reason = (verdict == AuditVerdict::Unavailable).then_some(diagnostic);
-        if let Some(reason) = &reason {
-            self.out.reason.clone_from(reason);
-        }
+        self.stream.check()?;
+        self.out.reviewed_sha256 = Some(self.out.verification.draft_sha256.clone());
         self.out.audit.push(verdict.clone());
         (self.stream.events)(StreamEvent::AuditCompleted {
             verdict: verdict.clone(),
-            reason,
+            reason: (verdict == AuditVerdict::Unavailable).then(|| self.out.reason.clone()),
         });
-        self.stream.check()?;
         Ok(verdict)
     }
+
     fn compression_candidate(&mut self, m: &crate::llm::Reply) -> Result<VerifyReport> {
         ensure!(
             m.finish == "stop" && m.calls.is_empty() && !m.content.trim().is_empty(),
@@ -473,9 +1179,19 @@ impl Turn {
         {
             bail!("压缩引入本地硬错：{}　{}", f.claim, f.correction);
         }
+        if let Some(f) = next.warnings.iter().find(|f| {
+            f.code == Code::UnsupportedValue
+                && !old.warnings.contains(f)
+                && !pe_verify::has_displayed_number(&self.out.text, &f.claim)
+        }) {
+            bail!("压缩新增缺少依据的数值：{}", f.claim);
+        }
         for (types, label) in [
-            (&["url:"][..], "官方链接"),
-            (&["page:", "cell:"][..], "页码或单元格"),
+            (&["url:", "printed-link:"][..], "官方链接"),
+            (
+                &["page:", "web-page:", "cell:", "line:"][..],
+                "页码、行号或单元格",
+            ),
         ] {
             let mut anchors = old
                 .content_anchors
@@ -495,161 +1211,215 @@ impl Turn {
                     .any(|f| old.verified_facts.contains(f)),
             "压缩移除了全部原有已核实数值"
         );
+        ensure!(
+            old.matched_anchors.is_empty()
+                || next
+                    .matched_anchors
+                    .iter()
+                    .any(|f| old.matched_anchors.contains(f)),
+            "压缩移除了全部原文数值依据"
+        );
+        self.preserve_substance(&m.content, &next)?;
         ensure!(next.visible_chars < old.visible_chars, "压缩没有缩短答文");
         Ok(next)
     }
 
-    async fn compress(&mut self) -> Result<()> {
-        let Some(limit) = self.req.limit else {
-            return Ok(());
-        };
-        let mut feedback = String::new();
-        if self.out.verification.over_limit_by > 0 && self.compressions_left > 0 {
-            self.compressions_left -= 1;
-            let current = self.out.verification.visible_chars;
-            let anchors = self
-                .out
-                .verification
-                .content_anchors
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let msgs = [
-                message("system", prompts::compress(current, limit)),
-                message("user", format!(
-                    "原题：{}\n已核验的核心出处：\n{anchors}\n如有官方链接，至少保留其中 1 个；如有页码或单元格，至少保留其中 1 处。不要编造新数字。\n{feedback}\n完整待压缩正文：\n{}",
-                    self.req.question, self.out.text
-                )),
-            ];
-            let result = self
-                .rt
-                .request(
-                    Request {
-                        phase: Phase::Compression,
-                        level: crate::ThinkingLevel::Off,
-                        messages: &msgs,
-                        tools: &[],
-                    },
-                    &mut self.stream,
-                )
-                .await;
-            self.stream.check()?;
-            match result.and_then(|m| self.compression_candidate(&m).map(|next| (m.content, next)))
-            {
-                Ok((text, next)) => {
-                    self.accept_text(text, next);
-                    feedback.clear();
-                }
-                Err(e) => feedback = format!("压缩候选未采纳：{e}。"),
-            }
-        }
-        if self.out.verification.over_limit_by > 0 {
-            let note = format!(
-                "{feedback}保留完整答文，仍超 {} 字",
-                self.out.verification.over_limit_by
-            );
-            ensure!(
-                !self.req.report
-                    && self.out.audit.last() == Some(&AuditVerdict::Approved)
-                    && self.blockers().is_empty(),
-                "{note}"
-            );
-            self.out.reason = note;
-        }
+    async fn compress(&mut self, limit: usize) -> Result<()> {
+        let anchors = self
+            .out
+            .verification
+            .content_anchors
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msgs = [
+            message("system",prompts::compress(self.out.verification.visible_chars, limit)),
+            message("user", format!(
+                "原题只供理解，不要重答。不得增删问项或增加任何事实、计算和链接。保留已有的关键出处及官方链接。printed-link 仅为原文所列网址。\n原题：{}\n可用出处：\n{anchors}\n正文：\n{}",
+                self.req.question, self.out.text
+            )),
+        ];
+        let mut reply = self
+            .rt
+            .request(
+                Request {
+                    phase: Phase::Compression,
+                    level: crate::ThinkingLevel::Off,
+                    messages: &msgs,
+                    tools: &[],
+                },
+                &mut self.stream,
+            )
+            .await?;
+        reply.content = crate::official::cite_copies(&self.req, reply.content);
+        let next = self.compression_candidate(&reply)?;
+        self.accept_text(reply.content, next);
         Ok(())
     }
+
     async fn finish(&mut self) -> Result<()> {
-        ensure!(
-            self.blockers().is_empty(),
-            "本地核验未通过：{}",
-            self.blockers().join("；")
-        );
+        let check = &self.out.verification;
+        if check
+            .blocking_issues
+            .iter()
+            .any(|f| f.code == Code::MissingPrimarySource)
+            || check.warnings.iter().any(|f| f.code == Code::UnreadPage)
+                && (self.req.report
+                    || !self
+                        .req
+                        .evidence
+                        .iter()
+                        .chain(&self.req.previous_evidence)
+                        .any(research::read))
+        {
+            bail!("缺少可核对的原文");
+        }
         if self.req.report {
             ensure!(self.report_path.is_some(), "未提交 report_save 报告正文");
-            self.compress().await?;
+        } else if check.can_skip_llm_audit
+            && !self.rt.config.require_chat_review
+            && !self.rt.config.async_chat_audit
+        {
+            self.out.status = Status::Completed;
+            return Ok(());
         }
-        if self.req.report || !self.out.verification.can_skip_llm_audit {
-            let mut v = self.review().await?;
-            if let AuditVerdict::Rejected(issues) = v {
-                self.repair(&issues).await?;
-                ensure!(
-                    self.blockers().is_empty(),
-                    "修订后仍有本地硬错：{}",
-                    self.blockers().join("；")
-                );
+        // Audit the chosen text, including when shortening makes it look like
+        // a simple lookup. Keep the original chat answer if shortening fails.
+        // A known hard error goes straight to review and one budgeted repair.
+        let mut compression_failure = None;
+        if check.blocking_issues.is_empty() && check.over_limit_by > 0 {
+            if let Err(error) = self.compress(self.req.limit.unwrap()).await {
+                self.stream.check()?;
                 if self.req.report {
-                    self.compress().await?;
+                    return Err(error);
                 }
-                v = self.review().await?;
+                compression_failure = Some(error);
             }
-            verdict_ok(&v, &self.out.reason)?;
         }
-        self.out.reason.clear();
-        if !self.req.report {
-            self.compress().await?;
+        let mut verdict = self.review().await?;
+        if let Some(error) = compression_failure {
+            self.out.reason = format!("压缩未采纳。{error}。{}", self.out.reason);
         }
-        self.stream.check()?;
+        if verdict == AuditVerdict::Unavailable {
+            bail!("独立审校未完成。{}", self.out.reason);
+        }
+        let hard = !self.out.verification.blocking_issues.is_empty();
+        if hard || matches!(verdict, AuditVerdict::Rejected(_)) {
+            let issues = match &verdict {
+                AuditVerdict::Rejected(items) => items.as_slice(),
+                _ => &[],
+            };
+            self.repair(issues).await?;
+            self.stream.check()?;
+            ensure!(
+                self.out.verification.blocking_issues.is_empty(),
+                "终稿仍有本地核验疑点"
+            );
+            if self.req.report {
+                verdict = self.review().await?;
+            }
+        }
+        let over = self.out.verification.over_limit_by;
+        if over > 0 {
+            ensure!(!self.req.report, "报告超出 {over} 字");
+            self.out
+                .reason
+                .push_str(&format!("保留完整答文，仍超 {over} 字"));
+        }
+        let local = &self.out.verification;
+        if self.out.reviewed_sha256.as_deref() != Some(&local.draft_sha256) {
+            // Only a successfully accepted repair changes this hash. Retain the
+            // original verdict for provenance, never approve a different text.
+            ensure!(
+                !self.req.report
+                    && self.stream.timing.revision_rounds == 1
+                    && self.stream.timing.repair_calls > 0
+                    && local.blocking_issues.is_empty()
+                    && !local.warnings.iter().any(|f| f.code == Code::UnreadPage),
+                "修改后的正文仍需核对。{}",
+                self.out.reason
+            );
+            if let (true, AuditVerdict::Rejected(issues)) =
+                (self.rt.config.check_chat_revisions, &verdict)
+            {
+                let check = self
+                    .rt
+                    .check_revision(&self.req.question, issues, &self.out.text, &mut self.stream)
+                    .await?;
+                self.out.status = if check.resolved() {
+                    Status::RevisionChecked
+                } else {
+                    if !self.out.reason.is_empty() {
+                        self.out.reason.push('。');
+                    }
+                    self.out.reason.push_str(check.summary());
+                    Status::Partial
+                };
+                self.out.revision_check = Some(check);
+            } else {
+                self.out.status = Status::LocallyRechecked;
+            }
+            return Ok(());
+        }
+        ensure!(
+            verdict == AuditVerdict::Approved,
+            "终稿未通过独立审校。{}",
+            self.out.reason
+        );
         self.out.status = Status::Completed;
         Ok(())
     }
-    async fn background_review(&mut self) -> Result<Vec<String>> {
-        let mut verdict = self.review().await?;
-        if let AuditVerdict::Rejected(issues) = verdict {
-            let safe = self.out.text.clone();
-            self.repair(&issues).await?;
-            let hard = self.blockers();
-            if !hard.is_empty() {
-                self.set_text(safe);
-                self.out.status = Status::ReviewedWithIssues;
-                let issues = [issues, hard].concat();
-                self.out.reason = issues.join("；");
-                return Ok(issues);
-            }
-            verdict = self.review().await?;
-            if verdict != AuditVerdict::Approved {
-                // The revision has never passed independent review. Keep the L0-checked draft the user saw.
-                self.set_text(safe);
-                if let AuditVerdict::Rejected(second) = &mut verdict {
-                    for first in issues {
-                        if !second.contains(&first) {
-                            second.push(first);
-                        }
-                    }
+
+    fn guard_delivery(&mut self) {
+        let check = &self.out.verification;
+        let triggers: Vec<_> = check
+            .blocking_issues
+            .iter()
+            .filter(|f| matches!(f.code, Code::InternalMetaLeak | Code::EmptyDraft))
+            .cloned()
+            .collect();
+        if triggers.is_empty() {
+            return;
+        }
+        let mut guard = crate::DeliveryGuard {
+            original_sha256: check.draft_sha256.clone(),
+            triggers,
+            recovered: false,
+        };
+        // Only trim known process markers from the last complete chat answer.
+        // Never promote this fallback to approval or put it into a report.
+        if !self.req.report
+            && guard
+                .triggers
+                .iter()
+                .all(|f| f.code == Code::InternalMetaLeak)
+        {
+            if let Some(body) =
+                pe_verify::accounting::strip_process_markers(&self.out.text, &guard.triggers)
+            {
+                let checked = self.check_text(&body);
+                if !checked
+                    .blocking_issues
+                    .iter()
+                    .any(|f| matches!(f.code, Code::InternalMetaLeak | Code::EmptyDraft))
+                {
+                    self.accept_text(body, checked);
+                    self.out.status = Status::Partial;
+                    guard.recovered = true;
                 }
             }
         }
-        match verdict {
-            AuditVerdict::Approved => {
-                self.out.reason.clear();
-                self.compress().await?;
-                self.out.status = Status::Completed;
-                Ok(Vec::new())
-            }
-            AuditVerdict::Rejected(issues) => {
-                self.out.status = Status::ReviewedWithIssues;
-                self.out.reason = issues.join("；");
-                Ok(issues)
-            }
-            AuditVerdict::Unavailable => {
-                self.out.status = Status::Partial;
-                Ok(vec![self.out.reason.clone()])
-            }
-        }
-    }
-    fn persist(&mut self, background: bool) -> Result<()> {
-        // The first draft can itself contain process notes. If repair failed there is no clean fallback.
-        if self
-            .out
-            .verification
-            .blocking_issues
-            .iter()
-            .any(|f| f.code == Code::InternalMetaLeak)
-        {
+        if !guard.recovered {
             self.set_text(String::new());
             self.out.status = Status::Failed;
-            self.out.reason = "未取得可交付的研究正文".into();
         }
+        self.out.delivery_guard = Some(guard);
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.out.model_failure = self.stream.model_failure;
+        self.guard_delivery();
         self.out.sources.clone_from(&self.req.evidence);
         self.out.citation_versions = self
             .out
@@ -659,42 +1429,46 @@ impl Turn {
             .filter_map(|a| {
                 let source = a
                     .strip_prefix("cell:")
+                    .or_else(|| a.strip_prefix("line:"))
                     .or_else(|| a.strip_prefix("page:"))?;
                 let (file, _) = source.rsplit_once('#')?;
                 Some((file.to_owned(), self.req.materials.get(file)?.version))
             })
             .collect();
+        // Propagate dependencies through dialogue-only turns as well, so
+        // replacing a file cannot resurrect its old numbers two turns later.
+        for row in &self.scope.history {
+            if row["text"].is_string() || row["conversation_only"].is_object() {
+                for (name, version) in research::journal::source_versions(row) {
+                    if let Some(m) = self
+                        .req
+                        .materials
+                        .get(name)
+                        .filter(|m| u64::from(m.version) == version)
+                    {
+                        self.out.citation_versions.insert(name.into(), m.version);
+                    }
+                }
+            }
+        }
         self.out.timing = self.stream.timing.clone();
         self.out.prompt_cache_hit_tokens = self.out.timing.cached_input_tokens;
         self.out.timing.total_ms = self.stream.start.elapsed().as_millis() as u64;
-        if self.out.status == Status::Pending {
-            self.out.pending_delivery_ms = Some(self.out.timing.total_ms);
-        }
         let publish_path = self
             .report_path
             .as_deref()
             .filter(|_| self.out.status == Status::Completed);
         self.rt.tools.persist(
             &mut self.out,
-            background,
             &self.stream,
             publish_path,
             &self.req.materials,
         )?;
-        if !background {
-            (self.stream.events)(StreamEvent::TurnDelivered {
-                id: self.out.id.clone(),
-                status: self.out.status,
-                text: self.out.text.clone(),
-            });
-        }
+        (self.stream.events)(StreamEvent::TurnDelivered {
+            id: self.out.id.clone(),
+            status: self.out.status,
+            text: self.out.text.clone(),
+        });
         Ok(())
-    }
-}
-fn verdict_ok(v: &AuditVerdict, detail: &str) -> Result<()> {
-    match v {
-        AuditVerdict::Approved => Ok(()),
-        AuditVerdict::Rejected(issues) => Err(anyhow!("独立审校退回：{}", issues.join("；"))),
-        AuditVerdict::Unavailable => bail!("独立审校不可用。{detail}"),
     }
 }

@@ -11,6 +11,17 @@ pub struct Number {
     pub end: usize,
     pub raw: String,
 }
+impl Number {
+    pub(crate) fn count_label(&self) -> Option<char> {
+        if self.unit != Unit::Count {
+            return None;
+        }
+        self.raw
+            .chars()
+            .last()
+            .map(|c| if c == '筆' { '笔' } else { c })
+    }
+}
 pub(crate) fn written_unit(s: &str) -> Unit {
     match s {
         "千元" => Unit::QianYuan,
@@ -65,11 +76,20 @@ pub fn is_money(u: Unit) -> bool {
             | Unit::WanYiYuan
     )
 }
+pub fn is_shares(u: Unit) -> bool {
+    matches!(
+        u,
+        Unit::Shares | Unit::WanShares | Unit::BaiWanShares | Unit::YiShares
+    )
+}
 pub fn rounded(n: Decimal, shown: &Number) -> bool {
-    n.round_dp_with_strategy(shown.places, RoundingStrategy::MidpointAwayFromZero) == shown.value
+    display(n, shown.places) == shown.value
+}
+pub(crate) fn display(value: Decimal, places: u32) -> Decimal {
+    value.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
 }
 pub fn converted(value: Decimal, from: Unit, to: Unit) -> Option<Decimal> {
-    if from == to || to == Unit::Unknown || from == Unit::Unknown {
+    if from == to {
         return Some(value);
     }
     Quantity {
@@ -80,8 +100,52 @@ pub fn converted(value: Decimal, from: Unit, to: Unit) -> Option<Decimal> {
     .converted(to)
 }
 pub fn matches(value: Decimal, unit: Unit, n: &Number) -> bool {
+    if unit == Unit::Unknown || n.unit == Unit::Unknown {
+        return unit == n.unit && n.value == value;
+    }
     converted(value, unit, n.unit).is_some_and(|x| rounded(x, n))
 }
+/// Document addresses and calendar dates have their own checks. Exclude
+/// complete spans, never a number just because it looks like a long ID.
+pub(crate) fn metadata_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = patterns::source_url()
+        .find_iter(text)
+        .map(|m| m.range())
+        .collect::<Vec<_>>();
+    // Q1, H2 and their Chinese equivalents refer to subperiods. The
+    // final digit must not become an independent financial claim.
+    spans.extend(
+        patterns::financial_period()
+            .find_iter(text)
+            .filter(|m| {
+                matches!(
+                    pe_core::Period::parse(m.as_str()),
+                    pe_core::Period::Quarter(..)
+                        | pe_core::Period::Half(..)
+                        | pe_core::Period::NineMonth(_)
+                )
+            })
+            .map(|m| m.range()),
+    );
+    for m in patterns::calendar_token().find_iter(text) {
+        if text[..m.start()].ends_with(|ch: char| ch.is_ascii_digit())
+            || text[m.end()..].starts_with(|ch: char| ch.is_ascii_digit())
+        {
+            continue;
+        }
+        let token = m.as_str();
+        if token.ends_with('年')
+            || matches!(
+                pe_core::Period::parse(&token.replace(['/', '.'], "-")),
+                pe_core::Period::Date(_)
+            )
+        {
+            spans.push(m.range());
+        }
+    }
+    spans
+}
+
 pub fn metadata(text: &str, n: &Number) -> bool {
     let before = &text[..n.start];
     let after = &text[n.end..];

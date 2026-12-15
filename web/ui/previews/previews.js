@@ -137,7 +137,10 @@ async function renderPreview(f, v) {
   box.className = 'd-preview';
 
   try {
-    if (f.rustPreview && (EXCEL_PREVIEW.has(ext) || ext==='txt' || ext==='csv')) return await mountRustMaterial(f, v, token);
+    const citedText = /^L[1-9]/.test(previewState.requestedLocator || '');
+    if (f.rustPreview && (EXCEL_PREVIEW.has(ext) || ['txt', 'csv', 'tsv', 'json'].includes(ext) || citedText)) {
+      return await mountRustMaterial(f, v, token);
+    }
     if (ext === 'md' || ext === 'markdown') return await mountMarkdown(f, v, token);
     if (EXCEL_PREVIEW.has(ext)) return await mountExcel(f, v, token);
     if (ext === 'pdf') return await mountPdf(f, v, token);
@@ -146,6 +149,41 @@ async function renderPreview(f, v) {
   } catch (error) {
     if (token === previewState.token) box.innerHTML = previewFailure(error);
   }
+}
+
+// Use the worker's physical line numbering, including empty lines. Keep the
+// entire original text selectable, and never interpret markup from the file.
+function renderCitedText(box, text, locator) {
+  const match = /^L([1-9]\d*)(?:[–-]L?([1-9]\d*))?$/.exec(locator);
+  const pre = document.createElement('pre');
+  pre.className = 'prev-text';
+  box.replaceChildren(pre);
+  if (!match) {
+    pre.textContent = text;
+    return;
+  }
+  box.classList.add('cited-text');
+  const start = Number(match[1]);
+  const end = Number(match[2] || match[1]);
+  const lines = text.split(/\r?\n/);
+  if (text.endsWith('\n')) lines.pop();
+  if (end < start || end > lines.length) {
+    pre.textContent = text;
+    box.prepend('此版本未找到 ' + locator + '，请对照原文。');
+    return;
+  }
+  const selected = document.createElement('mark');
+  selected.className = 'cited-lines';
+  selected.textContent = lines.slice(start - 1, end).join('\n');
+  if (start > 1) pre.append(lines.slice(0, start - 1).join('\n') + '\n');
+  pre.append(selected);
+  if (end < lines.length) pre.append('\n' + lines.slice(end).join('\n'));
+  if (text.endsWith('\n')) pre.append('\n');
+  const caption = document.createElement('p');
+  caption.className = 'cited-lines-caption';
+  caption.textContent = '原文 · 第 ' + start + (end > start ? '–' + end : '') + ' 行';
+  box.prepend(caption);
+  selected.scrollIntoView({ block: 'center', behavior: 'instant' });
 }
 
 async function mountRustMaterial(f,v,token) {
@@ -178,7 +216,11 @@ async function mountRustMaterial(f,v,token) {
       } catch(error){ form.querySelector('output').textContent=error.message; }
     });
     box.querySelector('select').addEventListener('change',e=>{previewState.requestedLocator=e.target.value+'!A1';void renderPreview(f,v);});
-  }else{box.innerHTML='<pre class="prev-text">'+esc(data.text || '')+'</pre>';}
+  } else if (data.type === 'text') {
+    renderCitedText(box, data.text, locator);
+  } else {
+    throw new Error('此文件不支持文本定位');
+  }
 }
 
 /* ---------- preview: pdf ---------- */
@@ -1999,7 +2041,14 @@ function onPreviewWheel(event) {
 
 function openFile(id, version, locator = null) {
   const f = fileById(id);
-  if (!f) return;
+  if (!f) {
+    if (locator) toast('引用资料已移除，无法打开原文。');
+    return;
+  }
+  if (locator && version && !f.versions.some(item => item.v === version)) {
+    toast('引用版本不可用，请核对文件版本。');
+    return;
+  }
   const hadFocus = lastFocus;
   if (!taskOverlay.hidden) closeTask(false);
   state.openFileId = id;
@@ -2115,6 +2164,7 @@ function renderFileDialog() {
 }
 
 function selectVersion(v) {
+  if (v !== state.selectedVersion) previewState.requestedLocator = null;
   state.selectedVersion = v;
   renderFileDialog();
 }
@@ -2126,6 +2176,7 @@ async function restoreVersion() {
   if (!v) return;
   try {
     const updated = await api(`/api/materials/${f.id}/versions/${v.v}/restore`, { method: 'POST' });
+    previewState.requestedLocator = null;
     state.selectedVersion = updated.versions[0].v;
     upsertMaterial(updated);
     toast(`已恢复为 v${updated.versions[0].v}`);

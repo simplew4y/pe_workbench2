@@ -189,8 +189,16 @@ pub fn dashboard(
         "needs_review" | "running" => ("needs_review", "待复核", "review"),
         _ if result["undoneAt"].is_string() => ("updated", "已撤销本轮写回", "business"),
         _ if applied => ("updated", "已写回", "business"),
+        _ if result["writeback"]["approval"]["status"] == "rejected" => {
+            ("no_change", "审批已拒绝，未写回", "none")
+        }
         _ if !changes.is_empty() => ("needs_review", "待审批", "review"),
         _ if !deltas.is_empty() => ("updated", "估值发生变化", "business"),
+        "changed" if result["localInputsChanged"] == true => {
+            ("updated", "本地资料有变化", "business")
+        }
+        "changed" => ("updated", "复核发现变化", "business"),
+        "reviewed" => ("needs_review", "已复核，未判断变化", "review"),
         _ if selected.is_none() => ("baseline", "初始状态", "baseline"),
         _ => ("no_change", "文件未变更", "none"),
     };
@@ -211,7 +219,10 @@ pub fn dashboard(
         "conclusionChanged": conclusion_changed,
         "deltas": deltas,
         "reasons": [],
-        "sources": [],
+        "sources": arr(&result, "evidenceReads").iter().map(|r|json!({
+            "label":r["url"].as_str().or_else(||r["file"].as_str()).unwrap_or(s(r,"tool")),
+            "date":r["version"].as_u64().map(|n|format!("v{n}")).unwrap_or_default()
+        })).collect::<Vec<_>>(),
         "notUsed": [],
         "unverified": [],
         "sourceRefs": refs,

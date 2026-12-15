@@ -6,7 +6,7 @@
  * optimistic-free: user messages and answers arrive through SSE.
  */
 
-import { $, $$, esc, icon } from "../shared/dom.js";
+import { $, esc, icon } from "../shared/dom.js";
 import { state } from "../state/store.js";
 import { api } from "../api/client.js";
 import { toast } from "../shared/toast.js";
@@ -149,7 +149,7 @@ export function renderPanel() {
   if (!root) return;
   const active = state.panelTab === "watch";
   const filesView = $("#filesView");
-  if (filesView) filesView.hidden = active;
+  if (filesView) filesView.hidden = state.panelTab !== "files";
   root.hidden = !active;
   if (!active) return;
 
@@ -180,7 +180,7 @@ function renderStatus() {
   const last = watch.lastCheck;
   const base = watch.brief?.valuation?.base;
   let dot = "ok";
-  let main = "一切安好";
+  let main = "已读来源未见重大变化";
   if (!watch.enabled) {
     dot = "";
     main = "已暂停";
@@ -190,6 +190,9 @@ function renderStatus() {
   } else if (last?.status === "failed") {
     dot = "bad";
     main = "上次检查失败";
+  } else if (last?.status === "insufficient" || (last?.status === "quiet" && last.result?.evidenceSufficient !== true)) {
+    dot = "warn";
+    main = "资料不足，待核实";
   } else if (Number(watch.counts?.unread) > 0) {
     dot = "warn";
     main = `${watch.counts.unread} 条发现待看`;
@@ -204,7 +207,7 @@ function renderStatus() {
   const meta = [];
   if (last?.startedAt) meta.push(`<span>最近检查 ${timeLabel(last.startedAt)}</span>`);
   else if (watch.lastScanAt) meta.push(`<span>最近扫描 ${timeLabel(watch.lastScanAt)}</span>`);
-  if (base) meta.push(`<span>基准 ${fmtValue(base.value, base.unit)}</span>`);
+  if (base) meta.push(`<span>基准 ${esc(fmtValue(base.value, base.unit))}</span>`);
   if (watch.enabled && watch.nextScanAt) meta.push(`<span>下次 ${nextLabel(watch.nextScanAt)}</span>`);
   if (!watch.enabled) meta.push(`<span>重新开启后按频次检查</span>`);
   const failureTitle = last?.status === "failed" && last.error ? ` title="${esc(last.error)}"` : "";
@@ -234,11 +237,15 @@ function renderThread() {
   const atBottom = host.scrollHeight - host.scrollTop - host.clientHeight < 40 || ui.scrollBottom;
   const parts = [];
   if (ui.settings) parts.push(renderSettings());
+  const last = ui.watch.lastCheck;
+  if (last?.status === "insufficient") {
+    parts.push(`<div class="watch-setup-card"><strong>本次未能核实变化</strong><p>${esc(last.result?.summary || "缺少本轮原文读取记录")}</p></div>`);
+  }
   if (!ui.messages.length) {
     parts.push(`<div class="watch-empty">
       <span class="watch-empty-icon">${icon("search", 17)}</span>
       <h3>${ui.watch.enabled ? "已开始盯住" : "自动盯盘已关闭"}</h3>
-      ${ui.watch.enabled ? '<p>我会在后台定期扫一遍公告、财报和新闻，只有重大发现才会出现在这里。</p><button class="btn small" data-watch-check>现在检查一次</button>' : ''}
+      ${ui.watch.enabled ? '<p>定期复核已绑定的材料。检查日志会区分已读原文和仅绑定的资料。</p><button class="btn small" data-watch-check>现在检查一次</button>' : ''}
     </div>`);
   }
   for (const message of ui.messages) {
@@ -250,7 +257,7 @@ function renderThread() {
   if (ui.messages.length <= 2 && !ui.typing) {
     parts.push(`<div class="watch-chips" style="margin-top:2px">
       <button class="watch-chip" data-watch-ask="现在怎么样？">现在怎么样？</button>
-      <button class="watch-chip" data-watch-ask="为什么说一切安好？">为什么说一切安好？</button>
+      <button class="watch-chip" data-watch-ask="这次实际查了哪些资料？">这次实际查了哪些资料？</button>
       <button class="watch-chip" data-watch-ask="最近最该盯的是哪个变量？">最该盯哪个变量？</button>
     </div>`);
   }
@@ -297,7 +304,7 @@ function focusHTML(focus, { id = "watchFocus", open = false } = {}) {
           <div class="watch-focus-item">
             <span class="wf-id is-s">${esc(item.id)}</span>
             <span class="wf-main">
-              <span class="wf-title">${esc(item.driver || "")}${item.impactPercent ? ` <em>±${esc(String(item.impactPercent))}%</em>` : ""}</span>
+              <span class="wf-title">${esc(item.driver || item.perturbation || item.baseline || item.id || "敏感性")}${item.impactPercent ? ` <em>${esc(String(item.impactPercent).replace(/%$/, ""))}%</em>` : ""}</span>
               <span class="wf-sub" title="${esc(item.result || item.perturbation || "")}">${esc(item.result || item.perturbation || "")}</span>
             </span>
           </div>`).join("")}
@@ -308,8 +315,8 @@ function focusHTML(focus, { id = "watchFocus", open = false } = {}) {
           <div class="watch-focus-item">
             <span class="wf-id is-f">${esc(item.id)}</span>
             <span class="wf-main">
-              <span class="wf-title">${esc(item.metric || "")}<span class="wf-state ${esc(item.status || "armed")}">${esc(FALSIFIER_STATUS_LABEL[item.status] || item.status || "监控中")}</span></span>
-              <span class="wf-sub" title="${esc(item.threshold || "")}">${esc(item.threshold || "")}</span>
+              <span class="wf-title">${esc(item.metric || item.statement || "")}<span class="wf-state ${esc(item.status || "armed")}">${esc(FALSIFIER_STATUS_LABEL[item.status] || item.status || "监控中")}</span></span>
+              <span class="wf-sub" title="${esc(item.threshold || "")}">${esc(item.operator || "")} ${esc(item.threshold ?? "")}</span>
             </span>
           </div>`).join("")}
       </div>` : ""}
@@ -360,6 +367,7 @@ function renderSettings() {
   const watch = ui.watch;
   return `<div class="watch-setup-card watch-settings">
     <h4 style="margin-bottom:2px">盯盘设置</h4>
+    ${(watch.brief?.warnings || []).map(text => `<p class="watch-setup-warn">${esc(text)}</p>`).join("")}
     <button type="button" class="watch-log-link" data-watch-logs>${icon("history", 12)} 查看检查日志</button>
     ${focusHTML({
       base: watch.brief?.valuation?.base,
@@ -478,14 +486,18 @@ const RUN_STATUS_LABEL = {
   watching: "已扫描",
   degraded: "降级",
   finding: "有发现",
-  silent: "一切安好",
+  silent: "旧记录",
+  quiet: "未见重大变化",
+  insufficient: "资料不足",
+  answered: "已答复",
   failed: "失败",
 };
 const RUN_STATUS_TONE = {
   watching: "ok",
   degraded: "warn",
   finding: "warn",
-  silent: "ok",
+  quiet: "ok",
+  insufficient: "warn",
   failed: "bad",
 };
 
@@ -522,6 +534,13 @@ function groupLogs(logs) {
 
 function logSourceHTML(log) {
   const payload = log.payload || {};
+  if (payload.label || payload.source) {
+    const source = payload.source || {};
+    const label = source.file || source.url || payload.path || payload.label;
+    const version = source.version ?? payload.version;
+    return `<div class="wl-row"><span class="wl-tag">${payload.observed ? (source.url ? "网页原文" : "已读材料") : "仅绑定"}</span>
+      <span class="wl-main">${esc(label)}</span><span class="wl-num">${version ? 'v' + esc(version) : ''}</span></div>`;
+  }
   return `<div class="wl-row${payload.ok ? "" : " is-error"}">
     <span class="wl-tag">${esc(payload.adapter || "")}${payload.kind ? `/${esc(payload.kind)}` : ""}</span>
     <span class="wl-main" title="${esc(payload.query || "")}">${esc(payload.query || "")}</span>
@@ -581,7 +600,7 @@ function logJudgmentHTML(run) {
   const evidence = (payload.evidence || []).map((item, index) => citationHTML(item, index)).filter(Boolean);
   return `<div class="wl-judgment">
     <div class="wl-judgment-head">
-      <span class="watch-sev ${payload.material ? "warning" : "info"}">${payload.material ? "有发现" : "无重大变化"}</span>
+      <span class="watch-sev ${payload.material ? "warning" : "info"}">${payload.material ? "有发现" : run.end?.payload?.result?.evidenceSufficient ? "未见重大变化" : "未核实"}</span>
       <span class="wl-num">${esc(payload.confidence ? `置信度 ${CONFIDENCE_LABEL[payload.confidence] || payload.confidence}` : "")}</span>
     </div>
     ${payload.headline ? `<div class="wl-judgment-title">${esc(payload.headline)}</div>` : ""}
@@ -611,7 +630,8 @@ function renderLogs() {
       ? `<div class="wl-empty is-error">${esc(ui.logs.error)}</div>`
       : runs.length
         ? runs.map((run, index) => {
-            const status = run.end?.payload?.status || "running";
+            const end = run.end?.payload;
+            const status = end?.status === "quiet" && !end.result?.evidenceSufficient ? "insufficient" : end?.status || "running";
             const label = RUN_STATUS_LABEL[status] || (run.end ? status : "运行中");
             const tone = RUN_STATUS_TONE[status] || "";
             const sourceCount = run.sources.length;
@@ -794,13 +814,8 @@ function syncComposer() {
 }
 
 function setPanelTab(tab) {
-  state.panelTab = tab === "watch" ? "watch" : "files";
-  $$("#panelTabs .rp-tab").forEach((button) => {
-    const active = button.dataset.panel === state.panelTab;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-selected", String(active));
-  });
-  renderPanel();
+  state.panelTab = tab;
+  runtime.renderPanel();
 }
 
 function wire() {

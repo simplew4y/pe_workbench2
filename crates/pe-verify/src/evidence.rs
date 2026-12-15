@@ -1,8 +1,16 @@
+mod anchors;
+mod claims;
+mod references;
+use references::CellCitation;
+mod cells;
+mod lines;
 use crate::{
     arithmetic, markdown,
     numbers::{self, Number},
     patterns, Code, Fact, FactKind, Receipt, Severity, VerifyReport, VerifyRequest,
 };
+pub use cells::source_cells;
+pub(crate) use claims::{compatible_subject, metric_title};
 use pe_core::{CellRange, Decimal, Period, Unit};
 use serde_json::Value;
 use std::{
@@ -13,10 +21,21 @@ use std::{
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+pub(crate) fn valid_receipt(t: &Receipt) -> bool {
+    let v = &t.result;
+    t.ok && !t.partial
+        && v["partial"] != true
+        && v["ok"] != false
+        && !v["error"].is_string()
+        && !matches!(field(v, "status"), "partial" | "failed")
+        && !matches!(field(v, "kind"), "search_leads" | "SearchLead")
+}
 fn norm(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '營' => '营',
+            '幣' => '币',
+            '單' => '单',
             '經' => '经',
             '潤' => '润',
             '報' => '报',
@@ -26,10 +45,19 @@ fn norm(s: &str) -> String {
             '準' => '准',
             '庫' => '库',
             '貨' => '货',
+            '減' => '减',
+            '備' => '备',
+            '價' => '价',
+            '餘' => '余',
+            '額' => '额',
+            '淨' => '净',
+            '應' => '应',
+            '賬' => '账',
             '億' => '亿',
             '萬' => '万',
             '轉' => '转',
             '現' => '现',
+            '動' => '动',
             '產' => '产',
             '總' => '总',
             '業' => '业',
@@ -42,31 +70,115 @@ fn norm(s: &str) -> String {
         .collect()
 }
 fn period(s: &str) -> Option<Period> {
-    if let Some(m) = patterns::financial_period().find_iter(s).last() {
-        return Some(Period::parse(m.as_str()));
-    }
-    patterns::han_year().find(s).and_then(|m| {
-        let digits: String = m
-            .as_str()
+    // Convert only a year token so "二零二四年第四季" retains the quarter.
+    let text = patterns::han_year().replace_all(s, |c: &regex::Captures<'_>| {
+        let digits: String = c[0]
             .chars()
             .take(4)
-            .map(|c| {
-                "零一二三四五六七八九"
-                    .find(c)
-                    .map_or('0', |i| char::from(b'0' + (i / 3) as u8))
+            .map(|k| {
+                let n = "零一二三四五六七八九"
+                    .chars()
+                    .position(|x| x == k)
+                    .unwrap_or(0);
+                char::from(b'0' + n as u8)
             })
             .collect();
-        digits.parse().ok().map(Period::Annual)
-    })
+        format!("{digits}年")
+    });
+    patterns::financial_period()
+        .find_iter(&text)
+        .last()
+        .map(|m| Period::parse(m.as_str()))
 }
+/// A major quarterly-indicator table can continue after the page break.
+/// Without the first page the four columns have no authoritative unit or order.
+pub fn quarterly_continuation(text: &str) -> bool {
+    let Some(end) = patterns::quarterly_footer().find(text) else {
+        return false;
+    };
+    let rows = &text[..end.start()];
+    !patterns::quarterly_header().is_match(rows)
+        && rows.lines().any(|line| numbers::scan(line).count() == 4)
+}
+
+pub fn quarterly_heading(text: &str) -> Option<usize> {
+    text.lines()
+        .position(|line| patterns::quarterly_header().is_match(line))
+}
+
+fn share_basis(s: &str) -> Option<Unit> {
+    patterns::share_unit_decl()
+        .captures_iter(s)
+        .last()
+        .map(|c| Unit::parse(&c[1]))
+}
+// Some(Unknown) distinguishes a labelled count with no stated scale from
+// an unrelated scalar. An amount header cannot supply a share count's scale.
+fn share_count(n: &Number, text: &str, header: Option<Unit>) -> Option<Unit> {
+    let prefix = &text[..n.start];
+    (n.unit == Unit::Unknown && patterns::share_count_prefix().is_match(prefix))
+        .then(|| share_basis(prefix).or(header).unwrap_or(Unit::Unknown))
+}
+// A wrapped explicit unit belongs to this amount, even if the preceding
+// table used a different scale. Require both parts and only join adjacent lines.
+fn wrapped_amount_unit(tail: &str, next: Option<&str>) -> Option<Unit> {
+    let tail = tail.trim();
+    let next = next?.trim_start();
+    if next.starts_with('元') {
+        return match tail {
+            "千" => Some(Unit::QianYuan),
+            "万" => Some(Unit::WanYuan),
+            "百万" => Some(Unit::BaiWanYuan),
+            "亿" => Some(Unit::YiYuan),
+            "万亿" => Some(Unit::WanYiYuan),
+            _ => None,
+        };
+    }
+    let rest = tail.strip_prefix('百')?;
+    ((rest.is_empty() || rest.starts_with("  ") || rest.trim_start().starts_with('•'))
+        && (next.starts_with("萬元") || next.starts_with("万元")))
+    .then_some(Unit::BaiWanYuan)
+}
+
 fn metric(s: &str) -> &'static str {
     for (names, key) in [
         (&["内存容量"][..], "内存容量"),
         (&["单价"][..], "单价"),
-        (&["毛利率"][..], "毛利率"),
+        (&["自由现金流", "FCF"], "自由现金流"),
+        (
+            &[
+                "经营现金流",
+                "经营活动产生的现金流",
+                "经营活动所产生的现金流",
+                "经营活动产生的现金净",
+                "经营活动所产生的现金净",
+            ],
+            "经营现金流",
+        ),
+        (&["毛利率"], "毛利率"),
         (&["净利率", "利润率", "利率"], "利润率"),
         (&["归母净利", "净利润", "净利"], "净利"),
         (&["经营利润"], "经营利润"),
+        (
+            &[
+                "存货减值准备",
+                "库存减值准备",
+                "存货跌价准备",
+                "存货的减值准备",
+                "存货的跌价准备",
+            ],
+            "存货减值准备",
+        ),
+        (
+            &[
+                "应收账款减值准备",
+                "应收账款坏账准备",
+                "信用损失准备",
+                "坏账准备",
+            ],
+            "坏账准备",
+        ),
+        (&["减值准备", "跌价准备"], "减值准备"),
         (&["库存", "存货", "存貨"], "存货"),
         (&["总增量", "收入增量", "总收入增量"], "总增量"),
         (&["贡献率", "增量占比", "贡献占比"], "贡献率"),
@@ -83,18 +195,38 @@ fn metric(s: &str) -> &'static str {
     }
     ""
 }
-fn column(s: &str) -> &str {
-    let a = s.rfind("已报告");
-    let b = s.rfind("非国际");
-    match (a, b) {
-        (_, Some(j)) if a.is_none_or(|i| j > i) => "非国际准则",
-        (Some(_), _) => "已报告",
-        _ => "",
+fn cell_value(f: &Fact, n: &Number) -> bool {
+    // An address with an unqualified equality denotes the raw cell value.
+    if n.unit == Unit::Unknown {
+        f.value == n.value
+    } else {
+        numbers::matches(f.value, f.unit, n)
     }
 }
+
+fn change_claim(text: &str) -> bool {
+    [
+        "同比", "增长", "变动", "增加", "下降", "增速", "减少", "增减",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
+fn page_of(f: &Fact) -> Option<u64> {
+    f.origin
+        .as_ref()
+        .and_then(|o| o.page)
+        .or_else(|| f.locator.strip_prefix('p')?.parse().ok())
+}
+
 fn simple(value: Decimal, unit: Unit, file: &str, locator: &str, metric: &str) -> Fact {
     Fact {
-        kind: FactKind::RootFact,
+        kind: FactKind::SourceAnchor,
+        count_label: None,
+        passage: None,
+        origin: None,
+        currency: Default::default(),
+        basis_type: Default::default(),
         hypothetical: false,
         version: None,
         sha256: String::new(),
@@ -148,22 +280,145 @@ fn scope_text<'a>(s: &'a str, n: &Number) -> &'a str {
         .map_or(0, |i| i + s[i..].chars().next().unwrap().len_utf8());
     &s[i..n.end]
 }
+#[derive(Default)]
+pub(crate) struct Citations {
+    metadata: Vec<Range<usize>>,
+    invalid_pages: Vec<usize>,
+    pages: Vec<PageCitation>,
+    cells: Vec<CellCitation>,
+    lines: Vec<(Range<usize>, String, Range<u64>)>,
+    links: Vec<(usize, String)>,
+}
+struct PageCitation {
+    at: usize,
+    source: String,
+    pages: Vec<u64>,
+}
+// A named but ambiguous document must not fall back to the only *read*
+// page. Resolve against all attachments, independently of the page index.
+fn local_pdf<'a>(
+    clause: &str,
+    materials: &'a BTreeMap<String, crate::Material>,
+) -> Option<(usize, Option<&'a String>)> {
+    let label =
+        clause.trim_end_matches(|c: char| c.is_whitespace() || "（(》]】:_：,，".contains(c));
+    let suffix = patterns::report_suffix().captures(label);
+    let year = suffix
+        .as_ref()
+        .and_then(|c| c.name("year"))
+        .map(|m| m.as_str());
+    let base = suffix
+        .as_ref()
+        .map_or(label, |c| &label[..c.get(0).unwrap().start()])
+        .trim_end();
+    let alias = base
+        .rsplit(['（', '(', '，', '；', '、', ' ', '：', '《', '[', '【'])
+        .next()?;
+    let usable = alias.chars().count() >= 2
+        && ![
+            "集团",
+            "控股",
+            "股份",
+            "公司",
+            "有限",
+            "银行",
+            "证券",
+            "能源",
+            "科技",
+            "年报",
+            "报告",
+            "年报表",
+        ]
+        .contains(&alias)
+        && alias.chars().all(|c| ('一'..='龥').contains(&c));
+    let mut hits = Vec::new();
+    for file in materials
+        .keys()
+        .filter(|f| f.to_ascii_lowercase().ends_with(".pdf"))
+    {
+        let stem = &file[..file.len() - 4];
+        let issuer = stem.split('_').next()?;
+        if issuer.is_empty() {
+            continue;
+        }
+        if let Some(pos) = clause.rfind(file) {
+            hits.push(((pos + file.len(), 2), pos, file));
+        }
+        if let Some(pos) = base.rfind(issuer) {
+            hits.push(((pos + issuer.len(), 1), pos, file));
+        } else if usable && issuer.ends_with(alias) {
+            hits.push(((base.len(), 0), base.len() - alias.len(), file));
+        }
+    }
+    let (best, pos, _) = *hits.iter().max_by_key(|h| h.0)?;
+    let mut matches = hits.iter().filter(|(key, _, file)| {
+        *key == best
+            && (best.1 == 2
+                || best.0 != base.len()
+                || year.is_none_or(|y| {
+                    patterns::report_year()
+                        .find(file)
+                        .is_some_and(|m| m.as_str() == y)
+                }))
+    });
+    let first = matches.next().map(|h| h.2);
+    Some((pos, first.filter(|_| matches.next().is_none())))
+}
+
+fn statement_range(text: &str, position: usize) -> Range<usize> {
+    let start = text[..position]
+        .rfind(['；', '。', ';', '\n'])
+        .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let end = text[position..]
+        .find(['；', '。', ';', '\n'])
+        .map_or(text.len(), |i| position + i);
+    start..end
+}
 #[derive(Clone)]
 pub struct Ledger {
     scenario: bool,
     ranges: Vec<(String, CellRange)>,
     pub(crate) computed: BTreeSet<Decimal>,
+    pub(crate) scenario_check: Option<crate::scenario_check::Check>,
+    pub(crate) segment_margins: Vec<crate::SegmentMargin>,
     facts: Vec<Fact>,
+    rows: Vec<anchors::Row>,
+    row_hits: Vec<Fact>,
+    unreadable: BTreeSet<(String, u64)>,
+    sheets: BTreeSet<(String, String)>,
     used: BTreeSet<usize>,
     pub(crate) urls: BTreeSet<String>,
+    /// A URL printed on another page is a lead, never a receipt for its target.
+    pub(crate) printed_urls: BTreeSet<String>,
     pages: BTreeSet<(String, u64)>,
+    // Only byte-identical versions may share the physical page index.
+    // None records contradictory or insufficient proof for a given URL.
+    copies: BTreeMap<String, Option<String>>,
     cells: BTreeSet<(String, String)>,
+    text_lines: BTreeMap<String, BTreeSet<u64>>,
     materials: BTreeMap<String, crate::Material>,
     stale: BTreeSet<String>,
-    dividends: Vec<(String, Decimal)>,
+    dividends: Vec<usize>,
 }
 impl Ledger {
     fn add(&mut self, mut f: Fact) -> usize {
+        if f.kind == FactKind::RootFact {
+            if let Some(i) = self.facts.iter().position(|p| {
+                p.kind == f.kind
+                    && p.file == f.file
+                    && p.locator == f.locator
+                    && p.value == f.value
+                    && p.origin == f.origin
+                    && p.entity == f.entity
+                    && p.period == f.period
+                    && p.metric == f.metric
+                    && p.unit == f.unit
+                    && p.currency == f.currency
+                    && p.basis_type == f.basis_type
+            }) {
+                return i;
+            }
+        }
         let i = self.facts.len();
         if let Some(m) = self.materials.get(&f.file) {
             f.version = Some(m.version);
@@ -211,17 +466,23 @@ impl Ledger {
     pub(crate) fn disclosure_index(&self) -> Vec<&Fact> {
         self.facts
             .iter()
-            .filter(|f| {
-                !f.file.is_empty()
-                    && (!f.column.is_empty()
-                        || f.metric.contains("股利")
-                        || f.metric == "存货" && f.unit == Unit::QianYuan
-                        || f.locator.contains('!') && f.period.is_some())
-            })
+            .filter(|f| f.kind == FactKind::RootFact)
             .collect()
     }
     pub(crate) fn used_facts(&self) -> Vec<Fact> {
-        self.used.iter().map(|&i| self.facts[i].clone()).collect()
+        self.used
+            .iter()
+            .map(|&i| self.facts[i].clone())
+            .chain(self.row_hits.iter().cloned())
+            .collect()
+    }
+    pub(crate) fn original_quantities(&self) -> impl Iterator<Item = &Fact> {
+        self.facts.iter().filter(|f| {
+            matches!(f.kind, FactKind::RootFact | FactKind::SourceAnchor)
+                && !f.file.is_empty()
+                && !f.hypothetical
+                && (numbers::is_money(f.unit) || numbers::is_shares(f.unit))
+        })
     }
     pub fn new(r: &VerifyRequest) -> Self {
         let mut l = Self {
@@ -232,23 +493,41 @@ impl Ledger {
                     .any(|q| patterns::scenario().is_match(q)),
             ranges: vec![],
             computed: BTreeSet::new(),
+            scenario_check: crate::scenario_check::Check::new(r),
+            segment_margins: crate::segment_margins(r),
             facts: vec![],
+            rows: vec![],
+            row_hits: vec![],
+            unreadable: BTreeSet::new(),
+            sheets: BTreeSet::new(),
             used: BTreeSet::new(),
             urls: BTreeSet::new(),
+            printed_urls: BTreeSet::new(),
             pages: BTreeSet::new(),
+            copies: BTreeMap::new(),
             cells: BTreeSet::new(),
+            text_lines: BTreeMap::new(),
             materials: r.materials.clone(),
             stale: BTreeSet::new(),
             dividends: vec![],
         };
         for q in r.prior_questions.iter().chain([&r.question]) {
+            let first_input = l.facts.len();
             for n in numbers::scan(q) {
                 if !numbers::metadata(q, &n)
                     && !q[n.end..].starts_with(['字', '项', '个', '道', '种'])
                 {
                     let s = scope_text(q, &n);
-                    let mut f = simple(n.value, n.unit, "", "题设", metric(s));
+                    let shares = share_count(&n, q, None);
+                    let label = if shares.is_some() {
+                        "股数"
+                    } else {
+                        metric(s)
+                    };
+                    let mut f = simple(n.value, shares.unwrap_or(n.unit), "", "题设", label);
+                    f.count_label = n.count_label();
                     f.period = period(s);
+                    f.kind = FactKind::UserInput;
                     f.hypothetical = true;
                     let i = l.add(f);
                     if n.unit == Unit::Percent {
@@ -276,7 +555,7 @@ impl Ledger {
                     }
                 }
             }
-            l.scenario(q);
+            l.scenario(q, first_input);
         }
         for t in r.previous_evidence.iter().chain(&r.evidence) {
             l.receipt(t, r);
@@ -285,23 +564,35 @@ impl Ledger {
         l
     }
     fn workbook_changes(&mut self) {
-        let mut groups: BTreeMap<(String, String, String), Vec<(i32, usize)>> = BTreeMap::new();
+        let mut groups = BTreeMap::new();
         for (i, f) in self.facts.iter().enumerate() {
-            if f.locator.contains('!') && !f.metric.is_empty() {
-                if let Some(Period::Annual(y)) = f.period {
+            if let (Some(o), Some(Period::Annual(year))) = (&f.origin, &f.period) {
+                if o.page.is_none() {
                     groups
-                        .entry((f.file.clone(), f.entity.clone(), f.metric.clone()))
-                        .or_default()
-                        .push((y, i));
+                        .entry((
+                            f.file.clone(),
+                            o.table.clone(),
+                            o.row,
+                            f.entity.clone(),
+                            f.metric.clone(),
+                        ))
+                        .or_insert_with(Vec::new)
+                        .push((*year, i));
                 }
             }
         }
         for rows in groups.values_mut() {
             rows.sort_unstable();
-            rows.dedup_by_key(|x| x.0);
+            if rows.windows(2).any(|a| a[0].0 == a[1].0) {
+                continue;
+            }
             for both in rows.windows(2) {
                 let [(y, a), (z, b)] = both else { continue };
-                if z - y != 1 || self.facts[*a].unit != self.facts[*b].unit {
+                if z.checked_sub(*y) != Some(1)
+                    || self.facts[*a].unit != self.facts[*b].unit
+                    || self.facts[*a].currency != self.facts[*b].currency
+                    || self.facts[*a].basis_type != self.facts[*b].basis_type
+                {
                     continue;
                 }
                 let unit = self.facts[*b].unit;
@@ -309,8 +600,10 @@ impl Ledger {
                 let last = self.facts[*b].value;
                 if let Some(delta) = last.checked_sub(base) {
                     let d = self.derive(delta, unit, &[*a, *b], "同比增量");
-                    if let Some(ratio) = delta.checked_div(base) {
-                        self.derive(ratio, Unit::DecimalRatio, &[d, *a], "同比增速");
+                    self.facts[d].period = Some(Period::Annual(*z));
+                    if let Some(ratio) = delta.checked_div(base).filter(|_| base > Decimal::ZERO) {
+                        let i = self.derive(ratio, Unit::DecimalRatio, &[d, *a], "同比增速");
+                        self.facts[i].period = Some(Period::Annual(*z));
                     }
                     if unit == Unit::DecimalRatio {
                         if let Some(points) = delta.checked_mul(Decimal::ONE_HUNDRED) {
@@ -321,7 +614,7 @@ impl Ledger {
             }
         }
     }
-    fn scenario(&mut self, q: &str) {
+    fn scenario(&mut self, q: &str, first_input: usize) {
         let get = |pat: &regex::Regex| pat.captures(q).and_then(|c| c[1].parse::<Decimal>().ok());
         let base = patterns::base_revenue().captures(q).and_then(|c| {
             let n = numbers::scan(&q[c.get(1)?.start()..]).next()?;
@@ -341,7 +634,18 @@ impl Ledger {
                 (z, Unit::Percent),
             ]
             .into_iter()
-            .map(|(v, u)| self.facts.iter().position(|f| f.value == v && f.unit == u))
+            .map(|(v, u)| {
+                self.unique(
+                    self.facts
+                        .iter()
+                        .enumerate()
+                        .skip(first_input)
+                        .filter(|(_, f)| {
+                            f.kind == FactKind::UserInput && f.value == v && f.unit == u
+                        })
+                        .map(|(i, _)| i),
+                )
+            })
             .collect();
             let Some(p) = parents else { return };
             let h = Decimal::ONE_HUNDRED;
@@ -378,14 +682,7 @@ impl Ledger {
         let v = &t.result;
         let file = field(v, "file");
         let tag = field(v, "kind");
-        if !t.ok
-            || t.partial
-            || v["partial"] == true
-            || v["ok"] == false
-            || v["error"].is_string()
-            || matches!(field(v, "status"), "partial" | "failed")
-            || matches!(tag, "search_leads" | "SearchLead")
-        {
+        if !valid_receipt(t) || t.args["file"].is_string() && t.args["file"] != v["file"] {
             return;
         }
         if !file.is_empty() {
@@ -399,41 +696,107 @@ impl Ledger {
         }
         match t.name.as_str() {
             "pdf_read"
-                if !file.is_empty() && t.args["mode"] == "page" && t.args["page"] == v["page"] =>
+                if !file.is_empty()
+                    && (t.args["mode"] == "page"
+                        || t.args["mode"] == "tables"
+                            && (v["tables"].is_array()
+                                || v["layout_error"].is_string()
+                                || v["text_unavailable"] == true))
+                    && t.args["page"] == v["page"] =>
             {
+                if let Some(page) = v["page"].as_u64().filter(|_| v["text_unavailable"] == true) {
+                    self.unreadable.insert((file.into(), page));
+                }
                 if let (Some(page), Some(s)) = (
                     v["page"].as_u64(),
                     v["text"].as_str().filter(|s| !s.trim().is_empty()),
                 ) {
                     self.pages.insert((file.into(), page));
-                    self.read_text(file, &format!("p{page}"), s);
+                    for cell in source_cells(t) {
+                        self.add(cell);
+                    }
+                    self.read_document(
+                        file,
+                        &format!("p{page}"),
+                        s,
+                        None,
+                        t.args["offset"].as_u64().unwrap_or(0) as usize,
+                    );
                     if let Some(links) = v["links"].as_array() {
-                        self.urls
+                        self.printed_urls
                             .extend(links.iter().filter_map(Value::as_str).map(str::to_owned));
                     }
                 }
             }
-            "text_read" if !file.is_empty() => {
-                if let Some(lines) = v["lines"].as_array() {
-                    for row in lines {
-                        if let Some(s) = row["text"].as_str() {
-                            self.read_text(file, &format!("L{}", row["line"]), s);
-                        }
-                    }
-                }
-            }
+            "text_read" if !file.is_empty() => self.record_text(file, t),
             "web_fetch" | "deepseek_fetch"
                 if tag == "web_document"
                     && !field(v, "text").trim().is_empty()
-                    && !field(v, "url").is_empty() =>
+                    && ["http://", "https://"]
+                        .iter()
+                        .any(|scheme| field(v, "url").starts_with(scheme))
+                    && (t.name != "deepseek_fetch" || t.args["url"] == v["url"]) =>
             {
                 let url = field(v, "url");
-                self.urls.insert(url.into());
-                self.read_text(url, "正文", field(v, "text"));
+                let offset = t.args["offset"].as_u64().unwrap_or(0) as usize;
+                // Only web_fetch extracts a physical page from the downloaded PDF.
+                if t.name == "web_fetch" && !v["page"].is_null() {
+                    let page = if t.args["filing_probe"] == true
+                        && t.args["page"].is_null()
+                        && v["official_filing"].is_object()
+                        && v["document_sha256"].is_string()
+                    {
+                        v["page"]
+                            .as_u64()
+                            .filter(|p| (1..=3).contains(p))
+                            .unwrap_or(0)
+                    } else {
+                        t.args["page"].as_u64().unwrap_or(1)
+                    };
+                    if page > 0 && v["page"] == page {
+                        self.urls.insert(url.into());
+                        self.pages.insert((url.into(), page));
+                        let cert = &v["official_filing"];
+                        let copy = cert["local"]
+                            .as_str()
+                            .filter(|name| {
+                                t.args["filing_probe"] == true
+                                    && t.args["url"] == url
+                                    && cert["sameBytes"] == true
+                                    && self.materials.get(*name).is_some_and(|m| {
+                                        m.sha256.len() == 64
+                                            && m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                                            && cert["localSha256"] == m.sha256
+                                            && v["document_sha256"] == m.sha256
+                                    })
+                            })
+                            .map(str::to_owned);
+                        self.copies
+                            .entry(url.into())
+                            .and_modify(|old| {
+                                if *old != copy {
+                                    *old = None;
+                                }
+                            })
+                            .or_insert(copy);
+                        self.read_document(
+                            url,
+                            &format!("p{page}"),
+                            field(v, "text"),
+                            None,
+                            offset,
+                        );
+                    }
+                } else {
+                    self.urls.insert(url.into());
+                    self.read_document(url, "正文", field(v, "text"), None, offset);
+                }
             }
             "workbook_query" | "model_whatif" | "workbook_trace" if !file.is_empty() => {
                 if let Some(rows) = v["cells"].as_array() {
                     for sheet in v["sheet_dimensions"].as_array().into_iter().flatten() {
+                        self.sheets
+                            .insert((file.into(), field(sheet, "sheet").to_owned()));
                         for (key, name) in [("rows", "工作表行数"), ("columns", "工作表列数")]
                         {
                             if let Some(n) = sheet[key].as_u64() {
@@ -452,22 +815,19 @@ impl Ledger {
                             .as_str()
                             .and_then(|s| s.parse::<CellRange>().ok())
                         {
+                            self.sheets.insert((file.into(), range.sheet.clone()));
                             self.ranges.push((file.to_owned(), range));
                         }
                     }
                     let mut native_cells = Vec::new();
                     for c in rows {
                         let cell = field(c, "cell");
-                        if cell.parse::<pe_core::CellRef>().is_err() {
+                        let Ok(addr) = cell.parse::<pe_core::CellRef>() else {
                             continue;
-                        }
-                        self.cells.insert((file.into(), cell.into()));
-                        if let Ok(val) = field(c, "value").parse() {
-                            let unit =
-                                serde_json::from_value(c["unit"].clone()).unwrap_or(Unit::Unknown);
-                            let mut f = simple(val, unit, file, cell, field(c, "metric"));
-                            f.entity = field(c, "entity").into();
-                            f.period = serde_json::from_value(c["period"].clone()).ok();
+                        };
+                        self.sheets.insert((file.into(), addr.sheet.clone()));
+                        self.cells.insert((file.into(), addr.to_string()));
+                        if let Some(f) = cells::workbook_cell(file, c) {
                             native_cells.push(self.add(f));
                         }
                     }
@@ -531,19 +891,11 @@ impl Ledger {
                     if let Some(cells) = v["cells"].as_array().filter(|cs| !cs.is_empty()) {
                         let mut parents = Vec::new();
                         for c in cells {
-                            if let Ok(x) = field(c, "value").parse::<Decimal>() {
-                                let addr = field(c, "cell");
-                                self.cells.insert((file.into(), addr.into()));
-                                let mut f = simple(
-                                    x,
-                                    serde_json::from_value(c["unit"].clone())
-                                        .unwrap_or(Unit::Unknown),
-                                    file,
-                                    addr,
-                                    field(c, "metric"),
-                                );
-                                f.entity = field(c, "entity").into();
-                                f.period = serde_json::from_value(c["period"].clone()).ok();
+                            if let Some(f) = cells::workbook_cell(file, c) {
+                                if let Ok(addr) = f.locator.parse::<pe_core::CellRef>() {
+                                    self.sheets.insert((file.into(), addr.sheet));
+                                }
+                                self.cells.insert((file.into(), f.locator.clone()));
                                 parents.push(self.add(f));
                             }
                         }
@@ -568,8 +920,18 @@ impl Ledger {
                         field(&t.args, "value").parse::<Decimal>(),
                         field(v, "value").parse::<Decimal>(),
                     ) {
-                        if let Some(i) = self.facts.iter().position(|f| f.value == x && f.unit == a)
-                        {
+                        if let Some(i) = self.unique(
+                            self.facts
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| {
+                                    f.passage.is_none()
+                                        && f.unit == a
+                                        && f.value == x
+                                        && a != Unit::Unknown
+                                })
+                                .map(|(i, _)| i),
+                        ) {
                             if numbers::converted(x, a, b) == Some(y) {
                                 self.derive(y, b, &[i], "换算");
                             }
@@ -580,104 +942,113 @@ impl Ledger {
             _ => {}
         }
     }
-    fn read_text(&mut self, file: &str, loc: &str, text: &str) {
-        self.urls.extend(markdown::urls(text).map(str::to_owned));
+    fn read_document(
+        &mut self,
+        file: &str,
+        loc: &str,
+        text: &str,
+        mut shares: Option<Unit>,
+        start_offset: usize,
+    ) -> Option<Unit> {
+        if loc.starts_with('p') {
+            self.rows
+                .extend(anchors::Row::collect(file, loc, text, start_offset));
+        }
+        self.printed_urls
+            .extend(markdown::urls(text).map(str::to_owned));
         for c in patterns::dividend_disclosure().captures_iter(text) {
             if let Ok(v) = c[1].parse::<Decimal>() {
-                self.dividends.push((file.into(), v));
-                let p = self.add(simple(v, Unit::Yuan, file, loc, "每10股现金股利"));
+                let mut f = simple(v, Unit::Yuan, file, loc, "");
+                f.passage = Some(crate::Passage {
+                    offset: start_offset + text[..c.get(1).unwrap().start()].chars().count(),
+                    raw_text: c[1].to_owned(),
+                    context: c[0].to_owned(),
+                });
+                let p = self.add(f);
+                self.dividends.push(p);
                 self.derive(v / Decimal::TEN, Unit::Yuan, &[p], "每股股利");
                 self.derive(v / Decimal::TEN, Unit::PerShare, &[p], "每股股利");
             }
         }
-        let mut year = None;
-        let mut columns = false;
-        let mut table_unit = Unit::Unknown;
-        let mut year_columns = Vec::new();
-        let mut section = "";
-        for line in text.lines() {
+        let mut offset = start_offset;
+        let mut lines = text
+            .split_inclusive('\n')
+            .filter_map(|row| {
+                let start = offset;
+                offset += row.chars().count();
+                let line = row.trim_end_matches(['\r', '\n']);
+                (!line.trim().is_empty()).then_some((start, line))
+            })
+            .peekable();
+        while let Some((line_start, line)) = lines.next() {
             let s = norm(line);
-            if let Some(y) = period(&s) {
-                year = Some(y);
+            if s.starts_with("单位:") || s.starts_with("单位：") {
+                shares = None
             }
-            if s.contains("已报告") {
-                columns = true;
-            }
-            if s.contains("单位")
-                || s.contains(['元', '圓']) && !s.chars().any(|c| c.is_ascii_digit())
+            let previous = shares;
+            shares = share_basis(&s).or(shares);
+            for n in
+                numbers::scan(&s).filter(|n| !numbers::metadata(&s, n) && !section_number(&s, n))
             {
-                let unit = Unit::parse(&s);
-                if unit != Unit::Unknown {
-                    table_unit = unit;
-                }
-            }
-            if patterns::inventory_heading().is_match(&s) {
-                section = "存货";
-            }
-            if patterns::year_header().is_match(&s) {
-                year_columns = patterns::four_digits()
-                    .find_iter(&s)
-                    .filter_map(|m| m.as_str().parse::<i32>().ok())
-                    .collect();
-                continue;
-            }
-            let label = metric(&s);
-            let label = if label.is_empty() && s.contains("总計") {
-                section
-            } else {
-                label
-            };
-            let nums: Vec<_> = numbers::scan(&s)
-                .filter(|n| !numbers::metadata(&s, n) && !section_number(&s, n))
-                .collect();
-            let margin = columns
-                && (s.contains("利润率") || s.contains("利率"))
-                && nums.len() == 2
-                && nums.iter().all(|n| n.unit == Unit::Percent);
-            let dated = year_columns.len() == nums.len() && !year_columns.is_empty();
-            for (i, n) in nums.into_iter().enumerate() {
-                let unit = if n.unit == Unit::Unknown {
-                    table_unit
-                } else {
+                let count = share_count(&n, &s, previous);
+                let unit = if n.unit != Unit::Unknown {
                     n.unit
+                } else if let Some(u) = count {
+                    u
+                } else if let Some(u) =
+                    wrapped_amount_unit(&s[n.end..], lines.peek().map(|(_, text)| *text))
+                {
+                    u
+                } else if s[..n.start].trim_end().ends_with("RMB")
+                    && s[n.end..].trim_start().starts_with("million")
+                {
+                    Unit::BaiWanYuan
+                } else {
+                    continue;
                 };
-                let clause_label = metric(scope_text(&s, &n));
+                // Do not carry a year, an account name, a scale or a nearby
+                // column down to the next line. Keep only literal evidence.
                 let mut f = simple(
                     n.value,
                     unit,
                     file,
                     loc,
-                    if clause_label.is_empty() {
-                        label
-                    } else {
-                        clause_label
-                    },
+                    if count.is_some() { "股数" } else { "" },
                 );
-                f.period = if dated {
-                    Some(Period::Annual(year_columns[i]))
-                } else {
-                    year.clone()
-                };
-                f.column = if margin {
-                    if i == 0 {
-                        "已报告"
-                    } else {
-                        "非国际准则"
-                    }
-                } else {
-                    column(scope_text(&s, &n))
-                }
-                .into();
+                f.count_label = n.count_label();
+                f.currency = pe_core::Currency::parse(&s);
+                // norm() is a one-character substitution. Coordinates and
+                // quotations always refer to the unmodified source.
+                f.passage = Some(crate::Passage {
+                    offset: line_start + line[..n.start].chars().count(),
+                    raw_text: line[n.start..n.end].to_owned(),
+                    context: {
+                        // Retain the clause containing this occurrence. Whole
+                        // pages remain available separately to the reviewer.
+                        let span = statement_range(line, n.start);
+                        let left = line[span.start..n.start]
+                            .rsplit(['，', '、'])
+                            .next()
+                            .unwrap_or("");
+                        let right = line[n.start..span.end]
+                            .split(['，', '、'])
+                            .next()
+                            .unwrap_or("");
+                        format!("{left}{right}")
+                    },
+                });
                 self.add(f);
             }
         }
+        shares
     }
     pub(crate) fn cell_formula(&mut self, expr: &str, ctx: &str) -> bool {
         let books: BTreeSet<_> = self.cells.iter().map(|(f, _)| f).collect();
         let file = if books.len() == 1 {
             books.first().copied()
         } else {
-            books.into_iter().find(|f| ctx.contains(f.as_str()))
+            let mut mentioned = books.into_iter().filter(|f| ctx.contains(f.as_str()));
+            mentioned.next().filter(|_| mentioned.next().is_none())
         };
         let Some(file) = file else { return false };
         let sheets: BTreeSet<_> = self
@@ -689,10 +1060,11 @@ impl Ledger {
         let sheet = if sheets.len() == 1 {
             sheets.first().unwrap()
         } else {
-            match sheets.iter().find(|s| ctx.contains(**s)) {
-                Some(s) => s,
-                None => return false,
-            }
+            let mut mentioned = sheets.iter().filter(|s| ctx.contains(**s));
+            let (Some(sheet), None) = (mentioned.next(), mentioned.next()) else {
+                return false;
+            };
+            *sheet
         };
         let Ok(ast) = pe_excel::formula::parse(expr) else {
             return false;
@@ -704,9 +1076,14 @@ impl Ledger {
         let parents: Option<Vec<_>> = refs
             .iter()
             .map(|a| {
-                self.facts
-                    .iter()
-                    .position(|f| &f.file == file && f.locator == a.to_string())
+                let location = a.to_string();
+                self.unique(
+                    self.facts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| &f.file == file && f.locator == location)
+                        .map(|(i, _)| i),
+                )
             })
             .collect();
         let Some(parents) = parents else { return false };
@@ -735,21 +1112,17 @@ impl Ledger {
         }
     }
     pub(crate) fn operands_in_scope(&self, parents: &[usize], ctx: &str) -> bool {
-        let named: Vec<_> = patterns::entity_label()
-            .find_iter(ctx)
-            .map(|m| m.as_str())
-            .collect();
         // A value may occur in multiple columns of a PDF or in several years. A
         // regex hit there is not an authoritative operand-to-period assignment.
         let facts: Vec<_> = parents
             .iter()
             .map(|i| &self.facts[*i])
-            .filter(|f| f.locator.contains('!'))
+            .filter(|f| f.locator.contains('!') || f.kind == FactKind::RootFact)
             .collect();
-        if !named.is_empty()
-            && facts
-                .iter()
-                .any(|f| !f.entity.is_empty() && !named.iter().any(|e| f.entity.contains(e)))
+        if facts
+            .first()
+            .is_some_and(|first| facts.iter().any(|f| f.file != first.file))
+            || facts.iter().any(|f| !claims::compatible_subject(ctx, f))
         {
             return false;
         }
@@ -764,13 +1137,133 @@ impl Ledger {
     pub(crate) fn fact(&self, i: usize) -> &Fact {
         &self.facts[i]
     }
-    pub(crate) fn operand(&self, n: &Number) -> Option<usize> {
-        self.facts.iter().position(|f| {
-            (f.file.is_empty() || !f.hypothetical || self.scenario)
-                && numbers::matches(f.value, f.unit, n)
+    fn exact_inputs(&self, value: Decimal) -> impl Iterator<Item = &Fact> {
+        self.facts.iter().filter(move |f| {
+            f.value == value && (f.file.is_empty() || !f.hypothetical || self.scenario)
         })
     }
-    pub(crate) fn references(&self, ctx: &str, text: &str, out: &mut VerifyReport) {
+    /// A missing unit leaves the number scalar. Conflicting units are
+    /// different: the scale cannot be inferred from the proposed result.
+    pub(crate) fn inferred_arithmetic_unit(&self, value: Decimal) -> Option<Unit> {
+        // A literal printed unit on a single source can tell us how to
+        // evaluate the expression. It does not authenticate an operand.
+        if self.exact_inputs(value).any(|f| {
+            f.passage.is_some()
+                && (self.materials.len() != 1
+                    || self.pages.len() > 1
+                    || !self.materials.contains_key(&f.file))
+        }) {
+            return None;
+        }
+        if self
+            .exact_inputs(value)
+            .any(|f| f.unit == Unit::Unknown && f.metric == "股数")
+        {
+            return None;
+        }
+        let mut units = self.exact_inputs(value).map(|f| f.unit).filter(|u| {
+            numbers::is_money(*u)
+                || numbers::is_shares(*u)
+                || matches!(u, Unit::PerShare | Unit::Count)
+        });
+        let first = units.next().unwrap_or(Unit::Unknown);
+        units.all(|u| u == first).then_some(first)
+    }
+    pub(crate) fn stated_quantity(&self, value: Decimal) -> bool {
+        self.exact_inputs(value).any(|f| {
+            matches!(
+                f.kind,
+                FactKind::RootFact | FactKind::UserInput | FactKind::SourceAnchor
+            ) && matches!(f.unit, Unit::Count | Unit::Unknown)
+        })
+    }
+    fn leaves(&self, index: usize) -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![index];
+        let mut result = BTreeSet::new();
+        while let Some(i) = stack.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let inputs = &self.facts[i].parents;
+            if inputs.is_empty() {
+                result.insert(i);
+            } else {
+                stack.extend(
+                    inputs
+                        .iter()
+                        .filter_map(|p| p.strip_prefix('f')?.parse::<usize>().ok()),
+                );
+            }
+        }
+        result
+    }
+    /// Identical repeated reads of one locator are harmless. Different
+    /// locators, periods, user premises or units cannot break a tie by value.
+    fn unique(&self, mut candidates: impl Iterator<Item = usize>) -> Option<usize> {
+        let i = candidates.next()?;
+        let f = &self.facts[i];
+        candidates
+            .all(|j| {
+                let g = &self.facts[j];
+                if f.kind == FactKind::VerifiedDerivedFact && g.kind == f.kind {
+                    return g.currency == f.currency
+                        && numbers::converted(g.value, g.unit, f.unit) == Some(f.value)
+                        && self.leaves(i) == self.leaves(j);
+                }
+                g.kind == f.kind
+                    && g.file == f.file
+                    && g.locator == f.locator
+                    && g.entity == f.entity
+                    && g.metric == f.metric
+                    && g.period == f.period
+                    && g.count_label == f.count_label
+                    && g.unit == f.unit
+                    && g.currency == f.currency
+                    && g.value == f.value
+                    && g.parents == f.parents
+                    && f.passage == g.passage
+                    && f.origin == g.origin
+                    && f.basis_type == g.basis_type
+            })
+            .then_some(i)
+    }
+    pub(crate) fn operand(&self, n: &Number) -> Option<usize> {
+        let hits = self.facts.iter().enumerate().filter(|(_, f)| {
+            (f.file.is_empty() || !f.hypothetical || self.scenario)
+                // Unstructured text is quoted by position. It cannot establish
+                // a formula operand by numerical coincidence.
+                && f.passage.is_none()
+                && (n.unit != Unit::Count || f.count_label == n.count_label())
+                && if n.unit == Unit::Unknown {
+                    // Anonymous operands can elide a unique display scale within
+                    // a formula. Never infer a percentage from a bare integer.
+                    n.value == f.value && !matches!(f.unit, Unit::Percent | Unit::PercentagePoints)
+                } else {
+                    numbers::converted(f.value, f.unit, n.unit) == Some(n.value)
+                }
+        });
+        // Prefer an explicitly typed input over a computed intermediate with
+        // the same value. Two distinct source cells must still abstain.
+        let has_input = hits
+            .clone()
+            .any(|(_, f)| f.kind != FactKind::VerifiedDerivedFact);
+        self.unique(
+            hits.filter(|(_, f)| !has_input || f.kind != FactKind::VerifiedDerivedFact)
+                .map(|(i, _)| i),
+        )
+    }
+    fn same_document(&self, source: &str, url: &str) -> bool {
+        source == url || self.copies.get(url).and_then(Option::as_deref) == Some(source)
+    }
+    pub(crate) fn references(
+        &self,
+        ctx: &str,
+        block: &markdown::Block,
+        out: &mut VerifyReport,
+    ) -> Citations {
+        let text = block.text.as_str();
+        let mut citations = Vec::new();
         for (file, material) in &self.materials {
             let version = material.version;
             if !ctx.contains(file) && self.materials.len() != 1 {
@@ -796,26 +1289,36 @@ impl Ledger {
                 );
             }
         }
-        let named: Vec<_> = self
-            .materials
-            .keys()
-            .filter(|name| ctx.contains(name.as_str()))
-            .collect();
         for c in patterns::material_name().captures_iter(text) {
             let label = &c[1];
-            let registered = self.materials.keys().any(|n| {
-                label == n
-                    || label.strip_suffix(n).is_some_and(|p| {
-                        ["见", "读取", "原件", "附件", "来源", "参照"]
-                            .iter()
-                            .any(|v| p.ends_with(v))
-                    })
-            });
-            if !registered {
+            let registered = self.registered(text, c.get(1).unwrap().end());
+            let link_label = label.ends_with(".pdf")
+                && block.links.iter().any(|(at, url)| {
+                    c.get(1).unwrap().range().contains(at)
+                        && self.pages.iter().any(|(f, _)| f == url)
+                });
+            if !registered && !link_label {
                 out.block(Code::EvidenceMismatch, &c[1], "材料登记中没有此文件。");
             }
         }
+        // Bind "p.1、p.4、p.7" once, as a set. Resolving the last page
+        // again in isolation can attach it to another report, or falsely
+        // mark it as ambiguous when two reports both have a page 7.
+        let mut metadata = numbers::metadata_spans(text);
+        let mut invalid_pages = Vec::new();
+        let mut page_list_end = 0;
         for c in markdown::pages(text) {
+            let at = c.get(0).unwrap().start();
+            // A bare URL can end in ".pdf 第7页". Only the position of
+            // the digits distinguishes the page from an ID *inside* a URL.
+            let pos = c
+                .name("first")
+                .or_else(|| c.name("before"))
+                .unwrap()
+                .start();
+            if at < page_list_end || metadata.iter().any(|span| span.contains(&pos)) {
+                continue;
+            }
             let first = c
                 .name("first")
                 .or_else(|| c.name("before"))
@@ -833,555 +1336,143 @@ impl Ledger {
             let tail = &text[c.get(0).unwrap().end()..];
             let mut rest = tail;
             while let Some(m) = patterns::following_page().captures(rest) {
-                let p = m.get(1).unwrap();
-                requested.push(p.as_str().parse().unwrap());
-                rest = &rest[p.end()..];
+                let next = &rest[m[0].len()..];
+                if next.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                    || m.name("label").is_none()
+                        && !next.is_empty()
+                        && !next.starts_with(|c: char| {
+                            c.is_whitespace() || "、,，。；）)】".contains(c)
+                        })
+                {
+                    break;
+                }
+                let start = m["first"].parse::<u64>().unwrap();
+                let end = m
+                    .name("last")
+                    .map_or(start, |p| p.as_str().parse().unwrap());
+                if end < start || end - start > 1000 || requested.is_empty() {
+                    break;
+                }
+                requested.extend(start..=end);
+                rest = next;
             }
-            let prefix = &text[..c.get(0).unwrap().start()];
-            let clause = prefix
-                .rsplit(['。', '；', ';', '\n'])
-                .next()
-                .unwrap_or(prefix);
-            let citation_file = self
-                .materials
-                .keys()
-                .filter(|f| f.ends_with(".pdf"))
-                .filter_map(|f| {
-                    let short = f.trim_end_matches(".pdf").split('_').next()?;
-                    clause.rfind(short).map(|at| (at, f))
-                })
-                .max_by_key(|(at, _)| *at)
-                .map(|(_, f)| f);
-            let mut candidates = self
-                .pages
+            page_list_end = text.len() - rest.len();
+            metadata.push(at..page_list_end);
+            let range = statement_range(text, at);
+            // The page matcher accepts "PDF p.7" and can start inside a file extension.
+            let filename_end = if text[..at].ends_with('.')
+                && c[0].get(..3).is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+            {
+                at + 3
+            } else {
+                at
+            };
+            let clause = &text[range.start..filename_end];
+            let local = local_pdf(clause, &self.materials).map(|(pos, f)| (range.start + pos, f));
+            // Keep the link in this sentence, including Markdown destinations which
+            // aren't visible in the parsed text. Never rely on the URL's filename.
+            let binding = block
+                .links
                 .iter()
-                .filter(|(f, p)| *p == first && citation_file.is_none_or(|file| file == f));
-            if let Some((file, _)) = candidates.find(|(file, _)| {
-                !requested.is_empty()
+                .filter(|(pos, _)| range.contains(pos))
+                .map(|(pos, url)| (*pos, Some(url)))
+                .chain(local)
+                .min_by_key(|(pos, _)| (*pos > at, pos.abs_diff(at)))
+                .map(|(_, url)| url);
+            let source = binding.flatten();
+            // Match the whole range against one actual reader. Do not invent
+            // web page reads or combine individual pages from two sources.
+            let source = source.map(|url| {
+                self.copies
+                    .get(url)
+                    .and_then(Option::as_ref)
+                    .filter(|file| {
+                        local.is_none_or(|(_, found)| found == Some(*file))
+                            && requested
+                                .iter()
+                                .all(|p| self.pages.contains(&((*file).clone(), *p)))
+                    })
+                    .unwrap_or(url)
+            });
+            let mut candidates = self.pages.iter().filter(|(file, p)| {
+                binding != Some(None)
+                    && *p == first
+                    && source.is_none_or(|f| f == file)
+                    && !requested.is_empty()
                     && requested
                         .iter()
                         .all(|p| self.pages.contains(&(file.clone(), *p)))
-            }) {
+            });
+            if let (Some((file, _)), None) = (candidates.next(), candidates.next()) {
+                let kind = if self.materials.contains_key(file) {
+                    "page"
+                } else {
+                    "web-page"
+                };
                 out.content_anchors
-                    .extend(requested.iter().map(|p| format!("page:{file}#{p}")));
+                    .extend(requested.iter().map(|p| format!("{kind}:{file}#{p}")));
+                citations.push(PageCitation {
+                    at,
+                    source: file.clone(),
+                    pages: requested,
+                });
             } else {
-                out.block(
-                    Code::UnreadPage,
-                    &c[0],
-                    "请用 pdf_read 单页读回所引材料与全部物理页。",
-                );
-            }
-        }
-        for c in markdown::cells(text) {
-            let raw_sheet = c["sheet"].trim_matches('\'');
-            let sheet = self
-                .cells
-                .iter()
-                .filter_map(|(_, addr)| addr.split_once('!'))
-                .map(|(s, _)| s.trim_matches('\''))
-                .filter(|s| {
-                    raw_sheet == *s
-                        || raw_sheet.strip_suffix(*s).is_some_and(|p| {
-                            [
-                                "见", "据", "自", "于", "为", "参照", "出处", "附件", "在", "按",
-                                "是", "即", "与", "及", "核实", "只有", "由", "但", "复核", "指向",
-                                "将", "取", "读取",
-                            ]
-                            .iter()
-                            .any(|suffix| p.ends_with(suffix))
-                        })
-                })
-                .max_by_key(|s| s.len())
-                .unwrap_or(raw_sheet);
-            let addr = format!(
-                "{}!{}:{}",
-                pe_core::format_sheet(sheet),
-                &c["cell"],
-                c.name("last").map_or(&c["cell"], |m| m.as_str())
-            );
-            let file = c.name("file").map(|m| m.as_str());
-            let valid = addr.parse::<CellRange>().is_ok_and(|r| {
-                let in_scope = |f: &str| {
-                    file.map_or_else(
-                        || named.is_empty() || named.iter().any(|n| n.as_str() == f),
-                        |name| name == f,
-                    )
-                };
-                let mut by_file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-                for (f, loc) in &self.cells {
-                    if !in_scope(f) {
-                        continue;
-                    }
-                    let Ok(a) = loc.parse::<pe_core::CellRef>() else {
-                        continue;
-                    };
-                    if a.sheet == r.sheet
-                        && (r.start.row..=r.end.row).contains(&a.coord.row)
-                        && (r.start.col..=r.end.col).contains(&a.coord.col)
-                    {
-                        by_file.entry(f).or_default().push(loc);
-                    }
-                }
-                let covers = |range: &CellRange| {
-                    range.sheet == r.sheet
-                        && range.start.row <= r.start.row
-                        && range.start.col <= r.start.col
-                        && range.end.row >= r.end.row
-                        && range.end.col >= r.end.col
-                };
-                for (f, range) in &self.ranges {
-                    if in_scope(f) && covers(range) {
-                        by_file.entry(f).or_default();
-                    }
-                }
-                let area =
-                    u64::from(r.end.row - r.start.row + 1) * u64::from(r.end.col - r.start.col + 1);
-                for (f, cells) in by_file {
-                    if cells.len() as u64 != area
-                        && !self
-                            .ranges
-                            .iter()
-                            .any(|(file, range)| file == f && covers(range))
-                    {
-                        continue;
-                    }
-                    if r.start == r.end {
-                        let tail = text[c.get(0).unwrap().end()..].trim_start();
-                        if let Some(rhs) = tail.strip_prefix(['=', '＝']) {
-                            if let Some(n) = numbers::scan(rhs).next().filter(|n| {
-                                rhs[..n.start].trim().is_empty()
-                                    && !rhs[n.end..].trim_start().starts_with([
-                                        '+', '＋', '−', '－', '-', '×', '÷', '*', '/', '^',
-                                    ])
-                            }) {
-                                let claim = &text
-                                    [c.get(0).unwrap().start()..text.len() - rhs.len() + n.end];
-                                if let Some(loc) = cells.first() {
-                                    if let Some(source) = self.facts.iter().find(|v| {
-                                        v.file == f
-                                            && v.locator == *loc
-                                            && v.kind == FactKind::RootFact
-                                            && !numbers::matches(v.value, v.unit, &n)
-                                    }) {
-                                        out.block(
-                                            Code::EvidenceMismatch,
-                                            claim,
-                                            format!(
-                                                "{f} {loc} 已核实单元格原值 {} {:?}",
-                                                source.value, source.unit
-                                            ),
-                                        );
-                                    }
-                                } else {
-                                    out.block(
-                                        Code::EvidenceMismatch,
-                                        claim,
-                                        format!("{f} {addr} 在已读区域中为空。"),
-                                    );
-                                }
+                invalid_pages.push(at);
+                let mut pdfs = self
+                    .materials
+                    .keys()
+                    .filter(|f| f.to_ascii_lowercase().ends_with(".pdf"));
+                let single = pdfs.next().filter(|_| {
+                    binding.is_none() && pdfs.next().is_none() && block.links.is_empty()
+                });
+                if let Some(file) = source
+                    .or(single)
+                    .filter(|f| self.materials.contains_key(*f))
+                {
+                    let mut unreadable = false;
+                    let mut missing = false;
+                    for &page in &requested {
+                        let key = (file.clone(), page);
+                        if self.unreadable.contains(&key) {
+                            unreadable = true;
+                            out.issue(
+                                Severity::Warning,
+                                Code::UnreadPage,
+                                &c[0],
+                                format!("{file} 第{page}页未能提取文字，不能据此判断是否披露。"),
+                            );
+                        } else if !self.pages.contains(&key) {
+                            missing = true;
+                            if page > 0 && out.missing_pages.len() < 4 {
+                                out.missing_pages.insert(key);
                             }
                         }
                     }
-                    out.content_anchors
-                        .extend(cells.into_iter().map(|loc| format!("cell:{f}#{loc}")));
-                    return true;
+                    if unreadable && !missing {
+                        continue;
+                    }
                 }
-                false
-            });
-            if !valid {
                 out.block(
-                    Code::UnknownCell,
+                    Code::UnreadPage,
                     &c[0],
-                    "该工作簿坐标缺少已验证的真实单元格回执。",
+                    "请指明 PDF 文件或链接，并逐页读取所引原件的全部物理页。",
                 );
             }
+        }
+        Citations {
+            metadata,
+            invalid_pages,
+            pages: citations,
+            cells: self.resolve_cells(text, ctx, out),
+            lines: self.line_references(block, out),
+            links: block.links.clone(),
         }
     }
-    pub(crate) fn claims(
-        &mut self,
-        text: &str,
-        ctx: &str,
-        covered: &[Range<usize>],
-        out: &mut VerifyReport,
-    ) -> bool {
-        let mut bound = true;
-        for c in patterns::per_share_claim().captures_iter(text) {
-            if let Ok(v) = c
-                .get(1)
-                .or_else(|| c.get(2))
-                .unwrap()
-                .as_str()
-                .parse::<Decimal>()
-            {
-                for (file, actual) in &self.dividends {
-                    let named = |f: &str| ctx.contains(f.split(['_', '.']).next().unwrap_or(f));
-                    let scoped = named(file)
-                        || !self.materials.keys().any(|f| named(f))
-                            && self.dividends.iter().all(|d| d.0 == *file);
-                    if v == *actual && scoped {
-                        out.block(
-                            Code::DividendScaleMismatch,
-                            &c[0],
-                            format!(
-                                "{file} 每10股派 {actual} 元，折合每股 {} 元",
-                                actual / Decimal::TEN
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        let cell_mentions: Vec<_> = markdown::cells(text)
-            .map(|c| c.get(0).unwrap().range())
-            .collect();
-        'claims: for n in numbers::scan(text) {
-            if numbers::metadata(text, &n)
-                || cell_mentions.iter().any(|r| r.contains(&n.start))
-                || covered.iter().any(|r| r.contains(&n.start))
-                || text[n.end..].starts_with(['字', '个', '项', '道', '种'])
-            {
-                continue;
-            }
-            if out
-                .blocking_issues
-                .iter()
-                .any(|f| f.code == Code::DividendScaleMismatch && f.claim.contains(&n.raw))
-            {
-                bound = false;
-                continue;
-            }
-            let before = norm(scope_text(text, &n));
-            let other = norm(ctx.strip_suffix(text).unwrap_or(""));
-            // A single sentence can enumerate several accounts before citing a sheet.
-            let local = before.rsplit(['、', ',']).next().unwrap_or(&before);
-            let key = match metric(local) {
-                "" => metric(&before),
-                name => name,
-            };
-            let key = if key.is_empty() && before.contains("上年") {
-                metric(&norm(&text[..n.start]))
-            } else {
-                key
-            };
-            let key = if key.is_empty() {
-                other
-                    .split_whitespace()
-                    .rev()
-                    .map(metric)
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("")
-            } else {
-                key
-            };
-            let col = column(&before);
-            let col = if col.is_empty() { column(&other) } else { col };
-            let yr = period(&before).or_else(|| period(&other));
-            let start = text[..n.start]
-                .rfind(['；', '。', ';', '\n'])
-                .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
-            let end = text[n.end..]
-                .find(['；', '。', ';', '\n'])
-                .map_or(text.len(), |i| n.end + i);
-            let statement = &text[start..end];
-            let cited_pages: Vec<u64> = markdown::pages(statement)
-                .flat_map(|c| {
-                    let first = c
-                        .name("first")
-                        .or_else(|| c.name("before"))
-                        .and_then(|x| x.as_str().parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let last = c
-                        .name("last")
-                        .and_then(|m| m.as_str().parse().ok())
-                        .unwrap_or(first)
-                        .min(first + 1000);
-                    first..=last
-                })
-                .collect();
-            let named: Vec<_> = self
-                .materials
-                .keys()
-                .filter(|f| statement.contains(f.as_str()) || other.contains(f.as_str()))
-                .collect();
-            let entities: Vec<_> = patterns::entity_label()
-                .find_iter(ctx)
-                .map(|m| m.as_str())
-                .collect();
-            let clause_start = text[..n.start]
-                .rfind(['，', '；', '。', ';', '\n'])
-                .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
-            let rest = &text[n.end..end];
-            let stop = rest
-                .find('，')
-                .filter(|&j| {
-                    let next = &rest[j + '，'.len_utf8()..];
-                    !["见", "出处", "对应单元格", "来源"]
-                        .iter()
-                        .any(|p| next.trim_start().starts_with(p))
-                })
-                .map_or(end, |j| n.end + j);
-            let refs: Vec<_> = markdown::cells(&text[clause_start..stop])
-                .filter_map(|c| {
-                    format!(
-                        "{}!{}:{}",
-                        &c["sheet"],
-                        &c["cell"],
-                        c.name("last").map_or(&c["cell"], |v| v.as_str())
-                    )
-                    .parse::<CellRange>()
-                    .ok()
-                })
-                .collect();
-            let active_key =
-                (key == "总增量" || key == "贡献率") && self.facts.iter().any(|f| f.metric == key);
-            let literal_amount = yr.is_some()
-                && numbers::is_money(n.unit)
-                && !key.is_empty()
-                && !["增", "差额", "变动", "变化", "减少", "贡献", "拆解"]
-                    .iter()
-                    .any(|s| before.contains(s))
-                && self.facts.iter().any(|f| {
-                    !f.file.is_empty() && f.kind == FactKind::RootFact && metric(&f.metric) == key
-                });
-            let mut relevant = Vec::new();
-            for (i, f) in self.facts.iter().enumerate() {
-                if literal_amount
-                    && (f.kind != FactKind::RootFact
-                        || f.file.is_empty()
-                        || metric(&f.metric) != key)
-                {
-                    continue;
-                }
-                if f.hypothetical
-                    && ((!self.scenario && !f.file.is_empty())
-                        || before.contains("实际披露")
-                        || before.contains("公司披露")
-                        || before.contains("已披露"))
-                {
-                    continue;
-                }
-                if !named.is_empty() && !f.file.is_empty() && !named.contains(&&f.file) {
-                    continue;
-                }
-                if !f.entity.is_empty()
-                    && !entities.is_empty()
-                    && !entities.iter().any(|e| f.entity.contains(e))
-                {
-                    continue;
-                }
-                if yr
-                    .as_ref()
-                    .zip(f.period.as_ref())
-                    .is_some_and(|(a, b)| a != b)
-                {
-                    continue;
-                }
-                if !col.is_empty() && f.column != col {
-                    continue;
-                }
-                if active_key && f.metric != key {
-                    continue;
-                }
-                if n.raw.ends_with('行') && f.metric != "工作表行数"
-                    || n.raw.ends_with('列') && f.metric != "工作表列数"
-                {
-                    continue;
-                }
-                if !cited_pages.is_empty()
-                    && f.locator
-                        .strip_prefix('p')
-                        .and_then(|p| p.parse::<u64>().ok())
-                        .is_some_and(|p| !cited_pages.contains(&p))
-                {
-                    continue;
-                }
-                if !refs.is_empty()
-                    && f.locator.contains('!')
-                    && !f.locator.parse::<pe_core::CellRef>().is_ok_and(|cell| {
-                        refs.iter().any(|range| {
-                            range.sheet == cell.sheet
-                                && (range.start.row..=range.end.row).contains(&cell.coord.row)
-                                && (range.start.col..=range.end.col).contains(&cell.coord.col)
-                        })
-                    })
-                {
-                    continue;
-                }
-                if !key.is_empty()
-                    && !f.metric.is_empty()
-                    && !metric(&f.metric).is_empty()
-                    && key != metric(&f.metric)
-                    && key != f.metric
-                {
-                    continue;
-                }
-                relevant.push(i);
-            }
-            if let Some(i) = relevant.iter().copied().find(|&i| {
-                let f = &self.facts[i];
-                // A verified display scale can be omitted in prose, but cannot be invented for an untyped fact.
-                !(f.kind == FactKind::VerifiedDerivedFact
-                    && f.unit == Unit::Unknown
-                    && n.unit != Unit::Unknown)
-                    && numbers::matches(f.value, f.unit, &n)
-            }) {
-                self.use_fact(i);
-                continue;
-            }
-            bound = false;
-            // A nearby number or an ambiguous table row can suggest a review item,
-            // but only a scoped source contradiction can demand a factual repair.
-            let mut conflict = None;
-            let threshold = [
-                "阈值", "假设", "低于", "高于", "跌破", "超过", "小于", "大于", "＜", "＞",
-            ]
-            .iter()
-            .any(|p| before.contains(p));
-            let mut numeric_source = relevant.iter().map(|&i| &self.facts[i]).filter(|f| {
-                f.kind == FactKind::RootFact
-                    && !f.file.is_empty()
-                    && !key.is_empty()
-                    && key == metric(&f.metric)
-                    && f.unit != Unit::Unknown
-                    && n.unit != Unit::Unknown
-                    && numbers::converted(f.value, f.unit, n.unit).is_some()
-                    && (f.locator.contains('!') && yr.is_some() && !entities.is_empty()
-                        || !cited_pages.is_empty()
-                        || matches!(
-                            n.unit,
-                            Unit::Gigabit | Unit::Gigabyte | Unit::PricePerGb | Unit::PricePerGB
-                        ))
-            });
-            if let Some(f) = numeric_source.next() {
-                if numeric_source.all(|other| {
-                    other.file == f.file && other.unit == f.unit && other.value == f.value
-                }) && (literal_amount
-                    || !cited_pages.is_empty()
-                        && numbers::is_money(n.unit)
-                        && key == metric(&before)
-                    || matches!(
-                        n.unit,
-                        Unit::Gigabit | Unit::Gigabyte | Unit::PricePerGb | Unit::PricePerGB
-                    ))
-                    && !threshold
-                {
-                    conflict = Some((Code::EvidenceMismatch, f));
-                }
-            }
-            let explicit_cell = refs.len() == 1
-                && refs[0].start == refs[0].end
-                && !key.is_empty()
-                && !statement.contains(['÷', '×', '/', '*', '=']);
-            let claimed_source = !cited_pages.is_empty()
-                || !named.is_empty()
-                || literal_amount
-                || before.contains("上年");
-            for f in self.facts.iter().filter(|f| {
-                explicit_cell
-                    && f.locator.parse::<pe_core::CellRef>().is_ok_and(|cell| {
-                        cell.sheet == refs[0].sheet && cell.coord == refs[0].start
-                    })
-                    && (named.is_empty() || named.contains(&&f.file))
-                    && metric(&f.metric) == key
-            }) {
-                if !numbers::matches(f.value, f.unit, &n)
-                    || yr
-                        .as_ref()
-                        .zip(f.period.as_ref())
-                        .is_some_and(|(a, b)| a != b)
-                {
-                    conflict = Some((Code::EvidenceMismatch, f));
-                    break;
-                }
-            }
-            for &i in &relevant {
-                let f = &self.facts[i];
-                if key.is_empty() || (key != metric(&f.metric) && key != f.metric) {
-                    continue;
-                }
-                if active_key && f.kind == FactKind::VerifiedDerivedFact && f.metric == key {
-                    if f.unit == Unit::Unknown && numbers::is_money(n.unit) && key == "总增量" {
-                        if !numbers::rounded(f.value, &n) {
-                            out.block(Code::ArithmeticMismatch,&n.raw,format!("按题设原金额口径，{key}应为 {}；题设未指定币值单位，另换单位须给出换算依据。", f.value));
-                            continue 'claims;
-                        }
-                    } else if f.unit == n.unit
-                        || n.unit != Unit::Unknown
-                            && f.unit != Unit::Unknown
-                            && numbers::converted(f.value, f.unit, n.unit).is_some()
-                    {
-                        conflict = Some((Code::ArithmeticMismatch, f));
-                        break;
-                    }
-                }
-                if !col.is_empty()
-                    && f.column == col
-                    && self.facts.iter().any(|other| {
-                        other.file == f.file
-                            && other.locator == f.locator
-                            && other.period == f.period
-                            && other.metric == f.metric
-                            && !other.column.is_empty()
-                            && other.column != col
-                            && numbers::matches(other.value, other.unit, &n)
-                    })
-                {
-                    conflict = Some((Code::ColumnMismatch, f));
-                    break;
-                }
-                if !claimed_source
-                    || threshold
-                    || !numbers::is_money(n.unit)
-                    || !numbers::is_money(f.unit)
-                    || f.kind != FactKind::RootFact
-                    || f.file.is_empty()
-                {
-                    continue;
-                }
-                let Some(v) = numbers::converted(f.value, f.unit, n.unit) else {
-                    continue;
-                };
-                if v != Decimal::ZERO
-                    && n.value != Decimal::ZERO
-                    && [10, 100, 10000].into_iter().any(|k| {
-                        [
-                            v.checked_mul(Decimal::from(k)),
-                            v.checked_div(Decimal::from(k)),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|x| numbers::rounded(x, &n))
-                    })
-                {
-                    conflict = Some((Code::MagnitudeMismatch, f));
-                    break;
-                }
-            }
-            if let Some((code, fact)) = conflict {
-                out.block(
-                    code,
-                    &n.raw,
-                    format!(
-                        "{} {} {} 原值 {} {:?}，本单位应为 {}",
-                        fact.file,
-                        fact.locator,
-                        fact.metric,
-                        fact.value,
-                        fact.unit,
-                        numbers::converted(fact.value, fact.unit, n.unit)
-                            .unwrap_or(fact.value)
-                            .normalize()
-                    ),
-                );
-            } else {
-                out.issue(
-                    Severity::Warning,
-                    Code::UnsupportedValue,
-                    &n.raw,
-                    "本地索引未绑定该数值，审校时请区分题设、假设、推导与原始披露。",
-                );
-            }
-        }
-        bound
-    }
+}
+
+/// Only a single explicitly dated request is eligible for indexed lookup.
+pub fn lookup_period(question: &str) -> Option<Period> {
+    let mut periods = patterns::financial_period().find_iter(question);
+    let p = Period::parse(periods.next()?.as_str());
+    (periods.next().is_none() && !matches!(p, Period::Raw(_))).then_some(p)
 }

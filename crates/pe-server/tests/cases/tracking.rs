@@ -21,7 +21,12 @@ fn state() -> Value {
 }
 async fn setup(a: &Server) -> Result<()> {
     a.upload("book.xlsx", fixture()?).await?;
-    a.upload("analysis-state.json", serde_json::to_vec(&state())?)
+    let mut st = state();
+    st["falsifiers"][0]["observed_at"] = json!(chrono::DateTime::<chrono::Utc>::from(
+        std::time::SystemTime::now()
+    )
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    a.upload("analysis-state.json", serde_json::to_vec(&st)?)
         .await?;
     a.upload(
         "disclosure.csv",
@@ -166,6 +171,9 @@ async fn tracking_crud_review_reentry_dashboard_and_local_events() -> Result<()>
     std::fs::write(sp, serde_json::to_vec(&st)?)?;
     post(&a, &format!("{path}/run"), json!({}), 202).await?;
     idle(&a, &path).await?;
+    let second = a.get(&path).await?;
+    assert_eq!(second["lastRun"]["status"], "changed");
+    assert_eq!(second["lastRun"]["localInputsChanged"], true);
     let old = a.get(&format!("{path}/runs/{rid}/dashboard")).await?;
     assert_eq!(old["valuationSummary"]["targetPrice"], 12.0);
     assert_eq!(
@@ -322,9 +330,47 @@ async fn tracking_approval_recalculates_conflicts_and_undo_is_atomic() -> Result
     Ok(())
 }
 #[tokio::test]
+async fn tracking_read_only_reports_require_evidence_for_an_unchanged_verdict() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text(r#"{"status":"no_change","summary":"未发现变化。"}"#),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let path = a.root().join("exports/investment.md");
+    let original = "保存这份报告需要复核依据。";
+    std::fs::write(&path, original)?;
+    let id = a.get("/api/materials").await?[0]["id"].clone();
+    let tracking = post(
+        &a,
+        "/api/trackings",
+        json!({"targetId":id,"templateId":"framework"}),
+        201,
+    )
+    .await?;
+    let base = format!("/api/trackings/{}", tracking["id"].as_str().unwrap());
+    post(&a, &format!("{base}/run"), json!({}), 202).await?;
+    let row = idle(&a, &base).await?;
+    assert_eq!(row["lastRun"]["status"], "needs_review");
+    assert_eq!(row["lastRun"]["conclusion"], "未发现变化。");
+    assert_eq!(std::fs::read_to_string(path)?, original);
+    assert!(a.mock.requests().iter().all(|request| !request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["function"]["name"] == "report_save")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tracking_monitors_derive_validate_observe_and_prevent_double_check() -> Result<()> {
     let (audit, release) = hold(APPROVE);
-    let a = Server::start(vec![Script::text("需跟进回款。"), audit]).await?;
+    let a = Server::start(vec![
+        Script::text("需跟进回款。"),
+        audit,
+        Script::text("无新记录。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
     setup(&a).await?;
     let (_, path) = create(&a).await?;
     let mon = format!("{path}/monitors");
@@ -364,6 +410,13 @@ async fn tracking_monitors_derive_validate_observe_and_prevent_double_check() ->
         a.get(&format!("{path}/dashboard")).await?["falsificationPanel"]["counts"]["triggered"],
         1
     );
+    post(&a, &format!("{mon}/check"), json!({}), 202).await?;
+    idle(&a, &path).await?;
+    let again = a.get(&mon).await?;
+    assert_eq!(again["items"][0]["status"], "unknown");
+    assert_eq!(again["items"][0]["localValue"], "72");
+    assert!(again["items"][0]["last_observed"].is_null());
+    assert_eq!(again["runs"][0]["status"], "needs_review");
     Ok(())
 }
 #[tokio::test]
@@ -539,6 +592,7 @@ async fn tracking_replaced_disclosure_and_same_hash_later_version_refuse_approva
     let confirmed = bind(&a, &path).await?;
     let run = post(&a, &format!("{path}/run"), json!({}), 202).await?;
     let one = idle(&a, &path).await?;
+    assert_eq!(one["lastRun"]["status"], "pending_approval");
     let aid = one["approvals"][0]["id"].as_str().unwrap();
     post(&a, &format!("{path}/run"), json!({}), 202).await?;
     let two = idle(&a, &path).await?;
@@ -585,6 +639,18 @@ async fn tracking_replaced_disclosure_and_same_hash_later_version_refuse_approva
     assert_eq!(
         a.get(&format!("/api/approvals/{other}")).await?["status"],
         "pending"
+    );
+    post(
+        &a,
+        &format!("/api/approvals/{other}/reject"),
+        json!({}),
+        200,
+    )
+    .await?;
+    assert_eq!(a.get(&path).await?["lastRun"]["status"], "rejected");
+    assert_eq!(
+        a.get(&format!("{path}/dashboard")).await?["versionChange"]["statusLabel"],
+        "审批已拒绝，未写回"
     );
     Ok(())
 }
@@ -698,5 +764,85 @@ async fn tracking_pdf_disclosure_provenance_and_deleted_tracking_closes_pending_
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["execution"]["applied"], false);
     post(&a, &format!("/api/approvals/{aid}/approve"), json!({}), 409).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracking_disclosure_preserves_xlsx_currency_and_rejects_wrong_basis() -> Result<()> {
+    let a = Server::start(vec![]).await?;
+    a.upload("book.xlsx", fixture()?).await?;
+    a.upload("source.xlsx", std::fs::read(support::book())?)
+        .await?;
+    a.upload("forecast.xlsx", fixture()?).await?;
+    let (_, path) = create(&a).await?;
+    let model = format!("{path}/model");
+    post(&a, &format!("{model}/prepare"), json!({}), 200).await?;
+    let mut body = mappings();
+    body["bindings"][0]["metric"] = json!("营业收入");
+    body["bindings"][0]["currency"] = json!("USD");
+    post(&a, &format!("{model}/bindings"), body.clone(), 200).await?;
+    let inv = post(
+        &a,
+        &format!("{model}/disclosure"),
+        json!({"disclosureFile":"source.xlsx"}),
+        200,
+    )
+    .await?;
+    let revenue = inv["inventory"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["factId"] == "IS!C2")
+        .unwrap();
+    assert_eq!(revenue["currency"], "CNY");
+    assert_eq!(inv["actuals"], json!([]));
+    body["disclosureFile"] = inv["inventory"]["source"].clone();
+    body["disclosureSha256"] = inv["inventory"]["sha256"].clone();
+    body["actuals"] = json!([{"sheet":"经营模型","cell":"C6","factId":"IS!C2"}]);
+    post(&a, &format!("{model}/bindings"), body.clone(), 400).await?;
+    body["bindings"][0]["currency"] = json!("CNY");
+    assert_eq!(revenue["entity"], "甲公司");
+    post(&a, &format!("{model}/bindings"), body, 400).await?;
+    post(&a, &format!("{model}/bindings"), mappings(), 200).await?;
+    let inv = post(
+        &a,
+        &format!("{model}/disclosure"),
+        json!({"disclosureFile":"forecast.xlsx"}),
+        200,
+    )
+    .await?;
+    let forecast = inv["inventory"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["factId"] == "经营模型!D7")
+        .unwrap();
+    assert_eq!(forecast["basis_type"], "Forecast");
+    assert_eq!(inv["actuals"][0]["entity"], "星河科技");
+    assert_eq!(inv["actuals"][0]["value"], "1200");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracking_does_not_promote_a_rejected_conclusion_or_propose_a_write() -> Result<()> {
+    let disputed = r#"{"status":"changed","summary":"未经证实的业绩翻倍"}"#;
+    let a = Server::start(vec![
+        Script::text(disputed),
+        Script::text(REJECT),
+        Script::text(disputed),
+        Script::text(REJECT),
+    ])
+    .await?;
+    setup(&a).await?;
+    let (_, path) = create(&a).await?;
+    let original = std::fs::read(a.root().join("uploads/book.xlsx"))?;
+    post(&a, &format!("{path}/run"), json!({}), 202).await?;
+    let ended = idle(&a, &path).await?;
+    let run = &ended["lastRun"];
+    assert_eq!(run["ok"], false, "{run}");
+    assert_eq!(run["status"], "needs_review");
+    assert!(!run.to_string().contains("未经证实的业绩翻倍"));
+    assert!(run["writeback"].is_null());
+    assert_eq!(std::fs::read(a.root().join("uploads/book.xlsx"))?, original);
     Ok(())
 }

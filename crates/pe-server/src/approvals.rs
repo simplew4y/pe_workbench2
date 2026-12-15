@@ -189,7 +189,7 @@ pub fn route(
                 json!({"approvalId":id,"threadId":row["threadId"],"trackingId":origin.as_ref().map(|o|&o.0),"runId":execution["runId"],"actions":if execution["applied"]==true{vec!["undo"]}else{vec![]}}),
             )?;
             if let Some((_, run, _)) = origin.as_ref().filter(|_| !approved) {
-                tx.execute("UPDATE tracking_runs SET result=json_set(result,'$.writeback.approval.status','rejected','$.writeback.mode','已拒绝') WHERE id=?",[run])?;
+                tx.execute("UPDATE tracking_runs SET result=json_set(result,'$.status','rejected','$.writeback.approval.status','rejected','$.writeback.mode','已拒绝') WHERE id=?",[run])?;
             }
             let updated = get(&tx, id)?;
             tx.commit()?;

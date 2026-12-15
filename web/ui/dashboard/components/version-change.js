@@ -106,7 +106,7 @@ export default {
 function verdictText(data) {
   if (data.changeKind === "unavailable") return "无结果，未产生可比较结论";
   if (data.changeKind === "failed") return "运行失败，未产生可比较结论";
-  if (data.conclusionChanged) return "结论有实质变化";
-  if (data.changeKind === "audit-only") return "仅审计版本，不是业务判断变化";
-  return "结论无业务变化";
+  if (data.changeKind === "audit-only") return "仅更新审计记录";
+  if (data.changeKind === "baseline") return "首次建立跟踪基线";
+  return data.statusLabel || "本轮尚未判断是否有变化";
 }

@@ -1,9 +1,9 @@
 use crate::{bad, conflict, materials, store, App, LiveMap};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use pe_agent::{AgentConfig, CancellationToken, ResearchAgent, StreamEvent, TurnRequest};
 use pe_core::{ProjectId, SessionId, TurnId};
 use pe_store::Store;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -11,13 +11,14 @@ use std::{
     sync::Arc,
 };
 
+pub(super) const DEFAULT_THINKING_LEVEL: &str = "high";
+
 pub struct Live {
     id: String,
     cancel: CancellationToken,
-    draft: String,
-    utf16_offset: usize,
     tools: Vec<Value>,
     verifying: bool,
+    retrying: Option<u8>,
 }
 fn notify_session(a: &App, p: &str, s: &str, value: &Value) {
     let mut e = value.clone();
@@ -39,7 +40,7 @@ pub fn create(a: &App, p: &str, root: &Path, v: &Value) -> Result<Value> {
     let at = store::now(&c)?;
     c.execute(
         "INSERT INTO web_sessions VALUES(?,?,?,?,?,?)",
-        params![id, title, a.config.model, "off", at, at],
+        params![id, title, a.config.model, DEFAULT_THINKING_LEVEL, at, at],
     )?;
     let row = store::session(&c, &id)?;
     notify_session(a, p, &id, &row);
@@ -85,6 +86,23 @@ fn history(root: &Path, p: &str, s: &str) -> Result<HashMap<String, Value>> {
         .collect())
 }
 fn citations(out: &Value) -> Vec<Value> {
+    let sources = out["sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let copies: std::collections::BTreeSet<_> = sources
+        .iter()
+        .filter_map(|record| pe_agent::verified_filing_url(record, sources))
+        .collect();
+    // content_anchors also covers originals read in a previous turn. For
+    // explicit local-copy claims, require the matching download and file.
+    let trusted = |url: &str| {
+        copies.contains(url)
+            || !sources.iter().any(|r| {
+                let result = &r["result"];
+                result["url"] == url && result["official_filing"]["sameBytes"].is_boolean()
+            })
+    };
     let mut items = vec![];
     for anchor in out["verification"]["content_anchors"]
         .as_array()
@@ -92,8 +110,23 @@ fn citations(out: &Value) -> Vec<Value> {
         .flatten()
         .filter_map(Value::as_str)
     {
+        if let Some((url, page)) = anchor
+            .strip_prefix("web-page:")
+            .and_then(|v| v.rsplit_once('#'))
+        {
+            if let (Ok(mut target), Ok(n)) = (url::Url::parse(url), page.parse::<u32>()) {
+                if trusted(url) && matches!(target.scheme(), "https" | "http") {
+                    target.set_fragment(Some(&format!("page={n}")));
+                    items
+                        .push(json!({"kind":"url","url":target.as_str(),"page":n,"sourceUrl":url}));
+                }
+            }
+            continue;
+        }
         if let Some(url) = anchor.strip_prefix("url:") {
-            if url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+            if trusted(url)
+                && url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            {
                 items.push(json!({"kind":"url","url":url}));
             }
             continue;
@@ -101,12 +134,14 @@ fn citations(out: &Value) -> Vec<Value> {
         let Some((kind, rest)) = anchor.split_once(':') else {
             continue;
         };
-        if !matches!(kind, "page" | "cell") {
+        if !matches!(kind, "page" | "cell" | "line") {
             continue;
         }
         let Some((file, loc)) = rest.rsplit_once('#') else {
             continue;
         };
+        // The verifier builds page, line and cell anchors only from reads
+        // matching the file hash. Keep the exact cited version on follow-ups.
         let version = out["citation_versions"][file]
             .as_u64()
             .or_else(|| {
@@ -114,6 +149,7 @@ fn citations(out: &Value) -> Vec<Value> {
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|r| read_content(r))
                     .map(|r| &r["result"])
                     .find(|r| r["file"] == file)
                     .and_then(|r| r["version"].as_u64())
@@ -126,49 +162,213 @@ fn citations(out: &Value) -> Vec<Value> {
                     .find(|f| f["file"] == file)
                     .and_then(|f| f["version"].as_u64())
             });
+        let Some(version) = version.filter(|v| *v > 0) else {
+            continue;
+        };
         let mut item =
             json!({"kind":kind,"materialId":file,"filename":file,"locator":loc,"version":version});
-        if kind == "page" {
+        if kind == "line" {
+            item["kind"] = json!("text");
+        } else if kind == "page" {
             item["page"] = json!(loc.parse::<u32>().ok());
             item["locator"] = json!(format!("p.{loc}"));
         }
         items.push(item);
     }
+    for url in copies {
+        if !items
+            .iter()
+            .any(|v| v["url"] == url || v["sourceUrl"] == url)
+        {
+            items.push(json!({"kind":"url","url":url}));
+        }
+    }
+    let paged: std::collections::HashSet<_> = items
+        .iter()
+        .filter_map(|c| c["sourceUrl"].as_str().map(str::to_owned))
+        .collect();
+    items.retain(|c| c["url"].as_str().is_none_or(|u| !paged.contains(u)));
     items
 }
+// An overview, empty search or failed formula is not evidence for a watch verdict.
+fn read_content(record: &Value) -> bool {
+    if record["ok"] != true || record["partial"] == true {
+        return false;
+    }
+    record["name"]
+        .as_str()
+        .is_some_and(|name| pe_agent::has_source_content(name, &record["result"]))
+}
+// Keep the document trail separate from the citations actually made in the
+// answer. Only show a short plain-text excerpt of a successfully read record.
+fn reading_notes(out: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    out["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| read_content(r))
+        .filter_map(|r| {
+            let doc = &r["result"];
+            let file = doc["file"].as_str().unwrap_or_default();
+            let mut note = json!({"filename":file,"materialId":file,"version":doc["version"]});
+            let (kind, locator, excerpt) = match r["name"].as_str()? {
+                "pdf_read" => {
+                    let p = doc["page"].as_u64()?;
+                    note["page"] = json!(p);
+                    (
+                        "page",
+                        format!("p.{p}"),
+                        doc["text"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| doc["tables"].to_string()),
+                    )
+                }
+                "workbook_trace" | "workbook_query" => {
+                    let cells = doc["cells"]
+                        .as_array()?
+                        .iter()
+                        .filter(|c| {
+                            c["reliable"] != false
+                                && c["value"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        })
+                        .collect::<Vec<_>>();
+                    let cell = cells
+                        .iter()
+                        .find(|c| {
+                            c["value"]
+                                .as_str()
+                                .is_some_and(|s| s.parse::<f64>().is_ok())
+                        })
+                        .or(cells.first())?;
+                    let loc = cell["cell"].as_str()?.to_owned();
+                    let snippet = cells
+                        .iter()
+                        .take(5)
+                        .map(|c| {
+                            format!(
+                                "{} {}",
+                                c["cell"].as_str().unwrap_or(""),
+                                c["display"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    ("cell", loc, snippet)
+                }
+                "text_read" => {
+                    let lines = doc["lines"].as_array()?;
+                    let snippet = lines
+                        .iter()
+                        .take(6)
+                        .filter_map(|l| l["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (
+                        "text",
+                        format!("L{}–{}", lines.first()?["line"], lines.last()?["line"]),
+                        snippet,
+                    )
+                }
+                "web_fetch" | "deepseek_fetch" => {
+                    let link = doc["url"].as_str()?;
+                    let url = url::Url::parse(link).ok()?;
+                    if !matches!(url.scheme(), "https" | "http") {
+                        return None;
+                    }
+                    note["url"] = json!(link);
+                    note["filename"] = json!(url.host_str()?);
+                    let location = doc["page"]
+                        .as_u64()
+                        .map(|n| format!("p.{n}"))
+                        .unwrap_or_default();
+                    ("url", location, doc["text"].as_str()?.to_owned())
+                }
+                _ => return None,
+            };
+            if !seen.insert((file, locator.clone(), doc["url"].as_str())) {
+                return None;
+            }
+            let normalized = excerpt
+                .split_whitespace()
+                .take(130)
+                .collect::<Vec<_>>()
+                .join(" ");
+            note["kind"] = json!(kind);
+            note["locator"] = json!(locator);
+            note["excerpt"] = json!(normalized.chars().take(124).collect::<String>());
+            Some(note)
+        })
+        .take(24)
+        .collect()
+}
+
+fn scenario_records(out: &Value) -> Vec<Value> {
+    let mut records = Vec::new();
+    for r in out["sources"].as_array().into_iter().flatten().rev() {
+        let result = &r["result"];
+        if r["name"] == "scenario_calc"
+            && r["ok"] == true
+            && r["partial"] != true
+            && result["inputs"]["kind"].is_string()
+            && !records.contains(result)
+        {
+            records.push(result.clone());
+        }
+    }
+    records
+}
+
+// Only a reviewed answer can carry research judgments, model scenarios or
+// report actions. Independently read source locations remain inspectable.
 pub(crate) fn delivery(row: &mut Value, out: &Value) {
     let status = out["status"].as_str().unwrap_or("failed");
-    let last = out["audit"].as_array().and_then(|x| x.last());
-    let verification = match status {
-        "pending" => "async_pending",
-        "completed" => "reviewed",
-        _ if last.is_some_and(|v| v["status"] == "Unavailable") => "unavailable",
-        _ => "needs_review",
-    };
-    let issues: Vec<_> = if verification == "needs_review" || verification == "unavailable" {
-        if let Some(issues) = out["review_issues"]
-            .as_array()
-            .or_else(|| last.and_then(|v| v["issues"].as_array()))
-        {
-            issues
-                .iter()
-                .map(|reason| json!({"reason":reason}))
-                .collect()
-        } else {
-            out["reason"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|reason| json!({"reason":reason}))
-                .into_iter()
-                .collect()
-        }
+    let last = out["audit"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|a| a["status"].as_str());
+    let approved = pe_agent::released_answer(out).is_some();
+    row["text"] = json!("");
+    row["citations"] = json!([]);
+    if status == "pending" {
+        row["status"] = json!("pending");
+        row["verifying"] = json!(true);
+        return;
+    }
+    let unavailable =
+        last == Some("Unavailable") || out["revision_check"]["status"] == "unavailable";
+    row["status"] = json!(if approved {
+        "completed"
+    } else if status == "failed" {
+        "failed"
     } else {
-        vec![]
-    };
+        "partial"
+    });
+    row["verificationStatus"] = json!(if approved {
+        "reviewed"
+    } else if unavailable {
+        "unavailable"
+    } else {
+        "needs_review"
+    });
+    if approved {
+        row["verificationMethod"] = json!(if last.is_some() {
+            "independent"
+        } else {
+            "structured"
+        });
+    }
+    row["reason"] = json!(if approved {
+        ""
+    } else {
+        failure_message(out, unavailable)
+    });
     let mut timing = out["timing"].clone();
     let calls: u64 = [
         "primary_calls",
         "audit_calls",
+        "audit_format_calls",
         "repair_calls",
         "compression_calls",
         "intent_calls",
@@ -180,53 +380,143 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
     timing["llmCalls"] = json!(calls);
     timing["ttftMs"] = timing["first_token_ms"].clone();
     timing["totalMs"] = timing["total_ms"].clone();
-    timing["pendingDeliveryMs"] = out["pending_delivery_ms"].clone();
-    let l0 = &out["verification"];
+    row["timing"] = timing;
+    row["model"] = out["model"].clone();
+    // Reading notes and original locations follow tool receipts. A model
+    // inference, saved report or scenario still requires final approval.
+    row["readingNotes"] = json!(reading_notes(out));
+    let gaps = out["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["name"] == "pdf_read" && r["ok"] == true && r["result"]["text_unavailable"] == true
+        })
+        .filter_map(|r| {
+            Some(format!(
+                "《{}》第{}页",
+                r["result"]["file"].as_str()?,
+                r["result"]["page"].as_u64()?
+            ))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if !gaps.is_empty() {
+        row["readingGaps"] = json!(gaps);
+    }
+    let listed = out["verification"]["content_anchors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str()?.strip_prefix("printed-link:"))
+        .collect::<Vec<_>>();
+    if !listed.is_empty() {
+        row["listedLinks"] = json!(listed);
+    }
+    if !approved {
+        if let Some((body, notice)) = pe_agent::qualified_answer(out) {
+            row["text"] = json!(body);
+            row["citations"] = json!(citations(out));
+            row["reason"] = json!(notice.title);
+            if let Some((status, method)) = notice.checked_edit {
+                row["status"] = json!(status);
+                row["verificationStatus"] = json!(status);
+                row["verificationMethod"] = json!(method);
+            } else {
+                row["reviewNotice"] = json!(notice);
+            }
+        }
+        return;
+    }
+    // Never expose model suggestions or rejected drafts. The index only
+    // carries full sentences selected from this published answer.
+    let views = pe_agent::released_views(out);
+    if !views.is_empty() {
+        row["researchViews"] = json!(views);
+        row["researchSources"] = json!(pe_agent::source_versions(out));
+    }
     for (k, v) in [
         ("text", out["text"].clone()),
-        ("model", out["model"].clone()),
-        ("reason", out["reason"].clone()),
         ("report", out["report"].clone()),
-        (
-            "status",
-            json!(match status {
-                "pending" | "completed" => "completed",
-                "reviewed_with_issues" => "partial",
-                s => s,
-            }),
-        ),
-        ("verificationStatus", json!(verification)),
-        ("verificationIssues", json!(issues)),
-        ("timing", timing),
         ("citations", json!(citations(out))),
+        ("unreadFilings",json!(out["sources"].as_array().into_iter().flatten()
+            .flat_map(pe_agent::unread_filings).collect::<Vec<_>>())) ,
+        ("scenarios",json!(scenario_records(out))),
         ("evidenceReads",json!(out["sources"].as_array().into_iter().flatten()
-          .filter(|r|r["ok"]==true&&r["partial"]!=true&&matches!(r["name"].as_str(),Some("text_read"|"pdf_read"|"workbook_query"|"web_fetch"|"deepseek_fetch")))
+          .filter(|r|read_content(r))
           .map(|r|json!({"tool":r["name"],"file":r["args"]["file"],"version":r["result"]["version"],"url":r["args"]["url"]})).collect::<Vec<_>>())) ,
-        (
-            "l0",
-            json!({"blocking":l0["blocking_issues"],"warnings":l0["warnings"],"overLimitBy":l0["over_limit_by"],"rules":l0["domain_rules"]}),
-        ),
-        (
-            "audit",
-            json!(out["audit"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|v| &v["status"])
-                .collect::<Vec<_>>()),
-        ),
     ] {
         row[k] = v;
+    }
+}
+fn failure_message(out: &Value, unavailable: bool) -> &'static str {
+    if let Some(message) = pe_agent::model_failure_message(out) {
+        return message;
+    }
+    if unavailable
+        || out["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("模型回复不完整"))
+    {
+        return "本次分析中断，请稍后重试。";
+    }
+    let has_read = out["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(read_content)
+        || out["context_sources"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty());
+    match out["verification"]["blocking_issues"][0]["code"].as_str() {
+        Some("UnreadLine") if has_read => "已读到文本，但引用行号与原件不符，本次未生成可靠结论。",
+        Some("UnreadPage") if has_read => {
+            "已读到资料，但引用的页码与文件未能一一对应，本次未生成可靠结论。"
+        }
+        Some("EvidenceMismatch") if has_read => {
+            "已读到原文，但分析与原文不一致，本次未生成可靠结论。"
+        }
+        Some(
+            "UnreadPage"
+            | "UnreadLine"
+            | "UnknownCell"
+            | "UnverifiedUrl"
+            | "MissingPrimarySource"
+            | "EvidenceMismatch",
+        ) => "关键结论缺少可核对的原文，请指定文件和页码，或补充原始资料。",
+        Some("StaleVersion") => "资料已更新，请用最新文件重新分析。",
+        Some(
+            "ArithmeticMismatch"
+            | "AccountingError"
+            | "MagnitudeMismatch"
+            | "ColumnMismatch"
+            | "InventedPremiseOrUnit",
+        ) => "本次分析的关键数值或计算口径未能核对一致，暂不能给出可靠结论。",
+        _ if out["status"] == "failed" => "本次分析未完成，请稍后重试。",
+        _ if has_read => "已读到资料，但未能核实关键判断，本次未生成可靠结论。",
+        _ => "本次未能核实关键判断，暂不能给出可靠结论。",
     }
 }
 fn assistant(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let status: String = r.get(4)?;
     let tools: String = r.get(6)?;
     Ok(
-        json!({"turnId":r.get::<_,String>(0)?,"turnStartedAt":r.get::<_,String>(2)?,"finishedAt":r.get::<_,Option<String>>(3)?,"role":"assistant","status":if status=="running"{"pending"}else{&status},"text":"","reason":r.get::<_,String>(5)?,"citations":[],"tools":serde_json::from_str::<Value>(&tools).map_err(|e|rusqlite::Error::FromSqlConversionFailure(6,rusqlite::types::Type::Text,Box::new(e)))?,"timing":null,"report":null,"verificationStatus":null,"verificationIssues":[],"previewRevised":r.get::<_,bool>(7)?}),
+        json!({"turnId":r.get::<_,String>(0)?,"turnStartedAt":r.get::<_,String>(2)?,"finishedAt":r.get::<_,Option<String>>(3)?,"role":"assistant","status":if status=="running"{"pending"}else{&status},"text":"","reason":r.get::<_,String>(5)?,"citations":[],"tools":serde_json::from_str::<Value>(&tools).map_err(|e|rusqlite::Error::FromSqlConversionFailure(6,rusqlite::types::Type::Text,Box::new(e)))?,"timing":null,"report":null,"verificationStatus":null}),
     )
 }
-const META: &str = "SELECT id,question,started,finished,status,reason,tools,revised FROM web_turns";
+const META: &str = "SELECT id,question,started,finished,status,reason,tools FROM web_turns";
+fn session_files(c: &Connection, session: &str) -> Result<Vec<Value>> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT attachments FROM web_session_files WHERE session=?",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .map(|v| serde_json::from_str(&v))
+        .transpose()?
+        .unwrap_or_default())
+}
 pub fn snapshot_locked(a: &App, p: &str, s: &str, live: &LiveMap) -> Result<Value> {
     let root = a.project(p)?;
     let c = store::db(&root)?;
@@ -240,17 +530,17 @@ pub fn snapshot_locked(a: &App, p: &str, s: &str, live: &LiveMap) -> Result<Valu
         let mut row = assistant(r)?;
         let id = r.get::<_, String>(0)?;
         messages.push(json!({"role":"user","text":r.get::<_,String>(1)?,"turnId":id,"turnStartedAt":row["turnStartedAt"]}));
-        if let Some(out) = hist.get(&id) {
-            delivery(&mut row, out);
-        }
-        if let Some(l) = active.filter(|l| l.id == id && row["status"] == "pending") {
-            row["draftText"] = json!(l.draft);
+        if let Some(l) = active.filter(|l| l.id == id) {
             row["tools"] = json!(l.tools);
             row["verifying"] = json!(l.verifying);
+            row["retrying"] = json!(l.retrying);
+        } else if let Some(out) = hist.get(&id) {
+            delivery(&mut row, out);
         }
         messages.push(row);
     }
     body["sessionId"] = json!(s);
+    body["sessionAttachments"] = json!(session_files(&c, s)?);
     body["streaming"] = json!(active.is_some());
     body["activeTurnId"] = json!(active.map(|l| &l.id));
     body["messages"] = json!(messages);
@@ -297,48 +587,27 @@ impl Run {
         Ok(row)
     }
     fn event(&self, event: StreamEvent) -> Result<()> {
-        let mut all = self.app.live.lock().unwrap();
-        let key = self.key();
-        if let StreamEvent::AuditUpdated {
-            text,
-            revised,
-            issues,
-            ..
-        } = event
-        {
-            let mut db = store::db(&self.root)?;
-            let c = db.transaction()?;
-            c.execute(
-                "UPDATE web_turns SET revised=?,finished=? WHERE id=?",
-                params![revised, store::now(&c)?, self.id],
-            )?;
-            let record = self.record(&c)?;
-            crate::trace::delivery(&c, &self.session, &self.id, "audit", &record)?;
-            c.commit()?;
-            self.app
-                .emit(&self.project, None, json!({"type":"trace.updated"}));
-            self.send(json!({"type":"turn.audit_updated","status":record["verificationStatus"],"text":text,"revised":revised,"issues":issues.into_iter().map(|reason|json!({"reason":reason})).collect::<Vec<_>>(),"record":record}));
+        if !matches!(
+            event,
+            StreamEvent::ToolStart { .. }
+                | StreamEvent::ToolEnd { .. }
+                | StreamEvent::ModelRetry { .. }
+                | StreamEvent::AuditStarted
+                | StreamEvent::TurnDelivered { .. }
+        ) {
             return Ok(());
         }
+        let mut all = self.app.live.lock().unwrap();
+        let key = self.key();
         let Some(l) = all.get_mut(&key).filter(|l| l.id == self.id) else {
             return Ok(());
         };
         match event {
-            StreamEvent::TextDelta {
-                phase: "primary",
-                text,
-            } if !text.is_empty() => {
-                let offset = l.utf16_offset;
-                l.utf16_offset += text.encode_utf16().count();
-                l.draft.push_str(&text);
-                self.send(json!({"type":"assistant.draft_delta","offset":offset,"delta":text}));
+            StreamEvent::ModelRetry { attempt } => {
+                l.retrying = attempt;
+                self.send(json!({"type":"turn.retrying","attempt":attempt}));
             }
             StreamEvent::ToolStart { id, name } => {
-                if !l.draft.is_empty() {
-                    l.draft.clear();
-                    l.utf16_offset = 0;
-                    self.send(json!({"type":"assistant.draft_reset"}));
-                }
                 let tool =
                     json!({"id":id,"name":name,"status":"running","detail":name,"output":""});
                 l.tools.push(tool.clone());
@@ -366,17 +635,11 @@ impl Run {
                     params![at, json!(l.tools).to_string(), self.id],
                 )?;
                 let record = self.record(&c)?;
-                crate::trace::delivery(&c, &self.session, &self.id, "delivery", &record)?;
-                if record["verificationStatus"] != "async_pending" {
-                    crate::trace::delivery(&c, &self.session, &self.id, "audit", &record)?;
-                }
+                crate::trace::delivery(&c, &self.session, &self.id, &record)?;
                 c.commit()?;
                 self.app
                     .emit(&self.project, None, json!({"type":"trace.updated"}));
                 all.remove(&key);
-                if record["status"] == "failed" {
-                    self.send(json!({"type":"run.error","message":record["reason"]}));
-                }
                 self.send(json!({"type":"turn.delivered","verificationStatus":record["verificationStatus"],"record":record}));
                 if let Some(path) = record["report"]["path"].as_str() {
                     if let Some(material) = materials::list(&self.root, &self.project)?
@@ -396,13 +659,17 @@ impl Run {
         }
         Ok(())
     }
-    fn fail(&self, cancelled: bool, reason: &str) -> Result<()> {
+    fn fail(&self, cancelled: bool) -> Result<()> {
         let mut all = self.app.live.lock().unwrap();
         let key = self.key();
         let c = store::db(&self.root)?;
         if let Some(l) = all.get(&key).filter(|l| l.id == self.id) {
             let status = if cancelled { "cancelled" } else { "failed" };
-            let why = if cancelled { "已停止生成" } else { reason };
+            let why = if cancelled {
+                "已停止生成"
+            } else {
+                "本次分析未完成，请检查模型连接或资料后重试。"
+            };
             let mut tools = l.tools.clone();
             for tool in &mut tools {
                 if tool["status"] == "running" {
@@ -421,12 +688,7 @@ impl Run {
             )?;
             all.remove(&key);
             let record = self.record(&c)?;
-            if !cancelled {
-                self.send(json!({"type":"run.error","message":why}));
-            }
             self.send(json!({"type":"turn.delivered","record":record}));
-        } else {
-            self.send(json!({"type":"run.error","message":reason}));
         }
         Ok(())
     }
@@ -451,15 +713,35 @@ fn submit_inner(
     a.project(p)?;
     let mut c = store::db(root)?;
     let session = store::session(&c, s)?;
-    let files = match v.get("attachments") {
-        None => vec![],
-        Some(x) => x
+    let manual = finished.is_none();
+    let inherited;
+    let requested = match v.get("attachments") {
+        Some(items) => items
             .as_array()
             .ok_or_else(|| bad("附件须为列表"))?
-            .iter()
-            .map(|x| materials::bound(root, p, x.as_str().ok_or_else(|| bad("附件路径须为文本"))?))
-            .collect::<Result<Vec<_>>>()?,
+            .as_slice(),
+        None => &[],
     };
+    let paths: Vec<_> = if manual && requested.is_empty() && v["inheritAttachments"] != false {
+        inherited = session_files(&c, s)?;
+        inherited.iter().map(|item| &item["relPath"]).collect()
+    } else {
+        requested.iter().collect()
+    };
+    let mut attachments = Vec::new();
+    let mut files = Vec::new();
+    for path in paths {
+        let item = materials::chat_attachment(
+            root,
+            p,
+            path.as_str().ok_or_else(|| bad("附件路径须为文本"))?,
+        )?;
+        let name = item["id"].as_str().context("附件无标识")?.to_owned();
+        if !files.contains(&name) {
+            files.push(name);
+            attachments.push(item);
+        }
+    }
     let mut question = v
         .get("text")
         .map(|v| v.as_str().ok_or_else(|| bad("问题须为文本")))
@@ -499,6 +781,9 @@ fn submit_inner(
         "UPDATE web_sessions SET title=?,updated=? WHERE id=?",
         params![title, at, s],
     )?;
+    if manual {
+        tx.execute("INSERT INTO web_session_files(session,attachments) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET attachments=excluded.attachments",params![s,serde_json::to_string(&attachments)?])?;
+    }
     tx.commit()?;
     let cancel = a.stop.child_token();
     all.insert(
@@ -506,10 +791,9 @@ fn submit_inner(
         Live {
             id: id.clone(),
             cancel: cancel.clone(),
-            draft: String::new(),
-            utf16_offset: 0,
             tools: vec![],
             verifying: false,
+            retrying: None,
         },
     );
     *a.jobs.lock().unwrap().entry(p.into()).or_default() += 1;
@@ -520,18 +804,29 @@ fn submit_inner(
         session: s.into(),
         id: id.clone(),
     };
-    run.send(json!({"type":"turn.started","question":question,"startedAt":at}));
+    run.send(json!({"type":"turn.started","question":question,"startedAt":at,"sessionAttachments":attachments}));
     notify_session(a, p, s, &store::session(&c, s)?);
     drop(all);
     let mut config = AgentConfig::new(root, p, s);
     config.endpoint = a.config.endpoint.clone();
     config.model = a.config.model.clone();
+    config.api_style = a.config.api_style;
     config.api_key = a.config.api_key.clone();
     config.enable_web = a.config.enable_web;
-    config.async_chat_audit = finished.is_none() && a.config.async_chat_audit;
+    config.public_dns_fallback = a.config.public_dns_fallback;
+    // The worker below already runs in the background. It owns the session
+    // through all repairs and review, with a single committed delivery.
+    // Only a closed, grounded manual lookup may finish locally.
+    config.require_chat_review = !manual;
+    // Scheduled jobs cannot consume a targeted check as a publication grant.
+    config.check_chat_revisions &= manual;
     config.primary_thinking = level;
+    config.tool_thinking = level;
     let mut request = TurnRequest::new(&id, question);
     request.files = files;
+    request.explicit_scope = true;
+    request.read_only = !manual && v["readOnly"] == true;
+    request.online = v["online"].as_bool();
     a.workers.spawn(async move {
         let sink = run.clone();
         let stream_error = Arc::new(std::sync::Mutex::new(None));
@@ -549,12 +844,11 @@ fn submit_inner(
                     }),
                 )
                 .await?;
-            agent.finish_background().await?;
             stream_error.lock().unwrap().take().map_or(Ok(()), Err)
         }
         .await;
-        if let Err(ref err) = result {
-            if let Err(e) = run.fail(cancel.is_cancelled(), &err.to_string()) {
+        if result.is_err() {
+            if let Err(e) = run.fail(cancel.is_cancelled()) {
                 eprintln!("轮次终态写入失败: {e}");
             }
         }
@@ -569,5 +863,230 @@ fn submit_inner(
             }
         }
     });
-    Ok(json!({"accepted":true,"sessionId":s,"turnId":id,"title":title}))
+    Ok(
+        json!({"accepted":true,"sessionId":s,"turnId":id,"title":title,"sessionAttachments":attachments}),
+    )
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn failure_distinguishes_ambiguous_pages_from_no_read() {
+        let mut out = json!({"verification":{"blocking_issues":[{"code":"UnreadPage"}]}});
+        assert!(failure_message(&out, false).contains("缺少"));
+        out["context_sources"] = json!([{"file":"示例.pdf","page":2}]);
+        assert!(failure_message(&out, false).contains("未能一一对应"));
+        out["verification"]["blocking_issues"] = json!([]);
+        assert!(failure_message(&out, false).contains("已读到资料"));
+        assert!(failure_message(&out, true).contains("中断"));
+    }
+
+    #[test]
+    fn only_nonempty_source_reads_support_monitoring() {
+        let read = |name: &str, result: Value| {
+            read_content(&json!({"name":name,"ok":true,"result":result}))
+        };
+        assert!(!read("pdf_read", json!({"pages":55, "outline":["收入"]})));
+        assert!(!read("pdf_read", json!({"hits":[]})));
+        assert!(!read("text_read", json!({"lines":[{"text":"  "}]})));
+        assert!(!read("workbook_query", json!({"sheets":[{"rows":30}]})));
+        assert!(!read(
+            "workbook_query",
+            json!({"cells":[{"value":"456","reliable":false}]})
+        ));
+        assert!(read("pdf_read", json!({"tables":[[["收入","100"]]]})));
+        assert!(!read("pdf_read", json!({"hits":[{"excerpt":"利润下降"}]})));
+        assert!(read("workbook_query", json!({"cells":[{"value":"0"}]})));
+        assert!(read("text_read", json!({"lines":[{"text":"经营稳定"}]})));
+        assert!(read("web_fetch", json!({"text":"已发布年报"})));
+        assert!(!read_content(
+            &json!({"name":"web_fetch","ok":true,"partial":true,"result":{"text":"摘录"}})
+        ));
+    }
+
+    #[test]
+    fn a_textless_page_is_identified_separately_from_read_excerpts() {
+        let body = "以下仅依据可读取的附表。";
+        let out = json!({"status":"completed","text":body,"audit":[{"status":"Approved"}],
+            "verification":{"blocking_issues":[],"draft_sha256":pe_verify::publish::hash(body.as_bytes())},
+            "sources":[{"name":"pdf_read","ok":true,"result":{"file":"扫描.pdf","text_unavailable":true,"page":4,"text":""}},
+                {"name":"pdf_read","ok":true,"result":{"file":"扫描.pdf","page":5,"text":"本期附表"}}]});
+        let mut row = json!({});
+        delivery(&mut row, &out);
+        assert_eq!(row["text"], body);
+        assert_eq!(row["readingGaps"], json!(["《扫描.pdf》第4页"]));
+        assert_eq!(row["readingNotes"].as_array().unwrap().len(), 1);
+        assert_eq!(row["readingNotes"][0]["page"], 5);
+    }
+    #[test]
+    fn incomplete_or_obsolete_approval_never_releases_a_body() {
+        let body = "不应显示的旧数字";
+        let out = json!({"status":"completed","text":body,"audit":[{"status":"Approved"}],
+            "reason":"含有不应显示的旧数字","verification":{"blocking_issues":[],
+            "draft_sha256":pe_verify::publish::hash(body.as_bytes())}});
+        for (k, v) in [
+            ("status", json!("pending")),
+            ("status", json!("reviewed_with_issues")),
+            ("text", json!("不应显示的旧数字已被改写")),
+            ("audit", json!([])),
+            (
+                "audit",
+                json!([{"status":"Approved"},{"status":"Rejected"}]),
+            ),
+            ("verification", json!({"blocking_issues":[{"claim":body}]})),
+        ] {
+            let mut changed = out.clone();
+            changed[k] = v;
+            let mut row = json!({});
+            delivery(&mut row, &changed);
+            assert_eq!(row["text"], "");
+            assert!(!row.to_string().contains(body), "{row}");
+        }
+    }
+
+    #[test]
+    fn qualified_text_must_be_an_intact_answer_with_no_private_diagnostics() {
+        let body = "期末余额有待函证。";
+        let out = json!({"status":"partial","text":body,
+            "audit":[{"status":"Rejected","issues":["旧意见"]},{"status":"Unavailable"}],
+            "reason":"finish_reason=length，响应前200字符：不能公开的内部记录",
+            "verification":{"blocking_issues":[],"draft_sha256":pe_verify::publish::hash(body.as_bytes())}});
+        let mut row = json!({});
+        delivery(&mut row, &out);
+        assert_eq!(row["text"], body);
+        assert_eq!(row["verificationStatus"], "unavailable");
+        assert!(!row.to_string().contains("旧意见"));
+        assert!(!row.to_string().contains("内部记录"));
+        assert!(pe_agent::released_answer(&out).is_none());
+        for (key, value) in [
+            ("status", json!("pending")),
+            ("status", json!("failed")),
+            ("text", json!("被修改的文字")),
+            ("verification", json!({"blocking_issues":[] })),
+            (
+                "verification",
+                json!({"draft_sha256":out["verification"]["draft_sha256"],"blocking_issues":[{"code":"InternalMetaLeak"}]}),
+            ),
+        ] {
+            let mut bad = out.clone();
+            bad[key] = value;
+            let mut row = json!({});
+            delivery(&mut row, &bad);
+            assert_eq!(row["text"], "");
+            assert!(!row.to_string().contains(body));
+            assert!(row["reviewNotice"].is_null());
+        }
+    }
+
+    #[test]
+    fn sources_survive_qualified_chat_but_changed_or_partial_copies_do_not() {
+        let url = "https://static.cninfo.com.cn/filing.PDF";
+        let sha = "b".repeat(64);
+        let body = "需进一步核对风险敞口。";
+        let mut out = json!({"status":"partial","text":body,"report_requested":false,
+        "audit":[{"status":"Unavailable"}],
+        "verification":{"blocking_issues":[],"warnings":[{"code":"UnsupportedValue","claim":"内部编号"}],
+            "content_anchors":[format!("url:{url}"),"page:资料.pdf#3","cell:数据.xlsx#表!A1"],
+            "draft_sha256":pe_verify::publish::hash(body.as_bytes())},
+        "citation_versions":{"资料.pdf":1,"数据.xlsx":2},
+        "sources":[
+            {"name":"web_fetch","ok":true,"args":{"url":url},"result":{"kind":"web_document",
+                "url":url,"text":"年报","document_sha256":sha,
+                "official_filing":{"local":"资料.pdf","sameBytes":true,"localSha256":sha}}},
+            {"name":"pdf_read","ok":true,"args":{"mode":"page","page":3,"file":"资料.pdf"},
+                "result":{"file":"资料.pdf","page":3,"version":1,"sha256":sha,"text":"本期数据"}}
+        ]});
+        for approved in [false, true] {
+            if approved {
+                out["status"] = json!("completed");
+                out["audit"][0]["status"] = json!("Approved");
+            }
+            let mut row = json!({});
+            delivery(&mut row, &out);
+            assert_eq!(row["text"], body);
+            assert!(!row.to_string().contains("内部编号"));
+            let refs = row["citations"].as_array().unwrap();
+            assert_eq!(refs.len(), 3);
+            assert!(refs.iter().any(|r| r["url"] == url));
+            assert!(refs.iter().any(|r| r["page"] == 3 && r["version"] == 1));
+            assert!(refs
+                .iter()
+                .any(|r| r["locator"] == "表!A1" && r["version"] == 2));
+            for (path, value) in [
+                (
+                    "/sources/0/result/official_filing/localSha256",
+                    json!("other"),
+                ),
+                ("/sources/1/result/sha256", json!("other")),
+                ("/sources/0/partial", json!(true)),
+                ("/sources/1/result/partial", json!(true)),
+                ("/sources/1/args/file", json!("另一家.pdf")),
+            ] {
+                let mut invalid = out.clone();
+                let (container, key) = path.rsplit_once('/').unwrap();
+                invalid.pointer_mut(container).unwrap()[key] = value;
+                assert!(!citations(&invalid).iter().any(|v| v["url"] == url));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_edits_need_proof_and_never_grant_report_approval() {
+        let body = "新判断仍可能受季节因素影响。";
+        let original = json!({"text":body,"status":"partial","report_requested":false,
+            "reviewed_sha256":pe_verify::publish::hash("早期判断".as_bytes()),
+            "audit":[{"status":"Rejected","issues":["早期判断有疑点"]}],
+            "timing":{"audit_rounds":1,"revision_rounds":1,"repair_calls":1,"compression_calls":0},
+            "verification":{"draft_sha256":pe_verify::publish::hash(body.as_bytes()),
+             "blocking_issues":[],"warnings":[{"code":"UnsupportedValue","claim":"42989107"}]}});
+        let mut row = json!({});
+        delivery(&mut row, &original);
+        assert_eq!(row["status"], "locally_rechecked");
+        assert!(row["reviewNotice"].is_null());
+        assert!(!row.to_string().contains("42989107"));
+        assert!(pe_agent::released_answer(&original).is_none());
+        for (path, value) in [
+            ("/report_requested", json!(true)),
+            ("/timing/revision_rounds", json!(0)),
+            ("/audit/0/status", json!("Unavailable")),
+            (
+                "/verification/blocking_issues",
+                json!([{"code":"ArithmeticMismatch","claim":"12+1=15","correction":"请核对加法"}]),
+            ),
+        ] {
+            let mut altered = original.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            let mut row = json!({});
+            delivery(&mut row, &altered);
+            assert_eq!(row["status"], "partial", "{row}");
+            assert_eq!(row["text"], body);
+            assert!(row["reviewNotice"].is_object());
+            assert!(!row.to_string().contains("UnsupportedValue"));
+            assert!(pe_agent::released_answer(&altered).is_none());
+        }
+    }
+
+    #[test]
+    fn unavailable_official_urls_stay_out_of_evidence_and_citations() {
+        let candidate = "https://static.cninfo.com.cn/annual.PDF";
+        let mut out = json!({
+            "text":"未取得线上原件。","status":"completed","audit":[{"status":"Approved"}],
+            "verification":{"blocking_issues":[],"draft_sha256":pe_verify::publish::hash("未取得线上原件。".as_bytes())},
+            "sources":[{"name":"deepseek_fetch","ok":false,"result":{
+                "error":"HTTP 404","unread_filing":{"issuer":"飞燕工业","year":"2022",
+                    "urls":[candidate,"https://example.org/unsafe.pdf"]}}}]
+        });
+        let mut row = json!({});
+        delivery(&mut row, &out);
+        assert_eq!(row["unreadFilings"].as_array().unwrap().len(), 1);
+        assert_eq!(row["unreadFilings"][0]["url"], candidate);
+        for key in ["citations", "readingNotes", "evidenceReads"] {
+            assert_eq!(row[key], json!([]));
+        }
+        out["sources"][0]["ok"] = json!(true);
+        delivery(&mut row, &out);
+        assert_eq!(row["unreadFilings"], json!([]));
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
     tracking_files, App,
 };
 use anyhow::Result;
-use pe_core::{Currency, Decimal, Period, Quantity, Unit};
+use pe_core::{BasisType, Currency, Decimal, Period, Quantity, Unit};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -20,12 +20,32 @@ fn fact(metric: &str, value: &str, unit: &str, period: &str, locator: &str) -> O
         "value": n.normalize().to_string(),
         "unit": unit.trim(),
         "period": period.trim(),
+        "basis_type": Period::with_basis(period).1,
         "locator": locator,
         "evidence": format!("{metric} {value} {unit} {period}")
     }))
 }
 fn field<'a>(r: &'a Value, k: &str) -> &'a str {
     r[k].as_str().unwrap_or("")
+}
+pub fn currency_code(currency: Currency) -> &'static str {
+    match currency {
+        Currency::Cny => "CNY",
+        Currency::Usd => "USD",
+        Currency::Hkd => "HKD",
+        Currency::Unknown => "",
+    }
+}
+fn record_basis(row: &mut Value, label: &str) {
+    let basis = match label.trim().to_ascii_lowercase().as_str() {
+        "e" | "forecast" | "预测" => BasisType::Forecast,
+        "assumption" | "假设" => BasisType::Assumption,
+        "a" | "actual" | "实际" | "实绩" => BasisType::Actual,
+        _ => return,
+    };
+    if row["basis_type"] == "Unknown" || basis != BasisType::Actual {
+        row["basis_type"] = json!(basis);
+    }
 }
 pub fn unit_name(unit: Unit) -> &'static str {
     use Unit::*;
@@ -93,12 +113,7 @@ fn labelled(line: &str, locator: &str) -> Option<Value> {
         unit_name(unit)
     };
     let mut row = fact(label, number, unit, "", locator)?;
-    row["currency"] = json!(match currency {
-        Currency::Cny => "CNY",
-        Currency::Usd => "USD",
-        Currency::Hkd => "HKD",
-        Currency::Unknown => "",
-    });
+    row["currency"] = json!(currency_code(currency));
     row["evidence"] = json!(line);
     Some(row)
 }
@@ -143,6 +158,8 @@ fn lines(text: &str, origin: &str, facts: &mut Vec<Value>) {
             );
             if let Some(f) = &mut row {
                 f["currency"] = json!(col("currency", "币种"));
+                f["entity"] = json!(col("entity", "主体"));
+                record_basis(f, col("basis_type", "口径"));
             }
             row
         } else {
@@ -179,6 +196,8 @@ fn read_facts(name: &str, path: &Path) -> Result<Vec<Value>> {
                     &format!("facts[{n}]"),
                 ) {
                     f["currency"] = json!(s(r, "currency"));
+                    f["entity"] = json!(s(r, "entity"));
+                    record_basis(&mut f, s(r, "basis_type"));
                     facts.push(f)
                 }
             }
@@ -201,13 +220,22 @@ fn read_facts(name: &str, path: &Path) -> Result<Vec<Value>> {
                     if let Some(f) = w.fact(&addr) {
                         if f.is_hardcoded {
                             if let Some(n) = f.raw_value.decimal() {
-                                if let Some(row) = fact(
+                                if let Some(mut row) = fact(
                                     &f.metric,
                                     &n.to_string(),
                                     unit_name(f.unit),
                                     &f.period.as_ref().map(period_name).unwrap_or_default(),
                                     &addr.to_string(),
                                 ) {
+                                    row["currency"] = json!(currency_code(f.currency));
+                                    row["entity"] = json!(f.entity);
+                                    row["basis_type"] = json!(f.basis_type);
+                                    row["evidence"] = json!(format!(
+                                        "{} {} {:?}",
+                                        s(&row, "evidence"),
+                                        currency_code(f.currency),
+                                        f.basis_type
+                                    ));
                                     facts.push(row)
                                 }
                             }
@@ -264,7 +292,17 @@ fn candidate(b: &Value, f: &Value, inv: &Value) -> Option<Value> {
     if b["metric"] != f["metric"] {
         return None;
     }
+    let (target, source) = (field(b, "entity").trim(), field(f, "entity").trim());
+    if !target.is_empty() && !source.is_empty() && !target.eq_ignore_ascii_case(source) {
+        return None;
+    }
     let (expected, actual) = (field(b, "period"), field(f, "period"));
+    if [b, f].iter().any(|row| {
+        matches!(field(row, "basis_type"), "Forecast" | "Assumption")
+            || Period::with_basis(field(row, "period")).1 == BasisType::Forecast
+    }) {
+        return None;
+    }
     if !expected.is_empty()
         && (actual.is_empty() || Period::parse(expected) != Period::parse(actual))
     {
@@ -273,10 +311,7 @@ fn candidate(b: &Value, f: &Value, inv: &Value) -> Option<Value> {
     let (src, dst) = (field(f, "unit"), field(b, "unit"));
     let from_currency = Currency::parse(&format!("{} {src}", s(f, "currency")));
     let to_currency = Currency::parse(&format!("{} {dst}", s(b, "currency")));
-    if from_currency != Currency::Unknown
-        && to_currency != Currency::Unknown
-        && from_currency != to_currency
-    {
+    if from_currency != to_currency {
         return None;
     }
     let n = field(f, "value").parse::<Decimal>().ok()?;
@@ -386,4 +421,20 @@ mod tests {
         double["facts"].as_array_mut().unwrap().push(f);
         assert!(mapping(&double, &[b], None).unwrap().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reject_forecast_as_disclosed_actual_even_with_matching_period_and_currency() {
+    let b = json!({"sheet":"经营模型","cell":"C6","metric":"收入","period":"2025","unit":"万元","currency":"CNY","verified":true});
+    let inv = json!({"source":"uploads/source.xlsx"});
+    let mut f = json!({"metric":"收入","value":"1250","period":"2025","unit":"万元","currency":"CNY","basis_type":"Forecast"});
+    assert!(candidate(&b, &f, &inv).is_none());
+    f["basis_type"] = json!("Actual");
+    f["period"] = json!("2025E");
+    assert!(candidate(&b, &f, &inv).is_none());
+    f["period"] = json!("2025A");
+    assert!(candidate(&b, &f, &inv).is_some());
+    f["currency"] = json!("");
+    assert!(candidate(&b, &f, &inv).is_none());
 }

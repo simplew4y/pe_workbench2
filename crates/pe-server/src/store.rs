@@ -38,6 +38,7 @@ fn provision(a: &App, id: &str, name: &str) -> Result<PathBuf> {
         )?;
     }
     c.execute_batch("CREATE TABLE IF NOT EXISTS web_sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,model TEXT NOT NULL,thinking TEXT NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS web_session_files(session TEXT PRIMARY KEY REFERENCES web_sessions(id), attachments TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS web_turns(id TEXT PRIMARY KEY,session TEXT NOT NULL REFERENCES web_sessions(id),question TEXT NOT NULL,started TEXT NOT NULL,finished TEXT,status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',tools TEXT NOT NULL DEFAULT '[]',revised INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS web_materials(id TEXT PRIMARY KEY, visible INTEGER NOT NULL DEFAULT 1);")?;
     c.execute_batch(
@@ -97,7 +98,7 @@ fn recover_review(root: &Path, project: &str) -> Result<()> {
             )?;
         }
     }
-    c.execute("UPDATE web_turns SET status='delivered',finished=coalesce(finished,strftime('%Y-%m-%dT%H:%M:%fZ','now')),revised=EXISTS(SELECT 1 FROM turn_events first JOIN turn_events last ON last.project_id=first.project_id AND last.turn_id=first.turn_id AND last.seq=3 WHERE first.turn_id=web_turns.id AND first.seq=1 AND json_extract(first.payload_json,'$.text')!=json_extract(last.payload_json,'$.text')) WHERE EXISTS(SELECT 1 FROM turn_events e WHERE e.turn_id=web_turns.id AND e.kind='research.delivery')",[])?;
+    c.execute("UPDATE web_turns SET status='delivered',finished=coalesce(finished,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE status='running' AND EXISTS(SELECT 1 FROM turn_events e WHERE e.turn_id=web_turns.id AND e.kind='research.delivery')",[])?;
     Ok(())
 }
 pub fn project_path(a: &App, id: &str) -> Result<PathBuf> {

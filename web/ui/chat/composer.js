@@ -52,8 +52,10 @@ async function send() {
   }
   const sessionId = state.activeSession;
 
-  const paths = attached.map(f => f.uploadedPath || f.relPath).filter(Boolean);
-  state.messages.push({ role: 'user', pendingDelivery: true, text: text || '看一下这几个文件。', time: nowHM() });
+  const selected = attached.length ? attached : state.sessionAttachments || [];
+  const paths = [...new Set(selected.map(f => f.uploadedPath || f.relPath).filter(Boolean))];
+  const outgoing = { role: 'user', pendingDelivery: true, text: text || '看一下这几个文件。', time: nowHM() };
+  state.messages.push(outgoing);
   state.pending = [];
   inputEl.value = '';
   autosize();
@@ -90,11 +92,22 @@ async function send() {
   syncStop();
   renderThread(true);
   try {
-    await api(`/api/sessions/${sessionId}/messages`, {
+    const accepted = await api(`/api/sessions/${sessionId}/messages`, {
       method: 'POST',
-      body: { text, attachments: paths },
+      body: { text, attachments: paths, inheritAttachments: state.sessionAttachments === null },
     });
+    if (state.activeSession === sessionId && Array.isArray(accepted.sessionAttachments)) {
+      state.sessionAttachments = accepted.sessionAttachments;
+      renderAttachments();
+    }
   } catch (error) {
+    if (state.activeSession !== sessionId) return;
+    state.messages = state.messages.filter(m => m !== outgoing || m.turnId);
+    if (!inputEl.value) inputEl.value = text;
+    if (!state.pending.length) state.pending = attached;
+    renderAttachments();
+    autosize();
+    syncComposer();
     state.streaming = false;
     syncStop();
     renderThread('follow');
@@ -199,7 +212,9 @@ function autosize() {
 }
 
 function renderAttachments() {
-  const has = state.pending.length > 0;
+  const keep = state.pending.length === 0 && state.agentTransport === 'legacy';
+  const list = keep ? (state.sessionAttachments || []) : state.pending;
+  const has = list.length > 0;
   attachmentsEl.hidden = !has;
   if (!has) {
     attachmentsEl.innerHTML = '';
@@ -209,7 +224,7 @@ function renderAttachments() {
   }
   const stagedCount = state.pending.filter(f => f.staged).length;
   const uploadedCount = state.pending.filter(f => f.uploadedPath && !f.staged).length;
-  const label = state.uploading
+  const label = keep ? '追问沿用最新资料' : state.uploading
     ? `上传队列 ${Math.max(state.uploadIndex, 1)}/${state.uploadTotal}`
     : stagedCount
       ? '附件（发送后上传）'
@@ -217,7 +232,7 @@ function renderAttachments() {
         ? '附件（已上传）'
         : '引用资料';
   const labelIcon = stagedCount || uploadedCount ? 'paperclip' : 'link';
-  attachmentsEl.innerHTML = `<span class="attachments-label">${icon(labelIcon, 12)}${label}</span>` + state.pending.map(f => {
+  attachmentsEl.innerHTML = `<span class="attachments-label">${icon(labelIcon, 12)}${label}</span>` + list.map(f => {
     const pct = Math.round((f.progress || 0) * 100);
     let status = '';
     if (f.status === 'error') status = `<span class="chip-status is-error" title="${esc(f.error || '')}">失败</span>`;
@@ -230,7 +245,7 @@ function renderAttachments() {
       ${icon(kindOf(f.name).icon, 13)}
       <span class="chip-name">${esc(f.name)}</span>
       ${status}
-      ${state.uploading ? '' : `<button type="button" class="chip-x" data-remove="${esc(f.id)}" aria-label="移除 ${esc(f.name)}">${icon('x', 13)}</button>`}
+      ${state.uploading ? '' : `<button type="button" class="chip-x" data-remove="${esc(f.id)}" ${keep ? 'data-inherited="true"' : ''} aria-label="移除 ${esc(f.name)}">${icon('x', 13)}</button>`}
       <span class="chip-bar" style="width:${f.status === 'uploading' ? pct : 0}%"></span>
     </span>`;
   }).join('');

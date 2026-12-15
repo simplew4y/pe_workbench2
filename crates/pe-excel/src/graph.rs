@@ -248,19 +248,33 @@ impl Workbook {
         }
     }
     pub fn whatif(&self, overrides: &[(CellRef, Decimal)], targets: &[CellRef]) -> WhatIfResult {
-        self.calculate_values(overrides, targets, false)
+        // An XLSX can contain values cached before its last input edits. Establish
+        // the baseline for the whole affected branch, including its side inputs,
+        // then recalculate only downstream cells for the scenario.
+        let dirty = reachable(
+            overrides.iter().map(|(r, _)| self.resolved(r).into_owned()),
+            &self.downstream,
+        );
+        let roots = dirty
+            .iter()
+            .cloned()
+            .chain(targets.iter().cloned())
+            .collect::<Vec<_>>();
+        let (_, baseline) = self.calculate_values(&[], &roots, None);
+        self.calculate_values(overrides, targets, Some((dirty, &baseline)))
+            .0
     }
     /// Recalculate requested formulas and their precedents from the original
     /// input cells, even when an uploaded workbook has old or empty caches.
     pub fn calculate(&self, targets: &[CellRef]) -> WhatIfResult {
-        self.calculate_values(&[], targets, true)
+        self.calculate_values(&[], targets, None).0
     }
     fn calculate_values(
         &self,
         overrides: &[(CellRef, Decimal)],
         targets: &[CellRef],
-        refresh: bool,
-    ) -> WhatIfResult {
+        scenario: Option<(HashSet<CellRef>, &HashMap<CellRef, Value>)>,
+    ) -> (WhatIfResult, HashMap<CellRef, Value>) {
         let targets: Vec<_> = targets.iter().map(|r| self.resolved(r)).collect();
         let mut result = WhatIfResult::default();
         let mut values: HashMap<CellRef, Value> = HashMap::new();
@@ -278,10 +292,12 @@ impl Workbook {
                 });
             }
         }
-        let dirty = if refresh {
-            reachable(targets.iter().map(|t| t.as_ref().clone()), &self.upstream)
-        } else {
-            reachable(values.keys().cloned(), &self.downstream)
+        let (dirty, baseline) = match scenario {
+            Some((dirty, values)) => (dirty, Some(values)),
+            None => (
+                reachable(targets.iter().map(|t| t.as_ref().clone()), &self.upstream),
+                None,
+            ),
         };
         let mut pending = HashMap::new();
         let mut ready = VecDeque::new();
@@ -330,9 +346,10 @@ impl Workbook {
                         return Err(Failure::Excel("#REF!".into()));
                     }
                     match self.cell(d) {
-                        Some(c) if c.formula.is_some() && c.value == Value::Blank => Err(
-                            Failure::Unreliable("unchanged formula has no cached value".into()),
-                        ),
+                        Some(c) if c.formula.is_some() => baseline
+                            .and_then(|b| b.get(d))
+                            .cloned()
+                            .ok_or_else(|| Failure::Unreliable(format!("无法重算上游公式 {d}"))),
                         Some(c) => Ok(c.value.clone()),
                         None => Ok(Value::Blank),
                     }
@@ -409,7 +426,10 @@ impl Workbook {
         for target in &targets {
             let r = target.as_ref();
             let c = self.cell(r);
-            let before_value = c.map(|x| x.value.clone());
+            let before_value = match (c, baseline) {
+                (Some(c), Some(b)) if c.formula.is_some() => b.get(r).cloned(),
+                _ => c.map(|x| x.value.clone()),
+            };
             let after_value = if blocked.contains(r) {
                 None
             } else {
@@ -421,7 +441,9 @@ impl Workbook {
             };
             let before = before_value.as_ref().and_then(Value::decimal);
             let after = after_value.as_ref().and_then(Value::decimal);
-            let reliable = after_value.is_some();
+            let reliable = after_value.is_some()
+                && (baseline.is_none()
+                    || !matches!(before_value, None | Some(Value::Error(_) | Value::Blank)));
             let delta = after.zip(before).and_then(|(a, b)| a.checked_sub(b));
             let delta_pct = delta
                 .zip(before)
@@ -457,6 +479,6 @@ impl Workbook {
         result
             .calculation_errors
             .sort_by(|a, b| a.cell.cmp(&b.cell));
-        result
+        (result, values)
     }
 }

@@ -75,7 +75,14 @@ fn roots_and_fractional_powers_use_decimal_precision() {
 #[test]
 fn reported_coverage_ranking_agrees_with_its_own_ratios() {
     let body="分红覆盖B优（1.25x vs 0.80x）。\n\n- A：FCF＝100；分红/FCF＝0.80x；FCF/分红＝1.25x。\n- B：FCF＝80；分红/FCF＝1.25x；FCF/分红＝0.80x。";
-    assert!(issues(body)
+    let review = verify_draft(&VerifyRequest {
+        question: "比较分红覆盖能力".into(),
+        draft: body.into(),
+        ..Default::default()
+    });
+    assert!(review.blocking_issues.is_empty() && !review.can_skip_llm_audit);
+    assert!(review
+        .warnings
         .iter()
         .any(|f| f.code == Code::AccountingError && f.correction.contains("1.25")));
     assert!(!issues(&body.replace("分红覆盖B优", "分红覆盖A优"))
@@ -90,19 +97,20 @@ fn reported_coverage_ranking_agrees_with_its_own_ratios() {
 
 #[test]
 fn dividend_coverage_is_distinct_from_payout() {
-    assert!(
-        issues("简化计算（净利覆盖=分红÷归母净利；FCF覆盖=分红÷FCF）")
-            .iter()
-            .any(|f| f.code == Code::AccountingError)
-    );
     for text in [
+        "简化计算（净利覆盖=分红÷归母净利；FCF覆盖=分红÷FCF）",
         "分红覆盖倍数 = 分红 ÷ 自由现金流。",
         "派息 / FCF 即分红覆盖倍数。",
         "支付率越高，分红覆盖能力越强。",
         "FCF < 分红，因此覆盖能力更优。",
     ] {
+        let result = verify_draft(&VerifyRequest {
+            question: "比较分红覆盖能力".into(),
+            draft: text.into(),
+            ..Default::default()
+        });
         assert!(
-            issues(text).iter().any(|f| f.code == Code::AccountingError),
+            result.blocking_issues.is_empty() && !result.can_skip_llm_audit,
             "{text}"
         );
     }

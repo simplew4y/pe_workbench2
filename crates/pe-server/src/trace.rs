@@ -33,32 +33,84 @@ fn view(c: &Connection) -> Result<Value> {
         json!({"entries":entries,"judgments":judgments,"summary":{"total":entries.len(),"firstAt":entries.first().map(|e|&e["at"]),"lastAt":entries.last().map(|e|&e["at"])},"focus":focus,"pendingJudgment":pending,"current":null}),
     )
 }
-pub fn delivery(c: &Connection, s: &str, id: &str, stage: &str, r: &Value) -> Result<()> {
-    let audit = stage == "audit";
-    let assessment = r["verificationStatus"].as_str().unwrap_or("unavailable");
-    let files=r["citations"].as_array().into_iter().flatten().filter(|x|x["materialId"].is_string()).map(|x|json!({"materialId":x["materialId"],"name":x["filename"],"label":x["locator"],"version":x["version"]})).collect::<Vec<_>>();
-    let summary = if audit {
-        format!("审校状态 {assessment}")
+pub fn delivery(c: &Connection, s: &str, id: &str, r: &Value) -> Result<()> {
+    let files = r["citations"].as_array().into_iter().flatten()
+        .filter(|x|x["materialId"].is_string())
+        .map(|x|json!({"materialId":x["materialId"],"name":x["filename"],"label":x["locator"],"version":x["version"]}))
+        .collect::<Vec<_>>();
+    // A trace summary has no inline notice. Keep disputed prose in chat.
+    let (title, summary) = if r["status"] == "completed" {
+        (
+            "研究答复交付",
+            r["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(350)
+                .collect::<String>(),
+        )
+    } else if r["status"] == "revision_checked" {
+        ("原审校意见已逐项复核", String::new())
+    } else if r["status"] == "locally_rechecked" {
+        ("研究答复已本地复核", String::new())
+    } else if r["reviewNotice"].is_object() {
+        ("研究答复需核对", String::new())
     } else {
-        r["text"].as_str().unwrap_or("").chars().take(350).collect()
+        ("本次分析未完成", String::new())
     };
-    c.execute("INSERT INTO trace_entries(id,kind,title,summary,reason,session_id,turn_id,stage,files,changes,at,archived) VALUES(?,?,?,?,?,?,?,?,?,'[]',?,coalesce((SELECT archived FROM trace_entries WHERE turn_id=? AND stage='delivery'),0)) ON CONFLICT(turn_id,stage) DO NOTHING",params![pe_agent::turn_id(),if audit{"audit"}else{"delivery"},if audit{"交付审校"}else{"研究答复交付"},summary,r["reason"].as_str().unwrap_or(""),s,id,stage,json!(files).to_string(),store::now(c)?,id])?;
+    // Keep stable IDs, user judgments and archive state when upgrading a
+    // legacy summary. A reset also covers work already in flight.
+    c.execute(
+        "INSERT INTO trace_entries(id,kind,title,summary,reason,session_id,turn_id,stage,files,changes,at,archived)
+         VALUES(?1,'delivery',?2,?3,?4,?5,?6,'delivery',?7,'[]',?8,
+           EXISTS(SELECT 1 FROM web_turns w JOIN web_settings x ON x.key='trace_reset_rowid' WHERE w.id=?6 AND w.rowid<=x.value))
+         ON CONFLICT(turn_id,stage) DO UPDATE SET title=excluded.title,summary=excluded.summary,
+             reason=excluded.reason,files=excluded.files",
+        params![pe_agent::turn_id(), title, summary, r["reason"].as_str().unwrap_or(""),
+            s, id, json!(files).to_string(), store::now(c)?])?;
     Ok(())
 }
 pub fn recover(c: &Connection) -> Result<()> {
-    // The agent commits its receipt before the stream callback. Replay missing
-    // public nodes after a crash; archived nodes still occupy their original keys.
-    let sql="SELECT json_object('s',w.session,'id',w.id,'out',json(e.payload_json),'seq',e.seq) FROM web_turns w JOIN turn_events e ON e.turn_id=w.id WHERE e.seq IN(1,3) AND e.kind='research.delivery' AND NOT EXISTS(SELECT 1 FROM trace_entries t WHERE t.turn_id=w.id AND t.stage=CASE e.seq WHEN 1 THEN 'delivery' ELSE 'audit' END) ORDER BY w.rowid,e.seq";
-    for item in b::rows(c, sql, [])? {
-        let out = &item["out"];
-        let mut r = json!({});
-        crate::chat::delivery(&mut r, out);
-        let (s, id) = (b::required(&item, "s")?, b::required(&item, "id")?);
-        if item["seq"] == 1 {
-            delivery(c, s, id, "delivery", &r)?;
-        }
-        if out["status"] != "pending" {
-            delivery(c, s, id, "audit", &r)?;
+    // Project only the latest durable receipt. Old delivery summaries may
+    // contain superseded text. Rebuild these derived rows once on upgrade.
+    let upgrade = c.execute(
+        "INSERT OR IGNORE INTO web_settings(key,value) VALUES('trace_final_only',1)",
+        [],
+    )? != 0;
+    if upgrade {
+        // Old automatically generated review cards are no longer shown.
+        // Keep human annotations accessible and attached to their original ID.
+        c.execute(
+            "UPDATE trace_entries SET archived=1 WHERE stage='audit' AND NOT EXISTS
+                (SELECT 1 FROM trace_judgments j WHERE j.entry_id=trace_entries.id)",
+            [],
+        )?;
+        c.execute(
+            "UPDATE trace_entries SET kind='record',title='历史研究标注',summary='',reason='',files='[]'
+             WHERE stage='audit' AND archived=0", [])?;
+    }
+    let sql="SELECT json_object('s',w.session,'id',w.id,'out',json(e.payload_json))
+        FROM web_turns w JOIN turn_events e ON e.turn_id=w.id
+        WHERE e.kind='research.delivery' AND e.seq=(
+            SELECT max(latest.seq) FROM turn_events latest
+            WHERE latest.turn_id=w.id AND latest.kind='research.delivery')
+          AND (?1 OR NOT EXISTS(SELECT 1 FROM trace_entries t WHERE t.turn_id=w.id AND t.stage='delivery'))
+        ORDER BY w.rowid";
+    // A long project can have large receipts containing PDF excerpts.
+    // Process a single row at a time instead of materializing the project.
+    let mut stmt = c.prepare(sql)?;
+    let mut rows = stmt.query([upgrade])?;
+    while let Some(row) = rows.next()? {
+        let item: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let mut record = json!({});
+        crate::chat::delivery(&mut record, &item["out"]);
+        if record["status"] != "pending" {
+            delivery(
+                c,
+                b::required(&item, "s")?,
+                b::required(&item, "id")?,
+                &record,
+            )?;
         }
     }
     Ok(())
@@ -82,6 +134,7 @@ pub fn route(
     match path {
         ["current", "reset"] => {
             tx.execute("UPDATE trace_entries SET archived=1 WHERE archived=0", [])?;
+            tx.execute("INSERT OR REPLACE INTO web_settings(key,value) SELECT 'trace_reset_rowid',coalesce(max(rowid),0) FROM web_turns", [])?;
         }
         ["record"] => {
             if let Some(s) = v["sessionId"].as_str() {

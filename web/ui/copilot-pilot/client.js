@@ -9,7 +9,7 @@
 
 import { CopilotKitCore } from "@copilotkit/core";
 
-import { applyTurnPreview, receiveDelivery } from "../chat/turn-delivery.js";
+import { receiveDelivery } from "../chat/turn-delivery.js";
 import { state } from "../state/store.js";
 import { runtime } from "../runtime.js";
 import { renderThread, retainLiveUntilSnapshot, scheduleThread } from "../chat/renderer.js";
@@ -235,14 +235,6 @@ export class CopilotPilotClient {
           const tool = this.#findTool(event.value?.toolCallId);
           if (tool?.status === "running") {
             tool.output = String(event.value.content || "");
-            scheduleThread();
-          }
-          return;
-        }
-        if(event.name==='pe.turn_preview') {
-          if(!state.live.turnId)state.live.turnId=event.value.turnId;
-          if(applyTurnPreview(state,event.value)) {
-            if(event.value.delta && !this.metrics.firstTextAt)this.metrics.firstTextAt=performance.now();
             scheduleThread();
           }
           return;

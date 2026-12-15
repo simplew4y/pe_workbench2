@@ -1,16 +1,12 @@
 //! Optional public web tools. Disabled unless the host and the turn both allow them.
+mod resolve;
 use crate::{tools::field, Runtime};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use std::{
-    io::Write,
-    net::{IpAddr, Ipv4Addr},
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{io::Write, net::Ipv4Addr, sync::LazyLock, time::Duration};
 
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
@@ -35,15 +31,10 @@ fn address(raw: &str) -> Result<Url> {
         "需要公开 HTTP(S) 网址"
     );
     let host = url.host_str().context("网址缺少主机名")?;
-    ensure!(
-        !host.eq_ignore_ascii_case("localhost")
-            && !host.ends_with(".localhost")
-            && !host.contains(':')
-            && host.parse::<Ipv4Addr>().map_or(true, public_v4),
-        "需要公网 IPv4 地址"
-    );
+    ensure!(resolve::allowed_host(host), "需要公开域名或公网 IP 地址");
     Ok(url)
 }
+
 static SCRIPTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<script\b.*?</script>|<style\b.*?</style>|<!--.*?-->").unwrap()
 });
@@ -51,77 +42,196 @@ static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwra
 fn text_window(s: &str, offset: u64) -> String {
     s.chars().skip(offset as usize).take(9000).collect()
 }
-async fn fetch(rt: &Runtime, mut url: Url, a: &Value) -> Result<Value> {
-    for _ in 0..5 {
-        let host = url.host_str().context("缺少主机名")?;
-        let ips = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::lookup_host((host, url.port_or_known_default().unwrap())),
-        )
-        .await??
-        .filter(|a| a.is_ipv4())
-        .collect::<Vec<_>>();
+// Exchange covers are sometimes graphical. When locating a report, try
+// two more physical pages from those same bytes. Never substitute a page
+// for one explicitly requested by the caller.
+fn read_web_pdf(
+    page: u64,
+    offset: u64,
+    probe: bool,
+    mut read: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let mut result = read(&json!({"mode":"page","page":page,"offset":offset}))?;
+    if probe && page == 1 && offset == 0 {
+        for next in 2..=result["pages"].as_u64().unwrap_or(1).min(3) {
+            if result["text"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                break;
+            }
+            result = read(&json!({"mode":"page","page":next,"offset":0}))?;
+        }
+    }
+    Ok(result)
+}
+enum Download {
+    Redirect(Url),
+    Document(String, Vec<u8>),
+}
+
+fn public_client(url: &Url, destinations: &[std::net::SocketAddr], seconds: u64) -> Result<Client> {
+    let host = url.host_str().context("缺少主机名")?;
+    Ok(Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(seconds))
+        .resolve_to_addrs(host, destinations)
+        .build()?)
+}
+
+/// Only fetch public search records from the two fixed, read-only catalogues.
+/// No redirects, model key, cookies, file names or attachment contents.
+pub(crate) async fn directory_get(url: Url, allow_recheck: bool) -> Result<String> {
+    ensure!(
+        crate::official::exchange(&url)
+            && matches!(
+                (url.host_str(), url.path()),
+                (Some("www.cninfo.com.cn"), "/new/fulltextSearch/full")
+                    | (
+                        Some("www1.hkexnews.hk"),
+                        "/search/prefix.do" | "/search/titleSearchServlet.do"
+                    )
+            ),
+        "非公开公告目录"
+    );
+    let (ips, _) = resolve::destination(&url, allow_recheck).await?;
+    let mut response = public_client(&url, &ips, 10)?
+        .get(url)
+        .header("User-Agent", "PE-Workbench/1.0 (public filing reader)")
+        .send()
+        .await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "公告目录没有返回完整结果"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
         ensure!(
-            !ips.is_empty()
-                && ips
-                    .iter()
-                    .all(|a| matches!(a.ip(),IpAddr::V4(ip) if public_v4(ip))),
-            "仅可读取公网地址"
+            bytes.len() + chunk.len() <= 512 * 1024,
+            "公告目录超出大小限制"
         );
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .resolve_to_addrs(host, &ips)
-            .build()?;
-        let response = client.get(url.clone()).send().await?;
-        if response.status().is_redirection() {
-            url = address(
-                url.join(
-                    response
-                        .headers()
-                        .get("location")
-                        .context("重定向缺少网址")?
-                        .to_str()?,
-                )?
-                .as_str(),
-            )?;
-            continue;
-        }
-        let response = response.error_for_status()?;
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+        bytes.extend(chunk);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+async fn download(
+    url: &Url,
+    destinations: &[std::net::SocketAddr],
+    filing: bool,
+) -> Result<Download> {
+    let client = public_client(url, destinations, if filing { 35 } else { 30 })?;
+    let response = client
+        .get(url.clone())
+        .header("User-Agent", "PE-Workbench/1.0 (public filing reader)")
+        .send()
+        .await?;
+    if response.status().is_redirection() {
+        let next = address(
+            url.join(
+                response
+                    .headers()
+                    .get("location")
+                    .context("重定向缺少网址")?
+                    .to_str()?,
+            )?
+            .as_str(),
+        )?;
+        ensure!(
+            url.scheme() != "https" || next.scheme() == "https",
+            "拒绝跳转到非加密连接"
+        );
+        if filing {
             ensure!(
-                body.len() + chunk.len() <= 32 * 1024 * 1024,
-                "网页文件超过 32 MiB"
+                crate::official::exchange(&next),
+                "披露文件跳转到非交易所站点"
             );
-            body.extend(chunk);
         }
+        return Ok(Download::Redirect(next));
+    }
+    let response = response.error_for_status()?;
+    ensure!(
+        response.status() != reqwest::StatusCode::PARTIAL_CONTENT,
+        "网页只返回了部分内容"
+    );
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        ensure!(
+            body.len() + chunk.len() <= 32 * 1024 * 1024,
+            "网页文件超过 32 MiB"
+        );
+        body.extend(chunk);
+    }
+    Ok(Download::Document(content_type, body))
+}
+
+fn transient(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body() || e.is_decode())
+}
+async fn fetch(rt: &Runtime, mut url: Url, a: &Value) -> Result<Value> {
+    let filing = a["filing_probe"] == true;
+    let mut resolved_publicly = false;
+    let mut retried = false;
+    for _ in 0..5 {
+        let (mut ips, checked) = resolve::destination(&url, rt.config.public_dns_fallback).await?;
+        resolved_publicly |= checked;
+        // Retry once per original request, including interrupted body reads.
+        // Never reuse bytes, switch to a new host or bypass TLS on a retry.
+        let result = match download(&url, &ips, filing).await {
+            Err(e) if !retried && transient(&e) && (ips.len() > 1 || filing) => {
+                retried = true;
+                ips.rotate_left(1);
+                download(&url, &ips, filing).await?
+            }
+            result => result?,
+        };
+        let (content_type, body) = match result {
+            Download::Redirect(next) => {
+                url = next;
+                continue;
+            }
+            Download::Document(ty, data) => (ty, data),
+        };
         let offset = a["offset"].as_u64().unwrap_or(0);
         if body.starts_with(b"%PDF-") {
             let tools = rt.tools.clone();
             let page = a["page"].as_u64().unwrap_or(1);
+            let filing_probe = a["filing_probe"] == true && a["page"].is_null() && offset == 0;
             let mut v = tokio::task::spawn_blocking(move || -> Result<Value> {
                 let digest = pe_verify::publish::hash(&body);
                 let mut tmp = tempfile::NamedTempFile::new_in(&tools.root)?;
                 tmp.write_all(&body)?;
                 tmp.flush()?;
-                let req = json!({"mode":"page","page":page,"offset":offset});
-                tools.pdf.lock().unwrap().read(&digest, 1, tmp.path(), &req)
+                let mut pdf = tools.pdf.lock().unwrap();
+                let mut result = read_web_pdf(page, offset, filing_probe, |req| {
+                    pdf.read(&digest, 1, tmp.path(), req)
+                })?;
+                result["document_sha256"] = json!(digest);
+                Ok(result)
             })
             .await??;
             v["url"] = json!(url.as_str());
             v["kind"] = json!("web_document");
+            v["public_dns_recheck"] = json!(resolved_publicly);
+            v["retried"] = json!(retried);
             return Ok(v);
         }
+        ensure!(
+            !filing && !url.path().to_ascii_lowercase().ends_with(".pdf"),
+            "披露链接未返回 PDF 原件"
+        );
         let raw = std::str::from_utf8(&body).context("网页非 UTF-8 文本")?;
         let s = if content_type.contains("html") {
             TAGS.replace_all(&SCRIPTS.replace_all(raw, " "), " ")
@@ -137,7 +247,7 @@ async fn fetch(rt: &Runtime, mut url: Url, a: &Value) -> Result<Value> {
         };
         ensure!(!s.trim().is_empty(), "网页没有可读正文");
         return Ok(
-            json!({"kind":"web_document","url":url.as_str(),"text":text_window(&s,offset),"length":s.chars().count()}),
+            json!({"kind":"web_document","public_dns_recheck":resolved_publicly,"retried":retried,"url":url.as_str(),"text":text_window(&s,offset),"length":s.chars().count()}),
         );
     }
     bail!("重定向过多")
@@ -145,6 +255,12 @@ async fn fetch(rt: &Runtime, mut url: Url, a: &Value) -> Result<Value> {
 pub(crate) async fn execute(rt: &Runtime, name: &str, a: &Value) -> Result<Value> {
     if name == "web_fetch" {
         return fetch(rt, address(field(a, "url")?)?, a).await;
+    }
+    if name.starts_with("deepseek_") {
+        ensure!(
+            rt.config.wire_style() == crate::ApiStyle::DeepSeek,
+            "当前模型服务未启用 DeepSeek 联网接口"
+        );
     }
     let endpoint = Url::parse(&rt.config.endpoint)?;
     let req = match name {
@@ -159,9 +275,10 @@ pub(crate) async fn execute(rt: &Runtime, name: &str, a: &Value) -> Result<Value
                 "搜索词需 1–128 字"
             );
             if name == "deepseek_search" {
+                let count = if a["filing_probe"] == true { 12 } else { 6 };
                 rt.client
                     .post(endpoint.join("/v1/tools/search")?)
-                    .json(&json!({"query":q,"count":6,"need_content":false}))
+                    .json(&json!({"query":q,"count":count,"need_content":false}))
             } else {
                 rt.client
                     .post("https://api.anysearch.com/v1/search")
@@ -241,9 +358,35 @@ mod tests {
             "https://169.254.169.254/a",
             "https://192.168.3.4/a",
             "http://user@example.org",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fc00::2]/",
+            "https://[2001:db8::2]/",
+            "https://198.18.0.1/",
+            "https://reports.internal/",
         ] {
             assert!(address(url).is_err(), "{url}");
         }
         assert!(address("https://example.org/annual.pdf").is_ok());
+        assert!(address("https://[2606:4700:4700::1111]/").is_ok());
+    }
+
+    #[test]
+    fn only_an_automatic_cover_probe_can_move_to_a_later_page() {
+        for (start, offset, probe, first_text, expected) in [
+            (1, 0, true, 1, 1),
+            (1, 0, true, 2, 2),
+            (1, 0, true, 3, 3),
+            (1, 0, true, 4, 3),
+            (1, 0, false, 2, 1),
+            (2, 0, true, 3, 2),
+            (1, 15, true, 2, 1),
+        ] {
+            let result=read_web_pdf(start,offset,probe,|r| {
+                let p=r["page"].as_u64().unwrap();
+                Ok(json!({"page":p,"pages":4,"text":if p>=first_text {"original text"} else {"  "}}))
+            }).unwrap();
+            assert_eq!(result["page"], expected);
+        }
     }
 }

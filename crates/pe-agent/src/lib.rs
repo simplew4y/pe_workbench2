@@ -1,8 +1,20 @@
 //! Native, streaming investment research. Each agent owns one ordered session.
+mod delivery;
+mod facts;
 mod llm;
+mod official;
 mod pdf;
 mod pipeline;
 mod prompts;
+mod research;
+mod revision;
+pub use revision::RevisionCheck;
+mod scenario;
+pub use delivery::{model_failure_message, qualified_answer, ReviewNotice};
+pub use official::{unread_filings, verified_filing_url};
+pub use research::journal::{released_views, source_versions};
+pub use research::original as has_source_content;
+pub use scenario::calculate_scenario;
 mod tools;
 mod web;
 mod workbook;
@@ -38,6 +50,29 @@ impl std::str::FromStr for ThinkingLevel {
     }
 }
 
+/// Select the wire format independently of the research workflow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ApiStyle {
+    #[default]
+    Auto,
+    DeepSeek,
+    Qwen,
+    OpenAi,
+}
+
+impl std::str::FromStr for ApiStyle {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "deepseek" => Ok(Self::DeepSeek),
+            "qwen" => Ok(Self::Qwen),
+            "openai" => Ok(Self::OpenAi),
+            _ => bail!("PE_API_STYLE 需为 auto、deepseek、qwen 或 openai"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentConfig {
     pub root: PathBuf,
@@ -46,13 +81,21 @@ pub struct AgentConfig {
     /// Full chat/completions endpoint. Only this endpoint receives the model key.
     pub endpoint: String,
     pub model: String,
+    pub api_style: ApiStyle,
     pub api_key: Option<String>,
     pub tool_thinking: ThinkingLevel,
     pub primary_thinking: ThinkingLevel,
     pub audit_thinking: ThinkingLevel,
     pub repair_thinking: ThinkingLevel,
+    pub report_repair_thinking: ThinkingLevel,
+    /// Legacy hosts can still opt in. All reviews finish before delivery.
     pub async_chat_audit: bool,
+    /// Wait for independent review even for a short, locally checkable lookup.
+    pub require_chat_review: bool,
+    /// Revisit the reviewer's specific objections after an accepted chat edit.
+    pub check_chat_revisions: bool,
     pub enable_web: bool,
+    pub public_dns_fallback: bool,
     pub timeout: Duration,
     pub python: PathBuf,
 }
@@ -93,50 +136,18 @@ pub fn visit_pdf_pages(path: &Path, mut visit: impl FnMut(u64, &str)) -> Result<
     Ok(())
 }
 pub fn workbook_query(path: &Path, query: &serde_json::Value) -> Result<serde_json::Value> {
-    use serde_json::json;
-    let mut book = pe_excel::Workbook::open(path)?;
+    let book = pe_excel::Workbook::open(path)?;
     let mut data = workbook::run("workbook_query", query, Some(&book))?;
-    let Some(cells) = data["cells"].as_array_mut() else {
-        return Ok(data);
-    };
-    let targets = cells
-        .iter()
-        .filter(|cell| cell["formula"].is_string())
-        .map(|cell| {
-            cell["cell"]
+    // Only the preview exposes the original cache, separately from the result.
+    for cell in data["cells"].as_array_mut().into_iter().flatten() {
+        if cell["formula"].is_string() {
+            let addr = cell["cell"]
                 .as_str()
                 .context("单元格无地址")?
                 .parse()
-                .map_err(anyhow::Error::msg)
-        })
-        .collect::<Result<Vec<pe_core::CellRef>>>()?;
-    if targets.is_empty() {
-        return Ok(data);
-    }
-    let result = book.calculate(&targets);
-    for (cell, calculated) in cells
-        .iter_mut()
-        .filter(|cell| cell["formula"].is_string())
-        .zip(result.targets)
-    {
-        cell["cachedValue"] = cell["value"].clone();
-        cell["reliable"] = json!(calculated.reliable);
-        if let Some(value) = calculated.after_value {
-            cell["value"] = json!(value.text());
-            let addr = calculated.cell;
-            book.sheets
-                .get_mut(&addr.sheet)
-                .and_then(|s| s.cells.get_mut(&addr.coord))
-                .context("公式单元格缺失")?
-                .value = value;
-            cell["display"] = json!(
-                book.fact(&addr)
-                    .context("缺少单元格显示格式")?
-                    .display_value
-            );
-        } else {
-            cell["value"] = serde_json::Value::Null;
-            cell["display"] = json!("无法可靠计算");
+                .map_err(anyhow::Error::msg)?;
+            cell["cachedValue"] =
+                serde_json::json!(book.cell(&addr).context("公式单元格缺失")?.value.text());
         }
     }
     Ok(data)
@@ -155,12 +166,17 @@ impl AgentConfig {
             session: session.into(),
             endpoint: "https://api.deepseek.com/chat/completions".into(),
             model: "deepseek-flash".into(),
+            api_style: ApiStyle::Auto,
             api_key: None,
             tool_thinking: ThinkingLevel::Off,
             primary_thinking: ThinkingLevel::Off,
             audit_thinking: ThinkingLevel::Low,
-            repair_thinking: ThinkingLevel::Low,
+            repair_thinking: ThinkingLevel::Off,
+            report_repair_thinking: ThinkingLevel::Low,
             async_chat_audit: false,
+            require_chat_review: false,
+            check_chat_revisions: true,
+            public_dns_fallback: true,
             enable_web: false,
             timeout: Duration::from_secs(150),
             python: if python.exists() {
@@ -170,12 +186,35 @@ impl AgentConfig {
             },
         }
     }
+    pub(crate) fn wire_style(&self) -> ApiStyle {
+        if self.api_style != ApiStyle::Auto {
+            return self.api_style;
+        }
+        let id = self
+            .model
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if id.starts_with("qwen") {
+            ApiStyle::Qwen
+        } else if id.starts_with("deepseek") {
+            ApiStyle::DeepSeek
+        } else {
+            ApiStyle::OpenAi
+        }
+    }
+
     pub fn apply_env(&mut self) -> Result<()> {
+        if let Ok(style) = std::env::var("PE_API_STYLE") {
+            self.api_style = style.parse()?;
+        }
         for (key, target) in [
             ("PE_TOOL_THINKING", &mut self.tool_thinking),
             ("PE_PRIMARY_THINKING", &mut self.primary_thinking),
             ("PE_AUDIT_THINKING", &mut self.audit_thinking),
             ("PE_REPAIR_THINKING", &mut self.repair_thinking),
+            ("PE_REPAIR_THINKING", &mut self.report_repair_thinking),
         ] {
             if let Ok(v) = std::env::var(key) {
                 *target = v.parse()?;
@@ -196,6 +235,11 @@ pub struct TurnRequest {
     pub task: Task,
     pub limit: Option<usize>,
     pub online: Option<bool>,
+    #[serde(default)]
+    pub read_only: bool,
+    /// A server can supply its own explicit attachment scope, including an empty one.
+    #[serde(default)]
+    pub explicit_scope: bool,
 }
 pub fn turn_id() -> String {
     use std::{
@@ -222,6 +266,8 @@ impl TurnRequest {
             task: Task::Auto,
             limit: None,
             online: None,
+            read_only: false,
+            explicit_scope: false,
         }
     }
 }
@@ -230,10 +276,24 @@ impl TurnRequest {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Completed,
+    /// One edit followed by a deterministic check. Never a publication grant.
+    LocallyRechecked,
+    /// All original objections were resolved. This is not approval of the whole answer.
+    RevisionChecked,
     Partial,
     Pending,
     ReviewedWithIssues,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFailure {
+    Interrupted,
+    AccessDenied,
+    RateLimited,
+    InvalidRequest,
+    InvalidResponse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +303,15 @@ pub struct SavedReport {
     pub bytes: usize,
 }
 
+/// Private receipt of a delivery guard. Keep the triggering markers and
+/// original hash, never the rejected body or reasoning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryGuard {
+    pub original_sha256: String,
+    pub triggers: Vec<pe_verify::Finding>,
+    pub recovered: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub id: String,
@@ -250,24 +319,82 @@ pub struct TurnOutcome {
     pub text: String,
     pub status: Status,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_failure: Option<ModelFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_guard: Option<DeliveryGuard>,
     pub model: String,
     pub timing: TurnTiming,
     pub prompt_cache_hit_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_delivery_ms: Option<u64>,
     pub sources: Vec<Receipt>,
+    /// Local provenance of the excerpts included in the primary request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_sources: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub citation_versions: std::collections::BTreeMap<String, u32>,
     pub audit: Vec<AuditVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_check: Option<RevisionCheck>,
+    /// Identifies the text discussed by the latest review, even if a later
+    /// revision was applied and cannot inherit its predecessor’s approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub review_issues: Vec<String>,
+    pub views: Vec<pe_verify::views::View>,
+    /// Malformed suggestions are observable without recording untrusted prose.
+    #[serde(default)]
+    pub skipped_views: usize,
     pub verification: VerifyReport,
+    #[serde(default)]
+    pub report_requested: bool,
     pub report: Option<SavedReport>,
+}
+
+/// Only verified answers can be reused as evidence or published. Displaying
+/// a qualified answer does not grant that permission. Locally approved lookups have an
+/// empty audit array and explicitly record their eligibility.
+pub fn released_answer(out: &serde_json::Value) -> Option<&str> {
+    let check = &out["verification"];
+    let text = out["text"].as_str()?;
+    let compressed = out["timing"]["compression_calls"]
+        .as_u64()
+        .is_some_and(|n| n > 0);
+    if out["status"] != "completed"
+        || !out["revision_check"].is_null()
+        || !pe_verify::readable_body(text)
+        || (out["report_requested"] == true && !out["report"].is_object())
+        || !check["blocking_issues"].as_array()?.is_empty()
+        || check["draft_sha256"].as_str()? != pe_verify::publish::hash(text.as_bytes())
+    {
+        return None;
+    }
+    match out["audit"].as_array()?.last() {
+        Some(last)
+            if last["status"] == "Approved"
+                && (!compressed && out["reviewed_sha256"].is_null()
+                    || out["reviewed_sha256"] == check["draft_sha256"]) =>
+        {
+            Some(text)
+        }
+        None if !compressed
+            && check["can_skip_llm_audit"] == true
+            && out["report_requested"] != true =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StreamEvent {
+    /// Discard deltas from the interrupted attempt. None ends the retry indicator.
+    ModelRetry {
+        attempt: Option<u8>,
+    },
     ThinkingDelta {
         phase: &'static str,
         text: String,
@@ -314,12 +441,6 @@ struct Runtime {
 }
 pub struct ResearchAgent {
     runtime: Runtime,
-    background: tokio::task::JoinSet<Result<()>>,
-}
-impl Drop for ResearchAgent {
-    fn drop(&mut self) {
-        self.background.detach_all();
-    }
 }
 impl ResearchAgent {
     pub fn open(mut config: AgentConfig) -> Result<Self> {
@@ -337,7 +458,6 @@ impl ResearchAgent {
                 client,
                 tools,
             },
-            background: Default::default(),
         })
     }
     /// Only the host chooses files to import. Model-supplied paths never enter this API.
@@ -353,12 +473,10 @@ impl ResearchAgent {
         cancel: CancellationToken,
         events: EventSink,
     ) -> Result<TurnOutcome> {
-        pipeline::run(&self.runtime, req, cancel, events, &mut self.background).await
+        pipeline::run(&self.runtime, req, cancel, events).await
     }
+    /// Compatibility for hosts which used to drain a second delivery queue.
     pub async fn finish_background(&mut self) -> Result<()> {
-        while let Some(done) = self.background.join_next().await {
-            done??;
-        }
         Ok(())
     }
 }

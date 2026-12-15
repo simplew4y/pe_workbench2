@@ -6,12 +6,13 @@ import {
   approvalCardHTML,
   renderToolPresentation,
 } from './tool-renderers/registry.js';
+import { initScenarios } from './chat/scenarios.js';
 import { api, uploadFile, withProject } from './api/client.js';
 import {
   approvalsShelfHTML, decideApproval, loadApprovals, upsertApproval,
 } from './approvals/approvals.js';
 import { toast } from './shared/toast.js';
-import { applyTurnAudit, applyTurnPreview, applyTurnSnapshot, receiveDelivery, startTurn, wasDelivered } from './chat/turn-delivery.js';
+import { applyTurnSnapshot, receiveDelivery, startTurn, wasDelivered } from './chat/turn-delivery.js';
 import {
   openFile, closeFile, openTask, closeTask, renderFileDialog, renderTaskDialog, toggleTask, runTask,
   renderPreview, sanitizeMarkdown, loadMarked, selectVersion, restoreVersion,
@@ -332,10 +333,6 @@ async function switchProject(id) {
 }
 
 function handleGlobalEvent(payload) {
-  if(payload.type==='turn.audit_updated' && payload.sessionId===state.activeSession && state.agentTransport==='copilotkit') {
-    if(applyTurnAudit(state,payload)) renderThread();
-    else if(!wasDelivered(state.messages,payload.turnId))void runtime.refreshSnapshot?.({preserveLive:true});
-  }
   if (payload.type === 'material.updated' || payload.type === 'material.parsed') upsertMaterial(payload.material);
   if (payload.type === 'material.deleted') {
     state.files = state.files.filter(item => item.id !== payload.id);
@@ -453,6 +450,8 @@ function openSession(id, historyMode = 'push') {
     return;
   }
   state.activeSession = id;
+  state.sessionAttachments = null;
+  renderAttachments();
   state.messages = [];
   state.pendingMerges = [];
   state.streaming = false;
@@ -497,10 +496,6 @@ function scheduleSnapshotPoll(delay = 500) {
 }
 
 function handleServerEvent(ev) {
-  if(ev.type==='turn.audit_updated') {
-    if(applyTurnAudit(state,ev)) renderThread();
-    return;
-  }
   if (ev.turnId && wasDelivered(state.messages, ev.turnId)) return;
   switch (ev.type) {
     case 'turn.started':
@@ -518,6 +513,10 @@ function handleServerEvent(ev) {
       break;
     case 'snapshot':
       if (!applyTurnSnapshot(state, ev)) return;
+      if (state.sessionAttachments === null && Array.isArray(ev.sessionAttachments)) {
+        state.sessionAttachments = ev.sessionAttachments;
+        renderAttachments();
+      }
       state.pendingMerges = ev.pendingMerges || [];
       if (Array.isArray(ev.approvals) && ev.approvals.length) {
         for (const approval of ev.approvals) {
@@ -547,15 +546,17 @@ function handleServerEvent(ev) {
       window.NextActions?.refresh?.();
       renderThread('follow');
       break;
-    case 'assistant.draft_delta':
-    case 'assistant.draft_reset':
-    case 'turn.verifying':
-      if(applyTurnPreview(state,ev))scheduleThread();
+    case 'turn.retrying':
+      if (state.streaming && ev.turnId === state.live.turnId) {
+        state.live.retrying = ev.attempt;
+        scheduleThread();
+      }
       break;
-    case 'assistant.delta':
-      if (state.live.turnId || ev.turnId) break;
-      state.live.text += ev.delta || '';
-      scheduleThread();
+    case 'turn.verifying':
+      if (state.streaming && ev.turnId === state.live.turnId) {
+        state.live.verifying = true;
+        scheduleThread();
+      }
       break;
     case 'tool.started':
       if (ev.turnId && ev.turnId !== state.live.turnId) break;
@@ -609,7 +610,7 @@ function handleServerEvent(ev) {
       state.streaming = false;
       syncStop();
       window.NextActions?.refresh?.();
-      // 保留当前实时内容，等 snapshot 一次性替换为最终消息，避免结束瞬间闪一下。
+      // 保留进度提示，等会话快照返回最终消息。
       void refreshSnapshot();
       break;
     case 'session.updated':
@@ -683,6 +684,7 @@ function syncStop() {
 /* ---------- wiring ---------- */
 
 async function init() {
+  initScenarios();
   renderAllChrome();
   renderSessions();
   renderThread();
@@ -857,7 +859,11 @@ async function init() {
     const btn = e.target.closest('[data-remove]');
     if (!btn || state.uploading) return;
     const id = btn.dataset.remove;
-    state.pending = state.pending.filter(f => f.id !== id);
+    if (btn.dataset.inherited) {
+      state.sessionAttachments = state.sessionAttachments.filter(f => f.id !== id);
+    } else {
+      state.pending = state.pending.filter(f => f.id !== id);
+    }
     renderAttachments();
     syncComposer();
     refreshFileCards();

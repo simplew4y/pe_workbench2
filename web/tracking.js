@@ -1,7 +1,3 @@
-/* Workbench — file tracking / scheduled autonomous updates (mock UI).
-   The timer itself is mocked. The interaction contract is the point:
-   pick a file -> pick a time -> result first, with reasons for every change. */
-
 (() => {
   const KEY = 'pe.tracking.v1';
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -22,45 +18,19 @@
 
   const TEMPLATES = {
     framework: {
-      label: '投资框架复核',
-      icon: 'spark',
-      tag: 'Markdown · 原位更新',
-      writeMode: 'in_place',
-      desc: '读取新财务、行情和同行数据，对比原预测与假设，更新投资结论和失效条件。',
-      prompt: `你是投资框架的滚动复核 agent。
-1. 读取目标文件与同目录的 analysis-state.json，固定当前版本与上次结论。
-2. 拉取截至今天的财务实际值、行情和同行数据；每条数据记录来源与日期。
-3. 只比较与原假设相关的变量：实际 vs 原预测、新证据 vs 原判断。
-4. 对每个受影响假设，写出旧值、新值、依据、影响链和失效条件。
-5. 原位更新 Markdown（写入前备份），并在回复中先给结论，再给调整原因。
-6. 没有实质变化时明确说“无重大变化”，不要为了更新而更新。`,
+      label: '投资框架复核', icon: 'spark', tag: 'Markdown · 只读复核', writeMode: 'read_only',
+      desc: '对照报告与分析状态复核投资假设，保留原报告。',
+      prompt: '复核报告摘录、分析状态和本地事件。列出结论、依据与缺口。仅记录复核结果，未修改报告或模型。',
     },
     model: {
-      label: '估值模型更新',
-      icon: 'grid',
-      tag: 'Excel · 生成更新副本',
-      writeMode: 'propose_only',
-      desc: '把已确定的财务实际值填入模型，重算受影响的预测与估值，生成更新副本和变更清单。',
-      prompt: `你是估值模型的滚动更新 agent。
-1. 用 workbook_query 读取模型结构、公式和缓存值，固定基线版本与估值日。
-2. 找到已经确定的新实际值，映射到模型科目与期间；无法可靠映射的保留为缺口。
-3. 只重算受影响链路：实际值 → 预测 → 三表 → 估值，不整体重写模型。
-4. 每条变更记录位置、原值、新值、依据和影响；Excel 原文件保持只读，生成更新副本与 update-plan.json。
-5. 回复先给目标价/估值变化，再给“为什么调整”和尚未验证的项。
-6. 没有实质变化时明确说“无重大变化”。`,
+      label: '估值模型更新', icon: 'grid', tag: 'Excel · 审批后写入工作副本', writeMode: 'propose_only',
+      desc: '对照已确认的公告与模型输入，列出差异。经人工审批后写入并重算工作副本。',
+      prompt: '准备工作副本，确认输入格映射和公告数据，再运行跟踪。发现可写差异后提交审批。原始 Excel 始终只读。',
     },
     generic: {
-      label: '通用文件刷新',
-      icon: 'refresh',
-      tag: '文本 · 按原结构更新',
-      writeMode: 'in_place',
-      desc: '按文件自身结构和最新资料刷新内容，保留原有结论框架与写作方式。',
-      prompt: `你是文件刷新 agent。
-1. 读取目标文件，记录当前版本、结构与关键结论。
-2. 收集截至今天的新资料，逐条标注来源与日期。
-3. 只修改受新资料影响的内容，保留原结构与未受影响的判断。
-4. 写入前备份；回复先给结论，再给每条调整的依据。
-5. 没有实质变化时明确说“无重大变化”。`,
+      label: '通用文件复核', icon: 'refresh', tag: '文本 · 只读复核', writeMode: 'read_only',
+      desc: '结合本地项目资料复核已有结论，保留原文件。',
+      prompt: '查看文件摘录与本地材料变动，记录复核意见和仍待查证的事项。原文件保持不变。',
     },
   };
 
@@ -313,8 +283,8 @@
     const btn = document.querySelector('#fileFilters [data-filter="tracking"]');
     if (!btn) return;
     btn.innerHTML = ui.trackings.length
-      ? `自动更新<span class="filter-count">${ui.trackings.length}</span>`
-      : '自动更新';
+      ? `自动跟踪<span class="filter-count">${ui.trackings.length}</span>`
+      : '自动跟踪';
   }
 
   function renderPanel() {
@@ -344,8 +314,8 @@
       list.innerHTML = `
         <div class="tracking-intro">
           <div class="ti-eyebrow"><span class="dot"></span>文件跟踪</div>
-          <div class="ti-headline">让产出文件自己保持最新</div>
-          <p class="ti-note">选一个文件，设一个时间。到点后 Workbench 会读文件、找新数据、更新结论，并把「为什么调整」写清楚。</p>
+          <div class="ti-headline">定时复核报告和模型</div>
+          <p class="ti-note">跟踪本地材料版本和人工登记的事件。报告只读，Excel 工作副本经审批后更新。</p>
         </div>
         <div class="track-empty">
           ${ic('clock', 20)}
@@ -362,9 +332,9 @@
     const running = ui.trackings.filter(t => t.running).length;
     list.innerHTML = `
       <div class="tracking-intro">
-        <div class="ti-eyebrow"><span class="dot ${running ? 'is-live' : ''}"></span>${running ? `${running} 个正在更新` : `${active.length} 个文件正在跟踪`}</div>
+        <div class="ti-eyebrow"><span class="dot ${running ? 'is-live' : ''}"></span>${running ? `${running} 个正在复核` : `${active.length} 个文件正在跟踪`}</div>
         <div class="ti-headline">${next ? `下一次 ${md(next)} ${WEEKDAYS[next.getDay()]} ${hm(next)}` : '全部已暂停'}</div>
-        <p class="ti-note">结果先给结论，再给每条调整的依据。没有实质变化时会明确说「无重大变化」。</p>
+        <p class="ti-note">来源轮询只检查本地材料。报告只读，Excel 工作副本经审批后更新。</p>
       </div>
       ${ui.trackings.map(trackCard).join('')}`;
   }
@@ -382,7 +352,7 @@
       ? t.lastRun.conclusion
       : '创建后等待首次运行';
     const lastState = t.lastRun
-      ? (t.lastRun.ok === false ? '失败' : t.lastRun.status === 'needs_review' ? '待确认' : '成功')
+      ? ({ changed: '发现变化', reviewed: '已复核', no_change: '未见变化', pending_approval: '待审批', rejected: '已拒绝', needs_review: '待核实', failed: '失败', updated: '已写回' }[t.lastRun.status] || '已结束')
       : '';
     const next = t.enabled ? (t.nextRunLabel || '—').replace(/（[^）]*）/g, ' ').replace(/\s+/g, ' ').trim() : '已暂停';
     return `
@@ -489,14 +459,14 @@
     const existing = f ? getByFile(f) : null;
     const info = templateInfo(ui.setup.template);
     const targetInfo = f ? templateInfo(ui.setup.template) : null;
-    const invalidTarget = Boolean(f && targetInfo?.writeMode === 'in_place' && !String(f.relPath || '').startsWith('exports/'));
+    const invalidTarget = Boolean(f && targetInfo?.writeMode === 'read_only' && !String(f.relPath || '').startsWith('exports/'));
     setupOverlay.innerHTML = `
       <div class="dialog track-setup" id="trackSetupDialog" role="dialog" aria-modal="true" aria-labelledby="trackSetupTitle" tabindex="-1">
         <div class="ts-head">
           <span class="ts-mark">${ic('clock', 18)}</span>
           <div class="ts-head-text">
             <h2 id="trackSetupTitle">建立一个跟踪</h2>
-            <p>选文件，设时间。更新逻辑由内置模板负责。</p>
+            <p>选择需要定期复核的文件和时间。</p>
           </div>
           <button class="icon-btn" data-setup-close aria-label="关闭">${ic('x', 16)}</button>
         </div>
@@ -507,7 +477,7 @@
             <p class="ts-hint">${setupTargetHint(f)}</p>
           </section>
           <section class="ts-section">
-            <div class="ts-label">更新方式 <span class="auto-badge">${ic('spark', 10)} 自动匹配</span></div>
+            <div class="ts-label">跟踪方式 <span class="auto-badge">${ic('spark', 10)} 自动匹配</span></div>
             <div class="tpl-pick">
               ${Object.entries(TEMPLATES).map(([key, tpl]) => `
                 <button type="button" class="tpl-option${ui.setup.template === key ? ' is-on' : ''}" data-tpl="${key}">
@@ -524,7 +494,7 @@
             <p class="ts-hint">唯一的必填参数。到点后自动创建一次运行，不需要你在线。</p>
           </section>
           <details class="prompt-peek">
-            <summary><span>查看内置更新逻辑</span><small>参数只有时间，prompt 由模板维护</small></summary>
+            <summary><span>查看复核范围</span><small>本地材料和人工登记事件</small></summary>
             <pre id="tsPrompt">${esc(info.prompt)}</pre>
           </details>
           <label class="ts-check">
@@ -533,7 +503,7 @@
           </label>
         </div>
         <div class="ts-foot">
-          <span class="ts-foot-note">${existing ? '这个文件已有跟踪。' : '结果会生成新版本、结论和调整原因。'}</span>
+          <span class="ts-foot-note">${existing ? '这个文件已有跟踪。' : '复核结果保存在运行记录中。'}</span>
           <div class="ts-foot-actions">
             <button class="btn" data-setup-cancel>取消</button>
             <button class="btn primary" data-setup-create ${existing || (f && !invalidTarget) ? '' : 'disabled'}>${existing ? '查看现有跟踪' : '开始跟踪'}</button>
@@ -578,13 +548,13 @@
     if (existing) return `这个文件已在跟踪中 · ${existing.scheduleLabel} · 下次 ${existing.nextRunLabel || '—'}`;
     const updated = f.updatedAt ? `最后版本 ${timeAgo(f.updatedAt)}` : '最后版本未知';
     const info = templateInfo(ui.setup.template);
-    if (info.writeMode === 'in_place' && !String(f.relPath || '').startsWith('exports/')) {
+    if (info.writeMode === 'read_only' && !String(f.relPath || '').startsWith('exports/')) {
       return '这个文件在 uploads/ 或 inputs/，是只读的。请选择 exports/ 下的产出文件。';
     }
     if (ui.setup.template === 'model') {
-      return `${updated} · Excel 原文件只读，运行后会生成更新计划和变更日志。`;
+      return `${updated} · Excel 原文件只读，完成映射并确认公告后可发起写回审批。`;
     }
-    return `${updated} · 首次运行会以当前 v${fileVersion(f)} 建立基线，之后只改受影响的内容。`;
+    return `${updated} · 当前 v${fileVersion(f)}。仅复核，原文件保持不变。`;
   }
 
   function syncSetupTemplate() {
@@ -908,7 +878,7 @@
         <section class="track-sec monitor-empty">
           <div class="track-sec-head"><h4>监测项</h4><span>尚未配置</span></div>
           <div class="monitor-empty-box">
-            <p>把报告里的失效条件变成后台可执行的 MON 项，才能按时间和事件自动检查。可以先用对话里的“配置监测项”生成方案，再从这里同步。</p>
+            <p>从本地分析状态同步失效条件。监测按本地观测日期判断时效，未取得新观测时显示待核实。</p>
             <button class="btn" data-track-sync-monitors>从分析状态同步监测项</button>
           </div>
         </section>`;
@@ -929,7 +899,9 @@
                 </div>
                 <div class="monitor-foot">
                   <span>${esc(item.frequency || '')} · ${next}</span>
-                  ${item.lastObserved ? `<span>观察 ${esc(item.lastObserved)}</span>` : ''}
+                  ${item.lastObserved ? `<span>本地观测 ${esc(item.lastObserved)}</span>` : item.localValue ? `<span>参考值 ${esc(item.localValue)}</span>` : ''}
+                  ${item.observedAt ? `<span>观测日期 ${esc(item.observedAt)}</span>` : ''}
+                  ${item.note ? `<span>${esc(item.note)}</span>` : ''}
                   <span>${esc(item.autonomy || '')}</span>
                 </div>
               </article>`;
@@ -1103,7 +1075,8 @@
       : ({ pending_approval: '待审批写回', approved: '已批准', applying: '正在写回', rejected: '审批已拒绝', conflict: '审批冲突', failed: '写回失败' })[result.writeback?.approval?.status]
         || (result.writeback?.plan_files?.length ? '已生成变更计划'
           : result.writeback?.coverage ? '公告核对 · 未写回' : '跟踪完成 · 未写回'));
-    const eyebrow = modelStatus || (hasNewerCheck ? '最近一次调整' : isReview ? '等待确认' : isNoChange ? '本期检查' : '本期结论');
+    const reviewLabel = ({ changed: result.localInputsChanged ? '本地资料有变化' : '复核发现变化', reviewed: '已复核，未判断变化', needs_review: '待核实', no_change: '已读来源未见变化' })[result.status];
+    const eyebrow = reviewLabel || modelStatus || (hasNewerCheck ? '最近一次调整' : isReview ? '等待确认' : isNoChange ? '本期检查' : '本期结论');
     return `
       ${checkStrip}
       <section class="result-hero">
@@ -1147,9 +1120,9 @@
 
   const RUN_STEPS = [
     '读取目标文件与上次基线',
-    '拉取最新财务、行情与同行数据',
+    '核对本地材料和登记事件',
     '对比原假设，定位受影响预测',
-    '更新文件并生成结论与调整原因',
+    '记录复核结论与证据缺口',
   ];
 
   function runningHTML(t) {
@@ -1157,7 +1130,7 @@
       <div class="run-banner">
         <span class="run-spinner" aria-hidden="true"></span>
         <div class="run-banner-main">
-          <strong>正在更新跟踪文件</strong>
+          <strong>正在复核跟踪文件</strong>
           <p id="runStepText">${RUN_STEPS[0]}…</p>
         </div>
         <span class="run-elapsed" id="runElapsed">00:00</span>
@@ -1269,9 +1242,9 @@
 
   function eventsHTML(t) {
     const rows = (t.events || []).slice(0, 12);
-    return `<div class="track-sec-head"><h4>信源事件</h4><span>${rows.length} 条近期事件</span></div>
+    return `<div class="track-sec-head"><h4>本地材料和人工事件</h4><span>${rows.length} 条近期事件</span></div>
       <ul>${rows.map(e => `<li>${esc(e.title)} · ${esc(e.adapter === 'manual' ? '人工登记' : '项目材料')}</li>`).join('')}</ul>
-      <button type="button" class="btn" data-track-refresh-events>刷新来源</button>
+      <button type="button" class="btn" data-track-refresh-events>刷新本地材料</button>
       <details><summary>登记事件</summary><form data-track-event-form>
         <label>标题<input name="title" required></label><label>来源链接<input name="url" type="url"></label>
         <button class="btn" type="submit">登记</button></form></details>`;
@@ -1298,11 +1271,11 @@
     try {
       const result = await api(`/api/trackings/${t.id}/events/refresh`, { method: 'POST', body: {} });
       const created = (result.results || []).reduce((sum, item) => sum + (Number(item.events) || 0), 0);
-      toast(created ? `新增 ${created} 条来源事件` : '没有新的来源事件');
+      toast(created ? `新增 ${created} 条来源事件` : '没有新增本地材料版本');
       await loadTrackings();
       if (ui.openId === t.id) renderDetail();
     } catch (error) {
-      toast(error.message || '刷新来源失败');
+      toast(error.message || '刷新本地材料失败');
     }
   }
 
@@ -1422,7 +1395,7 @@
           <span class="ts-mark">${ic('clock', 17)}</span>
           <div class="ts-head-text">
             <h2 id="trackScheduleTitle">调整运行时间</h2>
-            <p>${esc(t.targetName)} · 只改时间，更新逻辑不变</p>
+            <p>${esc(t.targetName)} · 只改时间，复核方式不变</p>
           </div>
           <button class="icon-btn" data-schedule-close aria-label="关闭">${ic('x', 15)}</button>
         </div>

@@ -69,6 +69,15 @@ fn validate(w: &Workbook, body: &Value) -> Result<(Vec<Value>, Vec<Value>)> {
                 out["verified"] = json!(row["verified"] == true);
                 out["kind"] = json!("input");
                 let cell_fact = w.fact(&r).context("单元格缺少元数据")?;
+                out["entity"] = json!(cell_fact.entity);
+                let supplied_currency =
+                    pe_core::Currency::parse(&format!("{} {}", s(row, "currency"), s(row, "unit")));
+                if cell_fact.currency != pe_core::Currency::Unknown
+                    && supplied_currency != pe_core::Currency::Unknown
+                    && supplied_currency != cell_fact.currency
+                {
+                    return Err(bad("输入币种与工作簿不一致"));
+                }
                 let supplied = pe_core::Unit::parse(s(row, "unit"));
                 if supplied != pe_core::Unit::Unknown
                     && cell_fact.unit != pe_core::Unit::Unknown
@@ -93,12 +102,19 @@ fn validate(w: &Workbook, body: &Value) -> Result<(Vec<Value>, Vec<Value>)> {
                 if let Some(period) = &cell_fact.period {
                     out["period"] = json!(disclosure::period_name(period));
                 }
-                out["currency"] = json!(match cell_fact.currency {
-                    pe_core::Currency::Usd => "USD",
-                    pe_core::Currency::Cny => "CNY",
-                    pe_core::Currency::Hkd => "HKD",
-                    _ => s(row, "currency"),
+                let basis = pe_core::Period::with_basis(s(row, "period")).1;
+                out["basis_type"] = json!(if cell_fact.basis_type == pe_core::BasisType::Unknown {
+                    basis
+                } else {
+                    cell_fact.basis_type
                 });
+                out["currency"] = json!(disclosure::currency_code(
+                    if cell_fact.currency == pe_core::Currency::Unknown {
+                        supplied_currency
+                    } else {
+                        cell_fact.currency
+                    }
+                ));
             } else {
                 out["label"] = json!(b::required(row, "label")?);
             }

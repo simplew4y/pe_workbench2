@@ -46,7 +46,14 @@ export function getThreadScroll(thread) {
       if (mode === true) following = true; // Explicit send/navigation only.
       const follow = mode === true || mode === 'follow' && following && !dragging;
       return () => {
-        thread.scrollTop = follow ? thread.scrollHeight : top;
+        // A long answer can put its warning above the visible viewport.
+        // Start at the answer header, without moving a reader who scrolled up.
+        const answer = follow && thread.querySelector('.thread-inner > .msg:last-child .answer-caution')?.closest('article');
+        if (answer) {
+          thread.scrollTop += answer.getBoundingClientRect().top - thread.getBoundingClientRect().top - 12;
+        } else {
+          thread.scrollTop = follow ? thread.scrollHeight : top;
+        }
         writtenTop = thread.scrollTop;
       };
     },

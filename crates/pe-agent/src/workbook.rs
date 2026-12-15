@@ -6,7 +6,7 @@ use pe_excel::{
     formula, CellFact, TraceNode, Workbook,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn decimal(v: &Value) -> Result<Decimal> {
     Ok(match v.as_str() {
@@ -15,18 +15,53 @@ fn decimal(v: &Value) -> Result<Decimal> {
     })
 }
 fn fact(f: &CellFact) -> Value {
-    json!({"cell":f.reference.to_string(),"metric":f.metric,"entity":f.entity,"period":f.period,"unit":f.unit,"currency":f.currency,"value":f.raw_value.text(),"display":f.display_value,"formula":f.formula})
+    json!({"cell":f.reference.to_string(),"metric":f.metric,"entity":f.entity,"column_header":f.column_header,"row_label":f.row_label,"period":f.period,"basis_type":f.basis_type,"unit":f.unit,"currency":f.currency,"value":f.raw_value.text(),"display":f.display_value,"formula":f.formula})
 }
-fn facts(w: &Workbook, refs: impl IntoIterator<Item = CellRef>) -> Vec<Value> {
-    refs.into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|a| w.fact(&a).map(|f| fact(&f)))
+fn fresh_facts(w: &Workbook, rows: &[CellFact]) -> Vec<Value> {
+    let targets = rows
+        .iter()
+        .filter(|f| f.formula.is_some())
+        .map(|f| f.reference.clone())
+        .collect::<Vec<_>>();
+    let mut calculated = w.calculate(&targets).targets.into_iter();
+    rows.iter()
+        .map(|f| {
+            if f.formula.is_none() {
+                return fact(f);
+            }
+            let result = calculated.next().expect("one result per formula");
+            if let Some(value) = result.after_value.filter(|_| result.reliable) {
+                let mut row = fact(
+                    &w.fact_with_value(&f.reference, &value)
+                        .expect("queried cell"),
+                );
+                row["reliable"] = json!(true);
+                row
+            } else {
+                let mut row = fact(f);
+                row["reliable"] = json!(false);
+                row["value"] = Value::Null;
+                row["display"] = json!("无法可靠计算");
+                row
+            }
+        })
         .collect()
 }
-fn trace_cells(n: &TraceNode, refs: &mut Vec<CellRef>) {
+fn facts(w: &Workbook, refs: impl IntoIterator<Item = CellRef>) -> Vec<Value> {
+    let rows = refs
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|a| w.fact(&a))
+        .collect::<Vec<_>>();
+    fresh_facts(w, &rows)
+}
+fn trace_cells(n: &mut TraceNode, refs: &mut Vec<CellRef>) {
     refs.push(n.cell.clone());
-    for child in &n.children {
+    if n.formula.is_some() {
+        n.cached_value = None;
+    }
+    for child in &mut n.children {
         trace_cells(child, refs)
     }
 }
@@ -66,7 +101,16 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                 .iter()
                 .map(|f| &f.reference.sheet)
                 .collect::<BTreeSet<_>>();
-            let mut result = json!({"cells":rows.iter().take(120).map(fact).collect::<Vec<_>>(),"matches":rows.len(),"sheet_dimensions":dims.iter().map(|s|dim(s)).collect::<Vec<_>>(),"truncated":rows.len()>120});
+            let cells = fresh_facts(w, &rows[..rows.len().min(120)]);
+            let mut result = json!({"cells":cells,"matches":rows.len(),"sheet_dimensions":dims.iter().map(|s|dim(s)).collect::<Vec<_>>(),"truncated":rows.len()>120});
+            if mode == "search" && rows.is_empty() {
+                result["sheets"] = json!(w
+                    .sheet_order
+                    .iter()
+                    .take(24)
+                    .map(|s| dim(s))
+                    .collect::<Vec<_>>());
+            }
             if mode == "range" && !rows.is_empty() && rows.len() <= 120 {
                 let mut range: pe_core::CellRange =
                     field(a, "address")?.parse().map_err(anyhow::Error::msg)?;
@@ -82,13 +126,13 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
         }
         "workbook_trace" => {
             let w = w()?;
-            let trace = w.trace_upstream(
+            let mut trace = w.trace_upstream(
                 &field(a, "address")?.parse().map_err(anyhow::Error::msg)?,
                 6,
                 60,
             );
             let mut refs = Vec::new();
-            if let Some(n) = &trace.root {
+            if let Some(n) = &mut trace.root {
                 trace_cells(n, &mut refs);
             }
             let mut v = json!(trace);
@@ -114,6 +158,19 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                         .map_err(anyhow::Error::msg)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                !changes.is_empty() && !targets.is_empty(),
+                "需要情景输入及目标"
+            );
+            let mut seen = BTreeSet::new();
+            for (addr, _) in &changes {
+                let input = w.fact(addr).with_context(|| format!("缺少输入 {addr}"))?;
+                anyhow::ensure!(
+                    input.is_hardcoded && input.raw_value.decimal().is_some(),
+                    "{addr} 必须为数值输入格"
+                );
+                anyhow::ensure!(seen.insert(input.reference), "输入重复 {addr}");
+            }
             let result = w.whatif(&changes, &targets);
             let mut v = json!(result);
             v["partial"] = json!(
@@ -130,7 +187,26 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                 .unwrap_or("");
             let expr = field(a, "expression")?;
             let ast = formula::parse(expr).map_err(anyhow::Error::msg)?;
+            let mut refs = vec![];
+            ast.references(sheet, &mut refs)
+                .map_err(anyhow::Error::msg)?;
+            let mut computed = BTreeMap::new();
+            if let Some(w) = book {
+                let formulas = refs
+                    .iter()
+                    .filter(|addr| w.cell(addr).is_some_and(|c| c.formula.is_some()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for (addr, change) in formulas.iter().zip(w.calculate(&formulas).targets) {
+                    computed.insert(addr.clone(), change.after_value);
+                }
+            }
             let value = evaluate(&ast, sheet, &|addr| {
+                if let Some(value) = computed.get(addr) {
+                    return value
+                        .clone()
+                        .ok_or_else(|| Failure::Unreliable(format!("公式计算失败 {addr}")));
+                }
                 book.and_then(|w| w.cell(addr))
                     .map(|c| c.value.clone())
                     .ok_or_else(|| Failure::Unreliable(format!("缺少 {addr}")))
@@ -138,9 +214,6 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
             .map_err(|e| anyhow!("{e:?}"))?;
             let mut v = json!({"expression":expr,"value":value.text()});
             if let Some(w) = book {
-                let mut refs = vec![];
-                ast.references(sheet, &mut refs)
-                    .map_err(anyhow::Error::msg)?;
                 v["cells"] = json!(facts(w, refs));
             }
             Ok(v)
@@ -159,5 +232,47 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
             )
         }
         _ => bail!("未知工作簿工具 {name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn query_calc_and_whatif_share_the_recalculated_baseline() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/星河科技经营模型_虚构演示.xlsx");
+        let mut w = Workbook::open(&path).unwrap();
+        let sh = w.sheets.get_mut("经营模型").unwrap();
+        for (cell, value) in [("D6", 1200), ("D8", 420)] {
+            sh.cells
+                .get_mut(&cell.parse::<pe_core::CellCoord>().unwrap())
+                .unwrap()
+                .value = pe_excel::Value::Number(Decimal::from(value));
+        }
+        let args = json!({"mode":"range","address":"经营模型!D6"});
+        let query = run("workbook_query", &args, Some(&w)).unwrap();
+        assert_eq!(query["cells"][0]["value"], "1416");
+        assert_eq!(query["cells"][0]["basis_type"], "Forecast");
+        assert_eq!(
+            query["cells"][0]["value"],
+            crate::workbook_query(&path, &args).unwrap()["cells"][0]["value"]
+        );
+        let calc = run(
+            "calc",
+            &json!({"expression":"D6*0.4","sheet":"经营模型"}),
+            Some(&w),
+        )
+        .unwrap();
+        assert_eq!(calc["value"], "566.4");
+        let mut scenario = json!({"changes":{"经营模型!D7":"0.4"},"targets":["经营模型!D8"]});
+        let row = run("model_whatif", &scenario, Some(&w)).unwrap();
+        assert_eq!(row["partial"], false);
+        assert_eq!(
+            decimal(&row["scenario_targets"][0]["after"]).unwrap(),
+            Decimal::new(5664, 1)
+        );
+        scenario["changes"] = json!({"经营模型!D6":"1500"});
+        assert!(run("model_whatif", &scenario, Some(&w)).is_err());
     }
 }

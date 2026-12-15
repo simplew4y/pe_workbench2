@@ -1,7 +1,7 @@
 use crate::{
     bad,
     business::{self as b, Response},
-    chat, conflict, materials, not_found, store, App,
+    chat, conflict, materials, not_found, store, tracking, App,
 };
 use anyhow::{Context, Result};
 use hyper::{Method, StatusCode};
@@ -17,6 +17,46 @@ fn messages(c: &Connection, id: &str, limit: u32, after: Option<&String>) -> Res
     let mut rows=b::rows(c,&format!("{MESSAGES} AND (?2 IS NULL OR rowid>coalesce((SELECT rowid FROM watch_messages WHERE id=?2 AND watch_id=?1),0)) ORDER BY rowid DESC LIMIT ?3"),params![id,after,limit])?;
     rows.reverse();
     Ok(rows)
+}
+// Only use a state file belonging to the report or included in this watch's
+// selected inputs. A working model or state mirror isn't a published report.
+fn focus(state: &Value) -> (Value, Vec<Value>, Vec<Value>) {
+    let base = tracking::arr(state, "valuations")
+        .iter()
+        .find(|v| v["scenario"] == "base")
+        .cloned()
+        .unwrap_or_default();
+    let mut sensitivities = tracking::arr(state, "sensitivities")
+        .iter()
+        .filter(|s| s.is_object())
+        .cloned()
+        .collect::<Vec<_>>();
+    for item in &mut sensitivities {
+        if item["impactPercent"].is_null() {
+            item["impactPercent"] = item["impact_percent"].clone();
+        }
+    }
+    let impact = |v: &Value| {
+        v["impactPercent"]
+            .as_f64()
+            .or_else(|| {
+                v["impactPercent"]
+                    .as_str()?
+                    .trim_end_matches('%')
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_default()
+            .abs()
+    };
+    sensitivities.sort_by(|a, b| impact(b).total_cmp(&impact(a)));
+    sensitivities.truncate(3);
+    let falsifiers = tracking::arr(state, "falsifiers")
+        .iter()
+        .filter(|f| f.is_object())
+        .cloned()
+        .collect();
+    (base, sensitivities, falsifiers)
 }
 fn binding(
     a: &App,
@@ -40,32 +80,68 @@ fn binding(
             .collect()
     };
     let bound=inputs.filter(|m|ids.iter().any(|id|m["id"]==**id)).map(|m|json!({"id":m["id"],"name":m["name"],"path":m["relPath"],"version":m["version"],"sha256":m["versions"][0]["sha256"]})).collect::<Vec<_>>();
-    let model = bound.iter().find(|m| {
-        m["name"].as_str().is_some_and(|s| {
-            s.to_lowercase().ends_with(".xlsx") || s.to_lowercase().ends_with(".xlsm")
-        })
-    });
     let report = list
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["kind"] == "output" && explicit.is_none())
+        .filter(|m| explicit.is_none() && tracking::s(m, "id").starts_with("report:"))
         .max_by_key(|m| m["updatedAt"].as_str());
+    let companion = report
+        .map(|m| {
+            std::path::Path::new(tracking::s(m, "relPath")).with_file_name("analysis-state.json")
+        })
+        .filter(|path| root.join(path).is_file());
+    let mut warnings = vec![];
+    let mut state = Value::Null;
+    let mut state_path = None;
+    if let Some(path) = companion {
+        match tracking::state(&root, &json!({"statePath":path})) {
+            Ok(v) => {
+                state = v;
+                state_path = Some(path);
+            }
+            Err(_) => warnings.push("同目录分析状态不可用，未加载估值关注点"),
+        }
+    } else if let Some(input) = bound.iter().find(|m| m["name"] == "analysis-state.json") {
+        let (_, path, _) = materials::blob(&root, p, tracking::s(input, "id"), None)?;
+        match serde_json::from_reader::<_, Value>(std::fs::File::open(path)?) {
+            Ok(v) if v.is_object() => {
+                state = v;
+                state_path = Some(tracking::s(input, "path").into());
+            }
+            _ => warnings.push("分析状态无法解析，未加载估值关注点"),
+        }
+    }
+    let subject = &state["subject"];
+    let company = subject["company"].as_str().filter(|n| !n.trim().is_empty());
+    let requested_model = subject["model_file"].as_str();
+    let model = bound.iter().find(|m| {
+        let path = tracking::s(m, "path");
+        let lower = path.to_lowercase();
+        (lower.ends_with(".xlsx") || lower.ends_with(".xlsm"))
+            && requested_model.is_none_or(|rel| path == rel || m["name"] == rel)
+    });
     let target = if name.is_empty() {
-        model
-            .or(bound.first())
-            .and_then(|m| m["name"].as_str())
+        company
+            .or_else(|| model.or(bound.first()).and_then(|m| m["name"].as_str()))
             .or_else(|| report.and_then(|m| m["name"].as_str()))
             .unwrap_or("项目盯盘")
     } else {
         name
     };
-    let brief = json!({"target":{"company":target},"valuation":{"base":null},"bindings":bound,"modelPath":model.map(|m|&m["path"]),"reportPath":report.map(|m|&m["relPath"]),"reportId":report.map(|m|&m["id"]),"sensitivities":[],"falsifiers":[]});
-    Ok((
-        ids,
-        brief.clone(),
-        json!({"found":!bound.is_empty()||report.is_some(),"company":target,"baseValue":null,"modelPath":brief["modelPath"],"reportPath":brief["reportPath"]}),
-    ))
+    let (base, sensitivities, falsifiers) = focus(&state);
+    if base.is_null() {
+        warnings.push("缺少基准估值，本次仅复核可读取的材料");
+    }
+    let brief = json!({"target":{"company":target,"subject":company,"security":subject["security"]},
+        "valuation":{"base":base},"bindings":bound,"statePath":state_path,
+        "modelPath":model.map(|m|&m["path"]),"reportPath":report.map(|m|&m["relPath"]),
+        "reportId":report.map(|m|&m["id"]),"sensitivities":sensitivities,"falsifiers":falsifiers,
+        "warnings":warnings});
+    let detection = json!({"found":!bound.is_empty()||report.is_some(),"company":target,"security":subject["security"],
+        "baseValue":base["value"],"modelPath":brief["modelPath"],"reportPath":brief["reportPath"],
+        "focus":{"base":base,"sensitivities":sensitivities,"falsifiers":falsifiers},"warnings":warnings});
+    Ok((ids, brief, detection))
 }
 fn view(a: &App, p: &str, c: &Connection, id: Option<&str>) -> Result<Value> {
     let w = if let Some(id) = id {
@@ -75,7 +151,7 @@ fn view(a: &App, p: &str, c: &Connection, id: Option<&str>) -> Result<Value> {
     };
     let (messages, checks, detect) = if let Some(w) = &w {
         let id = b::required(w, "id")?;
-        (messages(c,id,200,None)?,b::rows(c,"SELECT payload FROM watch_logs WHERE watch_id=? AND kind='run_end' AND json_extract(payload,'$.trigger')!='ask' ORDER BY seq DESC LIMIT 20",[id])?,json!({"found":true,"company":w["name"],"baseValue":null}))
+        (messages(c,id,200,None)?,b::rows(c,"SELECT payload FROM watch_logs WHERE watch_id=? AND kind='run_end' AND json_extract(payload,'$.trigger')!='ask' ORDER BY seq DESC LIMIT 20",[id])?,json!({"found":true,"company":w["name"],"baseValue":w["brief"]["valuation"]["base"]["value"],"focus":{"base":w["brief"]["valuation"]["base"],"sensitivities":w["brief"]["sensitivities"],"falsifiers":w["brief"]["falsifiers"]}}))
     } else {
         (vec![], vec![], binding(a, p, "", None)?.2)
     };
@@ -241,9 +317,9 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
     let label = if deep_due { "deep" } else { trigger.name() }.to_owned();
     let mut question = if let Trigger::Ask(text) = trigger {
         user = Some(message(&tx, id, &run, "user", "chat", "", text)?);
-        format!("盯盘追问。标的：{}。问题：{text}", w["name"])
+        format!("盯盘追问。关注点及绑定材料：{}。问题：{text}", w["brief"])
     } else {
-        format!("执行{label}盯盘巡检。标的：{}。绑定材料：{}。监控条件：{}。查阅可用材料或公开来源，只报告有证据的重大变化，标出来源。请用 JSON 对象回答，material 为是否发现重大变化的布尔值，summary 为结论与证据。如资料不足请在 summary 明说，material 为 false。",w["name"],w["brief"],w["conditions"])
+        format!("执行{label}盯盘巡检。标的：{}。绑定材料：{}。监控条件：{}。查阅可用材料或公开来源，只报告有证据的重大变化，标出来源。请用 JSON 对象回答，material 表示是否发现重大变化，summary 为结论与证据，evidenceSufficient 表示本轮读取的原文能否支持结论。证据不足时 material 为 null、evidenceSufficient 为 false，并说明缺口。仅当本轮读取并核实了相关原文且未发现变化，才返回 material 为 false、evidenceSufficient 为 true。",w["name"],w["brief"],w["conditions"])
     };
     let mut report_read = false;
     if let Some(report) = w["brief"]["reportId"].as_str() {
@@ -295,7 +371,7 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
             &project,
             w["sessionId"].as_str().unwrap(),
             &root,
-            json!({"text":question,"attachments":w["inputIds"]}),
+            json!({"text":question,"attachments":w["inputIds"],"readOnly":true}),
         )
         .await;
         let mut c = store::db(&root)?;
@@ -334,7 +410,7 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
             }
             let text = b::required(&r, "text")?;
             if ask {
-                return Ok((false, text.to_owned()));
+                return Ok(("answered", text.to_owned()));
             }
             let json_text = text
                 .trim()
@@ -344,20 +420,25 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
                 .trim();
             let judgment: Value =
                 serde_json::from_str(json_text).context("巡检结果缺少结构化判断")?;
-            if judgment["material"] == true && reads.is_empty() && !report_read {
-                anyhow::bail!("重大变化缺少本轮材料或公开原文的读取凭证");
-            }
-            Ok((
-                judgment["material"]
-                    .as_bool()
-                    .context("巡检缺少 material 判断")?,
-                b::required(&judgment, "summary")?.to_owned(),
-            ))
+            let summary = b::required(&judgment, "summary")?.to_owned();
+            let status = match judgment["material"].as_bool() {
+                Some(true) if reads.is_empty() && !report_read => {
+                    anyhow::bail!("重大变化缺少本轮材料或公开原文的读取凭证")
+                }
+                Some(true) if judgment["evidenceSufficient"] != false => "finding",
+                // A prior report excerpt on its own cannot prove absence of new events.
+                Some(false) if judgment["evidenceSufficient"] == true && !reads.is_empty() => {
+                    "quiet"
+                }
+                _ => "insufficient",
+            };
+            Ok((status, summary))
         });
-        let (status, body) = match response {
-            Ok((true, text)) => ("finding", text),
-            Ok((false, text)) => (if ask { "answered" } else { "quiet" }, text),
-            Err(err) => ("failed", err.to_string()),
+        let (status, body) = response.unwrap_or_else(|err| ("failed", err.to_string()));
+        let material = match status {
+            "finding" => Some(true),
+            "quiet" => Some(false),
+            _ => None,
         };
         let finding = status == "finding";
         let failed = status == "failed";
@@ -372,7 +453,7 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
             } else {
                 "judgment"
             },
-            json!({"material":finding,"summary":body,"message":body,"text":body}),
+            json!({"material":material,"summary":body,"message":body,"text":body}),
         )?;
         let msg = if finding || ask {
             Some(message(
@@ -427,7 +508,7 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, trigger: Trigger) -
             &id,
             &run,
             "run_end",
-            json!({"runId":run,"trigger":label,"status":status,"startedAt":at,"finishedAt":done,"error":if failed{Some(&body)}else{None},"result":{"material":finding,"summary":body}}),
+            json!({"runId":run,"trigger":label,"status":status,"startedAt":at,"finishedAt":done,"error":if failed{Some(&body)}else{None},"result":{"material":material,"summary":body,"evidenceSufficient":material.is_some()}}),
         )?;
         if deep_due && current["enabled"] == true {
             tx.execute(

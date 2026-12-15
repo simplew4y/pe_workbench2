@@ -1,6 +1,9 @@
 //! Stable evidence identifiers, workbook addresses and financial dimensions.
 mod address;
 mod finance;
+mod origin;
+pub use origin::*;
+pub mod scenario;
 pub use address::*;
 pub use finance::*;
 pub use rust_decimal::Decimal;
@@ -21,13 +24,14 @@ pub enum SourceKind {
     WorkbookCell,
     CalcReceipt,
     PdfPage,
+    PdfTableCell,
     WebDocument,
     MarketQuote,
     SearchLead,
 }
 impl SourceKind {
     pub fn is_authoritative_fact(self) -> bool {
-        self != Self::SearchLead
+        matches!(self, Self::WorkbookCell | Self::PdfTableCell)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,20 +41,62 @@ pub struct TurnTiming {
     pub tool_ms: u64,
     pub l0_verify_ms: u64,
     pub audit_ms: u64,
+    #[serde(default)]
+    pub audit_format_ms: u64,
+    #[serde(default)]
+    pub repair_ms: u64,
+    #[serde(default)]
+    pub compression_ms: u64,
+    #[serde(default)]
+    pub primary_ms: u64,
+    #[serde(default)]
+    pub intent_ms: u64,
+    /// Logical rounds are charged once per request, before transport retries.
+    #[serde(default)]
+    pub audit_rounds: u32,
+    #[serde(default)]
+    pub revision_rounds: u32,
+    #[serde(default)]
+    pub audit_format_calls: u32,
     pub primary_calls: u32,
     pub tool_calls: u32,
+    #[serde(default)]
+    pub index_lookups: u32,
+    #[serde(default)]
+    pub index_hits: u32,
     pub intent_calls: u32,
     pub l0_verify_calls: u32,
     pub audit_calls: u32,
     #[serde(default)]
     pub compression_calls: u32,
     pub repair_calls: u32,
+    /// Retries are already included in each stage request count.
+    #[serde(default)]
+    pub transport_retries: u32,
     pub reconcile_calls: u32,
+    #[serde(default)]
+    pub reconcile_ms: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     #[serde(default)]
     pub stage_tokens: StageTokens,
+    /// Per physical model request. No generated text or reasoning is persisted here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generations: Vec<GenerationUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationUsage {
+    pub phase: String,
+    pub max_tokens: u64,
+    pub finish_reason: Option<String>,
+    pub received_done: bool,
+    pub output_tokens: Option<u64>,
+    /// Reported by the provider when available, never inferred from length.
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_chars: usize,
+    pub content_chars: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +112,8 @@ pub struct StageTokens {
     pub tool: TokenCount,
     pub l0_verify: TokenCount,
     pub audit: TokenCount,
+    #[serde(default)]
+    pub audit_format: TokenCount,
     pub repair: TokenCount,
     #[serde(default)]
     pub compression: TokenCount,

@@ -63,10 +63,11 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub model: String,
+    pub api_style: pe_agent::ApiStyle,
     pub endpoint: String,
     pub api_key: Option<String>,
-    pub async_chat_audit: bool,
     pub enable_web: bool,
+    pub public_dns_fallback: bool,
     pub scheduler_interval_ms: u64,
     pub asr_enabled: bool,
     pub asr_api_base: Option<String>,
@@ -81,9 +82,10 @@ impl Default for Config {
             data_dir: root.join("data_rs"),
             web_dir: root.join("web"),
             model: "deepseek-flash".into(),
+            api_style: pe_agent::ApiStyle::Auto,
             endpoint: "https://api.deepseek.com/chat/completions".into(),
             api_key: None,
-            async_chat_audit: true,
+            public_dns_fallback: true,
             enable_web: true,
             scheduler_interval_ms: 30000,
             asr_enabled: false,
@@ -109,9 +111,11 @@ impl Config {
             "DATA_DIR",
             "WEB_DIR",
             "MODEL",
+            "API_STYLE",
             "ENDPOINT",
             "ASYNC_CHAT_AUDIT",
             "ENABLE_WEB",
+            "PUBLIC_DNS_FALLBACK",
             "SCHEDULER_INTERVAL_MS",
             "ASR_ENABLED",
             "ASR_API_BASE",
@@ -134,9 +138,11 @@ impl Config {
                     "DATA_DIR",
                     "WEB_DIR",
                     "MODEL",
+                    "API_STYLE",
                     "ENDPOINT",
                     "ASYNC_CHAT_AUDIT",
                     "ENABLE_WEB",
+                    "PUBLIC_DNS_FALLBACK",
                     "SCHEDULER_INTERVAL_MS",
                     "ASR_ENABLED",
                     "ASR_API_BASE"
@@ -153,10 +159,11 @@ impl Config {
                 "DATA_DIR" => c.data_dir = s.into(),
                 "WEB_DIR" => c.web_dir = s.into(),
                 "MODEL" => c.model = s,
+                "API_STYLE" => c.api_style = s.parse()?,
                 "ENDPOINT" => c.endpoint = s,
                 "SCHEDULER_INTERVAL_MS" => c.scheduler_interval_ms = s.parse()?,
                 "ASR_API_BASE" => c.asr_api_base = Some(s),
-                "ASYNC_CHAT_AUDIT" | "ENABLE_WEB" | "ASR_ENABLED" => {
+                "ASYNC_CHAT_AUDIT" | "ENABLE_WEB" | "PUBLIC_DNS_FALLBACK" | "ASR_ENABLED" => {
                     let b = match s.as_str() {
                         "1" => true,
                         "0" => false,
@@ -164,11 +171,13 @@ impl Config {
                     };
                     if k == "ASR_ENABLED" {
                         c.asr_enabled = b;
+                    } else if k == "PUBLIC_DNS_FALLBACK" {
+                        c.public_dns_fallback = b
                     } else if k == "ENABLE_WEB" {
                         c.enable_web = b
-                    } else {
-                        c.async_chat_audit = b
                     }
+                    // Keep accepting the legacy flag in existing startup scripts.
+                    // Web requests always finish review inside the turn worker.
                 }
                 _ => unreachable!(),
             }
@@ -353,8 +362,13 @@ impl App {
         let post = m == Method::POST;
         let ok = |v| Ok(json_response(StatusCode::OK, v));
         match seg.as_slice() {
+            ["api", "scenarios"] if post => {
+                let result = pe_agent::calculate_scenario(payload(body).await?, true)
+                    .map_err(|e| bad(&format!("请核对测算输入 {e}")))?;
+                ok(result)
+            }
             ["api", "health"] if get => ok(
-                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.model,"model":self.config.model,"defaultThinkingLevel":"off","models":[{"id":self.config.model,"name":self.config.model,"thinkingLevels":["off","low","high"]}],"copilotkitEnabled":false,"asyncChatAudit":self.config.async_chat_audit}),
+                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.model,"model":self.config.model,"defaultThinkingLevel":chat::DEFAULT_THINKING_LEVEL,"models":[{"id":self.config.model,"name":self.config.model,"thinkingLevels":["off","low","high"]}],"copilotkitEnabled":false,"asyncChatAudit":false,"finalOnly":true}),
             ),
             ["api", "projects"] if get => ok(store::projects(self)?),
             ["api", "projects"] if post => ok(store::create(self, &payload(body).await?)?),
@@ -564,6 +578,19 @@ mod endpoint_auth_tests {
                 "{endpoint}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn public_dns_fallback_is_independent_of_the_web_switch() -> Result<()> {
+        let disabled = |k: &str| (k == "PE_PUBLIC_DNS_FALLBACK").then(|| "0".to_owned());
+        let c = Config::parse([], disabled)?;
+        assert!(c.enable_web && !c.public_dns_fallback);
+        assert!(
+            Config::parse(["--public-dns-fallback".into(), "1".into()], disabled)?
+                .public_dns_fallback
+        );
+        assert!(Config::parse(["--public-dns-fallback".into(), "other".into()], disabled).is_err());
         Ok(())
     }
 

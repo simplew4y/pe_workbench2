@@ -16,6 +16,7 @@ import { visibleAnswerText, linkDeclaredPages } from "./answer-presentation.js";
 import { linkCitations } from "./cell-citations.js";
 import { runtime } from "../runtime.js";
 import { getThreadScroll } from "./thread-scroll.js";
+import { hasReviewNotice, isLocallyRechecked, isRevisionChecked } from "./turn-delivery.js";
 
 const fileById = (id) => selectors.fileById(id);
 const latest = (file) => selectors.latest(file);
@@ -92,6 +93,8 @@ function mdToHtml(md = '') {
 }
 
 const TOOL_LABELS = {
+  scenario_calc: '情景测算', calc: '复算数值', fact_query: '定位原始数据', unit_convert: '换算单位',
+  model_whatif: '模型假设测算', materials: '查看附件', history_search: '检索对话',
   read: '读取文件',
   write: '写入文件',
   edit: '修改文件',
@@ -100,6 +103,7 @@ const TOOL_LABELS = {
   text_read: '读取文本',
   deepseek_fetch: '读取网页',
   deepseek_search: '搜索网络',
+  filing_search: '查询公告目录',
   report_save: '暂存报告',
   find: '查找文件',
   ls: '查看目录',
@@ -113,6 +117,7 @@ const TOOL_LABELS = {
 };
 
 const RUNNING_LABELS = {
+  scenario_calc:'正在本地复算', pdf_read:'正在查阅原页', calc:'正在复算数值',
   read: '正在读取文件',
   write: '正在撰写报告',
   edit: '正在修改报告',
@@ -124,6 +129,7 @@ const RUNNING_LABELS = {
   validate_state: '正在校验状态',
   westock_query: '正在查询行情',
   anysearch_search: '正在搜索网络',
+  filing_search: '正在查询公告目录',
   web_fetch: '正在读取网页',
   bash: '正在执行命令',
 };
@@ -137,13 +143,12 @@ function toolRunningLabel(name) {
 }
 
 function liveStatusText() {
-  if(state.live.verifying)return '正在核验数据与出处…';
-  if(state.live.draftText)return '草稿预览 · 尚待核验';
+  if (state.live.retrying) return `模型连接中断，正在第 ${state.live.retrying} 次自动重试…`;
+  if (state.live.verifying) return '正在核对数据与出处…';
   const tools = state.live.tools || [];
-  const running = tools.filter(tool => tool.status === 'running');
-  if (running.length) return toolRunningLabel(running[running.length - 1].name);
-  if (tools.length) return state.live.text ? '正在整理结论' : '正在核对资料';
-  return state.live.text ? '正在输出回答' : '正在生成回答';
+  const running = tools.findLast(tool => tool.status === 'running');
+  if (running) return toolRunningLabel(running.name);
+  return tools.length ? '正在整理分析结果…' : '正在分析…';
 }
 
 const mdCache = new Map();
@@ -280,38 +285,44 @@ async function hydrateReports(root = threadEl) {
   }
 }
 
-const auditLabels = { async_pending:'核验中', reviewed:'已核验', needs_review:'待复核', unavailable:'审校不可用' };
-function verificationBadge(m) {
-  const label = auditLabels[m.verificationStatus];
-  return label ? `<span class="verify-badge verify-${esc(m.verificationStatus)}" role="status">${label}</span>` : '';
-}
-function verificationTrace(m, tools) {
-  const list = xs => (xs || []).map(x => `<li>${esc(x.correction || x.reason || String(x))}</li>`).join('');
-  const t = m.timing || {};
-  const time = n => Number.isFinite(n) ? n + ' ms' : '—';
-  const l0 = m.l0;
-  const notes = l0 ? [...(l0.blocking || []), ...(l0.warnings || [])] : [];
-  const verdicts = {Approved:'通过',Rejected:'退回',Unavailable:'不可用'};
-  return `<details class="verification-trace"><summary>核验与轨迹</summary>
-    <p>本地规则核验 · ${l0 ? ((l0.blocking || []).length + ' 项硬错，' + (l0.warnings || []).length + ' 项提示') : '暂无记录'}${l0?.overLimitBy ? ' · 超出 ' + esc(l0.overLimitBy) + ' 字' : ''}</p>
-    ${notes.length ? '<ul>' + list(notes) + '</ul>' : ''}
-    <p>独立审校 · ${(m.audit || []).map(s=>verdicts[s] || '待确认').join(' → ') || (m.verificationStatus==='async_pending' ? '进行中' : '本地规则完成')}</p>
-    ${m.verificationIssues?.length ? '<ul>' + list(m.verificationIssues) + '</ul>' : ''}
-    <p>首字 ${time(t.ttftMs)} · 总耗时 ${time(t.totalMs)} · 模型调用 ${t.llmCalls ?? '—'} 次${Number.isFinite(t.pendingDeliveryMs) ? ' · 正文交付 '+time(t.pendingDeliveryMs) : ''}</p>
-    ${tools || '<p>工具调用 0 次</p>'}</details>`;
-}
 function sourceChip(c, label) {
   if(c.kind==='url') {
     try { const url = new URL(c.url); if(['https:','http:'].includes(url.protocol)) return `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(label || url.hostname)}</a>`; } catch {}
     return '';
   }
-  if(!c.materialId || !['page','cell'].includes(c.kind)) return '';
+  if(!c.materialId || !['page','cell','text'].includes(c.kind)) return '';
+  if(c.kind==='text' && !c.version) return '';
   return `<button type="button" data-cell-cite data-material-id="${esc(c.materialId)}" data-version="${esc(c.version ?? '')}" data-locator="${esc(c.locator)}">${esc(label || c.filename+' · '+c.locator)}</button>`;
 }
 function referenceBar(citations) {
-  const chips=citations.map((c,i)=>sourceChip(c, '['+(i+1)+'] '+(c.kind==='url' ? c.url.split('/')[2] : c.filename+' · '+c.locator))).join('');
+  const chips=citations.map((c,i)=>sourceChip(c, '['+(i+1)+'] '+(c.kind==='url' ? c.url.split('/')[2]+(c.page ? ' · p.'+c.page : '') : c.filename+' · '+c.locator))).join('');
   return chips ? '<nav class="answer-sources" aria-label="答文来源">'+chips+'</nav>' : '';
 }
+function researchTrail(m) {
+  const records = (m.scenarios || []).map((s,i)=>{
+    const name = {dcf:'现金流折现',margin:'量价与毛利',capacity:'产能与良率',portfolio:'组合风险'}[s.inputs?.kind];
+    if (!name) return '';
+    return `<button type="button" data-scenario-turn="${esc(m.turnId)}" data-scenario-index="${i}" aria-haspopup="dialog">${esc(name)} · 查看假设与公式 ↗</button>`;
+  }).join('');
+  const panels = records ? '<div class="answer-models"><span>本地复算 · 请核对输入</span>'+records+'</div>' : '';
+  const leads = (m.unreadFilings || []).map(l=>{
+    try {
+      const u = new URL(l.url);
+      if (u.protocol !== 'https:' || u.username || u.password || u.port) return '';
+      const link = sourceChip(l, [l.issuer, l.year, u.hostname].join(' · ')+' ↗');
+      return link ? '<li>'+link+'</li>' : '';
+    } catch { return ''; }
+  }).join('');
+  const pending = leads ? '<details class="research-sources filing-leads"><summary>待核对的年报链接</summary><p>系统未读到以下网址的原文。这些搜索线索未计入引用，请打开后核对公司、年份与报告类型。</p><ul>'+leads+'</ul></details>' : '';
+  const notes = m.readingNotes || [];
+  if (!notes.length) return panels+pending;
+  const list = notes.map(n=>{
+    const title = [n.filename,n.version?'v'+n.version:'',n.locator].filter(Boolean).join(' · ');
+    return '<li>'+(sourceChip(n,title) || '<b>'+esc(title)+'</b>')+'<span>'+esc(n.excerpt)+'</span></li>';
+  }).join('');
+  return panels+pending+'<details class="research-sources"><summary>本轮查阅 · '+notes.length+' 条原文节选</summary><p>以下为本轮读取的部分原文，可打开原件核对。</p><ul>'+list+'</ul></details>';
+}
+
 function inlineReferences(html, citations) {
   const box=document.createElement('div');box.innerHTML=html;
   for(const b of box.querySelectorAll('[data-cell-cite]')){
@@ -319,68 +330,148 @@ function inlineReferences(html, citations) {
     if(i>=0)b.textContent='['+(i+1)+']';
   }
   for(const a of box.querySelectorAll('a[href]')){
-    const i=citations.findIndex(c=>c.kind==='url' && c.url===a.getAttribute('href'));
+    const i=citations.findIndex(c=>c.kind==='url' && (c.sourceUrl || c.url)===a.getAttribute('href'));
     if(i>=0){a.target='_blank';a.rel='noopener noreferrer';const mark=document.createElement('sup');mark.textContent='['+(i+1)+']';a.append(mark);}
   }
   const walker=document.createTreeWalker(box,NodeFilter.SHOW_TEXT);const nodes=[];
   while(walker.nextNode())nodes.push(walker.currentNode);
   for(const node of nodes){
     if(node.parentElement?.closest('a,button,code,pre'))continue;
-    const matches=[...node.data.matchAll(/(?:物理页\s*|页\s*|第\s*)(\d+)(?:\s*页)?/g)];if(!matches.length)continue;
+    const matches=[...node.data.matchAll(/(?:物理页\s*|(?<![a-z0-9])p\.\s*)(\d+)(?:\s*页)?|第\s*(\d+)\s*页/gi)];if(!matches.length)continue;
     let end=0;const frag=document.createDocumentFragment();
-    for(const match of matches){const found=citations.filter(c=>c.kind==='page' && c.page===Number(match[1]));if(found.length!==1)continue;
+    for(const match of matches){const found=citations.filter(c=>c.kind==='page' && c.page===Number(match[1] || match[2]));if(found.length!==1)continue;
       const c=found[0];frag.append(node.data.slice(end,match.index),match[0]);
       const tmp=document.createElement('template');tmp.innerHTML=sourceChip(c,'['+(citations.indexOf(c)+1)+']');const sup=document.createElement('sup');sup.append(tmp.content);frag.append(sup);end=match.index+match[0].length;}
     if(end){frag.append(node.data.slice(end));node.replaceWith(frag);}
   }return box.innerHTML;
 }
+function reviewNoticeHTML({ title, items }) {
+  const list = items.map(({quotes, detail, explanation}) => {
+    const quote = quotes[0];
+    const subject = quote && !detail.includes(quote) ? `<b>“${esc(quote)}”</b> ` : '';
+    const more = explanation ? `<details><summary>查看核对依据</summary>${esc(explanation)}</details>` : '';
+    return `<li>${subject}${esc(detail)}${more}</li>`;
+  }).join('');
+  return `<aside class="answer-caution" role="note">
+    <strong>${icon('info', 15)}${esc(title)}</strong><ul>${list}</ul></aside>`;
+}
+
+function qualifiedBody(html, items, citations) {
+  // Keep only links independently verified against an original document.
+  const verified = new Set(citations.filter(c=>c.kind==='url').map(c=>c.sourceUrl || c.url));
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const root = template.content;
+  for (const link of root.querySelectorAll('a')) {
+    if (!verified.has(link.getAttribute('href'))) link.replaceWith(...link.childNodes);
+  }
+  for (const img of root.querySelectorAll('img')) img.replaceWith(img.alt);
+  // CommonMark can leave emphasis markers around a Chinese label when
+  // punctuation is immediately followed by prose. Leave code blocks alone.
+  for (const p of root.querySelectorAll('p,li')) {
+    const first = p.firstChild;
+    if (first?.nodeType !== Node.TEXT_NODE) continue;
+    const label = first.data.match(/^\*\*([^*\n]+[：:])\*\*(?=\S)/u);
+    if (!label) continue;
+    const strong = document.createElement('strong');
+    strong.textContent = label[1];
+    first.replaceWith(strong, first.data.slice(label[0].length));
+  }
+  const text = root.textContent;
+  for (const quote of new Set(items.flatMap(item => item.quotes))) {
+    if (!quote) continue;
+    const start = text.indexOf(quote);
+    const end = start + quote.length;
+    // Keep ambiguous quotes in the notice. Never pick an arbitrary occurrence
+    // or a few digits inside a different number.
+    if (start < 0 || start !== text.lastIndexOf(quote)) continue;
+    if ((/\d/.test(text[start-1]) && /^\d/.test(quote)) || (/\d/.test(text[end]) && /\d$/.test(quote))) continue;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let pos = 0;
+    const parts = [];
+    while (pos < end && walker.nextNode()) {
+      const node = walker.currentNode;
+      const next = pos + node.length;
+      if (next > start && !node.parentElement?.closest('mark')) {
+        parts.push([node, Math.max(start - pos, 0), Math.min(end, next) - pos]);
+      }
+      pos = next;
+    }
+    for (const [node, from, to] of parts) {
+      const mark = document.createElement('mark');
+      mark.className = 'answer-disputed';
+      mark.textContent = node.data.slice(from, to);
+      node.replaceWith(node.data.slice(0,from), mark, node.data.slice(to));
+    }
+  }
+  return template.innerHTML;
+}
+
 function messageHTML(m, { openGroups } = {}) {
   const highlightBudget = { remaining: 4 };
   const isUser = m.role === 'user';
   const delivered = !isUser && Boolean(m.turnId);
-  const cancelled = !isUser && m.status === 'cancelled';
+  if (delivered && (m.status === 'pending' || m.verificationStatus === 'async_pending')) return '';
+  const complete = m.status === 'completed' && (!m.verificationStatus || m.verificationStatus === 'reviewed');
+  const local = delivered && isLocallyRechecked(m);
+  const targeted = delivered && isRevisionChecked(m);
+  const warned = delivered && hasReviewNotice(m);
+  const qualified = local || targeted || warned;
+  const unreadable = delivered && m.readingGaps?.length &&
+    !m.reviewNotice?.items?.some(item => item.detail?.includes('未能提取文字'))
+    ? '<p class="answer-note" role="note">'+esc(m.readingGaps.join('、'))+'未能提取文字，无法据此判断是否披露。</p>' : '';
+  if (delivered && !complete && !qualified) {
+    const reason = m.status === 'cancelled' ? '已停止分析。'
+      : (!m.text && m.reason ? m.reason : '本次分析未完成，请重试。');
+    return `<article class="msg assistant"><span class="msg-avatar">${icon('spark', 15)}</span>
+      <div><div class="msg-head"><span class="msg-name">Workbench</span></div>
+      <p class="answer-note" role="status">${esc(reason)}</p>
+      ${unreadable}${!m.text ? researchTrail({readingNotes:m.readingNotes}) : ''}</div></article>`;
+  }
   const question = delivered && state.messages?.findLast(q => q.role === 'user' && q.turnId === m.turnId)?.text;
-  let answerText = visibleAnswerText(m, question);
-  if (delivered && m.citations?.some(c=>c.role==='pdf_number')) {
+  let answerText = qualified ? m.text : visibleAnswerText(m, question);
+  if (delivered && complete && m.citations?.some(c=>c.role==='pdf_number')) {
     answerText = deliverPdfCalculationLinks(answerText,mentionedPdfCalculations(answerText,m.citations),state.project?.id);
   }
   let body = isUser
     ? esc(m.text).split(/\n{2,}/).map(p => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('')
     : renderMarkdownHTML(answerText, '', highlightBudget);
-  const citations = m.citations ?? (m.tools || []).flatMap(tool => Array.isArray(tool.citations) ? tool.citations : []);
-  if (!isUser && (m.status === 'partial' || m.status === 'completed')) body = linkDeclaredPages(body);
+  const citations = m.citations ?? (qualified ? [] : (m.tools || []).flatMap(tool => Array.isArray(tool.citations) ? tool.citations : []));
+  if (qualified) body = qualifiedBody(body, warned ? m.reviewNotice.items : [], citations);
+  if (!isUser && complete) body = linkDeclaredPages(body);
   // The vm-based renderer test intentionally omits the module binding.
   if (typeof linkCitations === 'function' && citations.length && (delivered || !m.failure)) body = linkCitations(body, citations, { compact: !isUser });
-  if (!isUser && m.status && m.status !== 'completed') {
-    if(m.status==='partial') {
-      if (!answerText.trim()) body += '<p class="answer-note" role="status">本次分析尚未形成可交付答复。</p>';
-    } else {
-      const label = { failed: '回答失败', cancelled: '已取消', pending: '正在处理' }[m.status];
-      if (label) body += `<p class="msg-failure" role="status">${label}${m.reason ? ' · ' + esc(m.reason) : ''}</p>`;
-    }
-  } else if (!isUser && m.failure?.detail) body = `<p class="msg-failure">${esc(m.failure.detail)}</p>`;
-  const showFramework = !isUser && !cancelled && (!delivered || m.status === 'completed' || m.status === 'partial');
+  if (!isUser && m.failure?.detail) body = `<p class="msg-failure">${esc(m.failure.detail)}</p>`;
+  const showFramework = !isUser && (!delivered || complete);
   const framework = showFramework ? renderFrameworkPresentation(m.analysisState, {
     highlightBudget, turnStartedAt: m.turnStartedAt, asOf: m.finishedAt,
     pendingMerge: delivered ? m.analysisStatePendingMerge === true
       : typeof state !== 'undefined' && (state.pendingMerges || []).some(item => item.path === m.analysisStatePath),
   }) : '';
   const groupKey = processGroupKey(m);
-  const group = isUser ? '' : toolGroupHTML(m.tools || [], { processText: m.processText || '',
-    open: Boolean(m.verificationStatus) || openGroups?.has(groupKey), duration: turnDuration(m), highlightBudget, settled: delivered && m.status==='partial',
-    incomplete: Boolean(m.failure || cancelled || (delivered && m.status !== 'completed')) });
-  const badge = isUser ? '' : verificationBadge(m);
-  const sources = !isUser && m.l0 ? referenceBar(citations) : '';
+  const group = isUser || delivered ? '' : toolGroupHTML(m.tools || [], {
+    processText:m.processText || '', open:openGroups?.has(groupKey), duration:turnDuration(m), highlightBudget,
+    incomplete:Boolean(m.failure),
+  });
+  const listed = delivered && m.listedLinks?.length
+    ? '<p class="answer-note listed-links" role="note">原件列有以下链接，未读取目标网页。'+m.listedLinks.map(url=>sourceChip({kind:'url',url})).join('、')+'</p>' : '';
+  const sources = delivered ? referenceBar(citations) : '';
   if (sources) body = inlineReferences(body,citations);
-  const reports = isUser ? '' : reportPathsFor(m).map(path => reportCardHTML(path, highlightBudget)).join('');
-  return `<article class="msg ${isUser ? 'user' : 'assistant'}"${group && groupKey ? ` data-process-key="${esc(groupKey)}"` : ''}>
+  const reports = isUser || qualified ? '' : reportPathsFor(m).map(path => reportCardHTML(path, highlightBudget)).join('');
+  const turnAttr = delivered ? ' data-answer-turn="' + esc(m.turnId) + '" tabindex="-1"' : '';
+  return `<article${turnAttr} class="msg ${isUser ? 'user' : 'assistant'}"${group && groupKey ? ` data-process-key="${esc(groupKey)}"` : ''}>
       <span class="msg-avatar">${isUser ? '林' : icon('spark', 15)}</span>
       <div>
-        <div class="msg-head"><span class="msg-name">${isUser ? '林默' : 'Workbench'}</span><span class="msg-time">${m.previewRevised ? '已按核验结果更新 · ' : ''}${esc(m.time || '')}</span>${badge}</div>
-        ${badge ? '' : group}
+        <div class="msg-head"><span class="msg-name">${isUser ? '林默' : 'Workbench'}</span><span class="msg-time">${esc(m.time || '')}</span></div>
+        ${group}
+        ${local ? '<small class="answer-local" role="note" title="只做了本地核对，未对改后正文再次独立审校。">'+esc(m.reason)+'</small>' : ''}
+        ${targeted ? '<small class="answer-local" role="note" title="AI 只复核了原审校意见，未重新审校整篇回答。">'+esc(m.reason)+'</small>' : ''}
+        ${warned ? reviewNoticeHTML(m.reviewNotice) : ''}
         <div class="msg-body${isUser ? '' : ' md-preview'}">${body}</div>
+        ${unreadable}
+        ${listed}
         ${sources}
-        ${badge ? verificationTrace(m, group) : ''}
+        ${delivered ? researchTrail(qualified ? {readingNotes:m.readingNotes} : m) : ''}
         ${framework}
         ${reports}
       </div>
@@ -402,48 +493,6 @@ function processGroupKey(message) {
   return id ? 'call:' + id : '';
 }
 
-// Keep matching nodes (including text nodes) alive while Markdown grows.
-// Only structural changes, such as a paragraph becoming a list, replace nodes.
-function patchLiveChildren(parent, next) {
-  const wanted = Array.from(next.childNodes);
-  for (let i = 0; i < wanted.length; i += 1) {
-    const source = wanted[i];
-    const current = parent.childNodes[i];
-    if (!current) {
-      parent.appendChild(source.cloneNode(true));
-    } else if (current.nodeType !== source.nodeType || current.nodeName !== source.nodeName) {
-      current.replaceWith(source.cloneNode(true));
-    } else if (current.nodeType === Node.ELEMENT_NODE) {
-      for (const attr of Array.from(current.attributes)) {
-        if (!source.hasAttribute(attr.name)) current.removeAttribute(attr.name);
-      }
-      for (const attr of Array.from(source.attributes)) {
-        if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
-      }
-      patchLiveChildren(current, source);
-    } else if (current.nodeValue !== source.nodeValue) {
-      current.nodeValue = source.nodeValue;
-    }
-  }
-  while (parent.childNodes.length > wanted.length) parent.lastChild.remove();
-}
-
-// Keep the displayed body attached while the settled card gains its timestamp,
-// duration, citations and tools. Snapshots can add a sibling ahead of the body.
-function settlePreview(article, next, revised = false) {
-  const body = article.querySelector('.msg-body');
-  const nextBody = next.querySelector('.msg-body');
-  if (revised) body.replaceChildren(...nextBody.childNodes);
-  else patchLiveChildren(body, nextBody);
-  body.removeAttribute('id');
-  while (body.previousSibling) body.previousSibling.remove();
-  while (body.nextSibling) body.nextSibling.remove();
-  while (nextBody.previousSibling) body.parentNode.insertBefore(nextBody.parentNode.firstChild, body);
-  while (nextBody.nextSibling) body.parentNode.appendChild(nextBody.nextSibling);
-  article.removeAttribute('id');
-  delete article.dataset.preview;
-}
-
 let renderScheduled = false;
 let scheduledScroll = false;
 let liveArticle = null;
@@ -462,91 +511,21 @@ function scheduleThread(scroll = 'follow') {
   });
 }
 
-function citationsFromTools(tools = []) {
-  return tools.flatMap(tool => Array.isArray(tool.citations) ? tool.citations : []);
-}
-
 function liveMessageHTML() {
-  const live = state.live;
-  const hasContent = Boolean(live.draftText || live.text || live.tools.length);
-  const groupKey = processGroupKey(live);
-  const status = esc(liveStatusText());
-  const citations = citationsFromTools(live.tools);
-  const shownLive = live.draftText || live.text || '';
-  const liveBody = shownLive ? renderMarkdownHTML(shownLive, '') : '';
-  const inlineStatus = live.tools.length && !live.verifying && !live.draftText
-    ? ''
-    : `<div class="live-status" id="liveStatusHost"><span class="live-dot"></span><span id="liveStatus" aria-live="polite">${status}</span>${hasContent ? '' : '<span class="typing"><i></i><i></i><i></i></span>'}</div>`;
-  return `<article class="msg assistant" id="liveMsg" data-preview="${Boolean(live.draftText)}" data-process-key="${esc(groupKey)}">
-      <span class="msg-avatar">${icon('spark', 15)}</span>
-      <div>
-        <div class="msg-head"><span class="msg-name">Workbench</span><span class="msg-time">正在输出</span></div>
-        <div class="msg-body md-preview" id="liveBody">${shownLive ? (!live.draftText && citations.length ? linkCitations(liveBody, citations, { compact: true }) : liveBody) : ''}</div>
-        ${inlineStatus}
-        <div id="liveTools">${live.tools.length ? toolGroupHTML(live.tools, { live: true }) : ''}</div>
-      </div>
-    </article>`;
+  return `<article class="msg assistant" id="liveMsg" data-process-key="${esc(processGroupKey(state.live))}">
+    <span class="msg-avatar">${icon('spark', 15)}</span>
+    <div><div class="msg-head"><span class="msg-name">Workbench</span></div>
+      <div class="live-status"><span class="live-dot"></span><span id="liveStatus" role="status">${esc(liveStatusText())}</span></div>
+    </div>
+  </article>`;
 }
 
 function updateLiveMessage() {
   if (!liveArticle) return;
-  const live = state.live;
-  liveArticle.dataset.processKey = processGroupKey(live);
-  liveArticle.dataset.preview = String(Boolean(live.draftText));
-  const hasContent = Boolean(live.draftText || live.text || live.tools.length);
-
-  const body = liveArticle.querySelector('#liveBody');
-  if (body) {
-    const shownLive = live.draftText || live.text || '';
-    if (shownLive) {
-      const markdown = renderMarkdownHTML(shownLive, '');
-      const citations = citationsFromTools(live.tools);
-      const html = !live.draftText && citations.length ? linkCitations(markdown, citations, { compact: true }) : markdown;
-      if (body.innerHTML !== html) {
-        const template = document.createElement('template');
-        template.innerHTML = html;
-        patchLiveChildren(body, template.content);
-      }
-    } else {
-      if (body.innerHTML) body.innerHTML = '';
-    }
-  }
-
-  let statusHost = liveArticle.querySelector('#liveStatusHost');
-  if (live.tools.length && !live.verifying && !live.draftText) {
-    statusHost?.remove();
-  } else {
-    if (!statusHost) {
-      statusHost = document.createElement('div');
-      statusHost.className = 'live-status';
-      statusHost.id = 'liveStatusHost';
-      statusHost.innerHTML = '<span class="live-dot"></span><span id="liveStatus" aria-live="polite"></span>';
-      const toolsHost = liveArticle.querySelector('#liveTools');
-      if (toolsHost) toolsHost.before(statusHost);
-    }
-    const statusEl = statusHost.querySelector('#liveStatus');
-    const text = liveStatusText();
-    if (statusEl && statusEl.textContent !== text) statusEl.textContent = text;
-    const typing = statusHost.querySelector('.typing');
-    if (hasContent && typing) typing.remove();
-    if (!hasContent && !typing) statusHost.insertAdjacentHTML('beforeend', '<span class="typing"><i></i><i></i><i></i></span>');
-  }
-
-  const toolsHost = liveArticle.querySelector('#liveTools');
-  if (toolsHost) {
-    const signature = live.tools.map(tool => `${tool.id}:${tool.status}:${String(tool.output || '').length}`).join('|');
-    if (toolsHost.dataset.signature !== signature) {
-      const wasOpen = Boolean(toolsHost.querySelector('details')?.open);
-      const template = document.createElement('template');
-      template.innerHTML = toolGroupHTML(live.tools, { live: true, open: wasOpen });
-      patchLiveChildren(toolsHost, template.content);
-      toolsHost.dataset.signature = signature;
-    } else {
-      const label = toolsHost.querySelector('#liveStatus');
-      const text = liveStatusText();
-      if (label && label.textContent !== text) label.textContent = text;
-    }
-  }
+  liveArticle.dataset.processKey = processGroupKey(state.live);
+  const label = liveArticle.querySelector('#liveStatus');
+  const text = liveStatusText();
+  if (label && label.textContent !== text) label.textContent = text;
 }
 
 function pendingMergesBadgeHTML() {
@@ -569,6 +548,7 @@ function renderThread(scroll = false) {
   threadScroll ||= getThreadScroll(threadEl);
   const restoreScroll = threadScroll.capture(scroll);
   const messages = state.messages;
+  if (state.panelTab === 'research') renderPanel();
   const showLive = state.streaming || retainedLive === state.live;
   if (!messages.length && !showLive) {
     const shelf = pendingMergesBadgeHTML() + approvalsShelfHTML();
@@ -592,12 +572,10 @@ function renderThread(scroll = false) {
       const previous = threadEl.querySelector('#liveMsg');
       const key = processGroupKey(state.live);
       if (sameSession && key && previous?.dataset.processKey === key) {
-        // A snapshot refreshes history too. Keep the live disclosure and its
-        // focused summary attached while replacing the preceding history.
+        // Keep the status region attached across snapshot refreshes.
         while (previous.previousSibling) previous.previousSibling.remove();
         previous.insertAdjacentHTML('beforebegin', history);
         liveArticle = previous;
-        delete liveArticle.querySelector('#liveTools').dataset.signature;
         updateLiveMessage();
       } else {
         threadEl.innerHTML = `<div class="thread-inner">${history}${liveMessageHTML()}</div>`;
@@ -613,30 +591,9 @@ function renderThread(scroll = false) {
     return;
   }
   const openGroups = currentOpenGroups();
-  const final = messages.at(-1), previous = threadEl.querySelector('#liveMsg');
-  if (previous?.dataset.preview === 'true' && final?.role === 'assistant' && final.turnId && previous.dataset.processKey === processGroupKey(final)) {
-    const template = document.createElement('template');
-    template.innerHTML = messageHTML(final, { openGroups });
-    settlePreview(previous, template.content.firstElementChild, final.previewRevised);
-    previous.dataset.previewTurn = final.turnId;
-    liveArticle = null;
-    renderTraceHitl();
-    void hydrateReports(threadEl);
-    restoreScroll();
-    return;
-  }
   const history = messages.map(message => messageHTML(message, { openGroups })).join('');
   const html = `<div class="thread-inner">${pendingMergesBadgeHTML()}${approvalsShelfHTML()}${history}</div>`;
-  const last = threadEl.querySelector('.thread-inner > article:last-child');
-  if (last?.dataset.previewTurn && last.dataset.previewTurn === final?.turnId) {
-    const template = document.createElement('template');
-    template.innerHTML = html;
-    const inner = template.content.firstElementChild, next = inner.lastElementChild;
-    settlePreview(last, next);
-    next.remove();
-    while (last.previousSibling) last.previousSibling.remove();
-    last.before(...inner.childNodes);
-  } else threadEl.innerHTML = html;
+  threadEl.innerHTML = html;
   liveArticle = null;
   renderTraceHitl();
   void hydrateReports(threadEl);

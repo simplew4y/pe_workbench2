@@ -19,6 +19,7 @@ fn m31_a_recognizes_fenced_malformed_and_reordered_verdicts() {
     for body in [
         r#"{"pass":true,"issues":[]}"#,
         r#"{ "issues": ["unfinished""#,
+        r#"{"views":[{"id":0,"change":"提出","quote":"原句"}]}"#,
         r#"{"x":1,"issues":[]}"#,
         "\x60\x60\x60JSON\r\n { \"pass\":true } \n\x60\x60\x60",
     ] {
@@ -28,6 +29,7 @@ fn m31_a_recognizes_fenced_malformed_and_reordered_verdicts() {
     for body in [
         "完整正文。",
         r#"{"结论":"待核"}"#,
+        r#"{"views":5231,"visitors":813}"#,
         "“pass” 是本题问到的字段。",
     ] {
         assert!(!looks_like_audit_json(body));
@@ -40,6 +42,8 @@ fn m31_d_tax_cash_timing_and_reported_balances() {
     for s in [
         "已核实：经营现金流从 6 升至 7、自由现金流 2。",
         "OCF 6→7。",
+        "税务可扣使现金税少4×25%=1，现金影响为税盾+1。",
+        "可扣除使当期现金税支出减少1。",
         "FCF 1->2。",
         "调整后经营现金流抬升至7。",
         "已核实：FCF 2。",
@@ -48,11 +52,17 @@ fn m31_d_tax_cash_timing_and_reported_balances() {
         "减值非现金，间接法加回4；可扣除致当期少缴税1。OCF=6+4−3=7。",
         "税前可扣除，经营现金流因此增加1，应收账龄待核实。",
     ] {
-        assert!(hits(&verify(q, s), Code::TaxCashTiming), "{s}");
+        let report = verify(q, s);
+        assert!(
+            !hits(&report, Code::TaxCashTiming) && !report.can_skip_llm_audit,
+            "{s}"
+        );
     }
     for s in [
         "若当期实际少缴现金税，经营现金流可从 6 升至 7，但实际缴税时点仍待核实。",
         "不能断言 OCF 6→7。",
+        "若当期实际少付税款，现金影响为税盾+1。",
+        "减值可扣，潜在税盾为1，实缴时点待核。",
         "若当期实际少缴税款，OCF 6→7。",
         "OCF 6→7，实际缴税时点仍待核实。",
         "根据当期完税凭证确认，经营现金流增加1。",
@@ -82,19 +92,40 @@ fn m31_d_remaining_receivables_and_inventory_use_original_premises() {
         prior_answers: vec!["其余存货13。".into()],
         ..Default::default()
     };
-    for (answer, bad) in [
-        ("剩余25应收，库存情况待核。", true),
+    for (answer, disputed) in [
+        ("剩余25应收，库存情况待核。", false),
         ("剩余应收5，其余存货15。", true),
         ("其余应收25，存货剩余15。", false),
+        (
+            "剩余应收25及增量5的账龄与回款（15/40=37.5%已到账）；待核存货25−10=15。",
+            false,
+        ),
+        ("剩余应收5（15+10=25），待核存货25−10=15。", true),
+        ("应收待核40-15=25，剩余存货25−10=12。", true),
         ("应收待核余额25，存货待核余额15。", false),
         ("|项目|待核余额|\n|---|---:|\n|应收|25|\n|存货|15|", false),
     ] {
         r.draft = answer.into();
-        assert_eq!(
-            hits(&verify_draft(&r), Code::AccountingError),
-            bad,
-            "{answer}"
-        );
+        let result = verify_draft(&r);
+        assert!(!hits(&result, Code::AccountingError));
+        if disputed {
+            // A recovered lot and the outstanding balance may refer to
+            // different dates. Send the original premises for interpretation.
+            assert!(!result.can_skip_llm_audit);
+            let packet = serde_json::json!(pe_verify::review_packet::audit_packet(
+                &r,
+                None,
+                &result.warnings
+            ));
+            assert_eq!(
+                packet["prior_questions"],
+                serde_json::json!(r.prior_questions)
+            );
+            assert_eq!(packet["draft"], answer);
+        }
+        if answer.contains("25−10=12") {
+            assert!(hits(&result, Code::ArithmeticMismatch));
+        }
     }
     r.prior_questions[0] = "应收20→54，存货15→30。".into();
     r.draft = "剩余39应收及其余存货20。".into();
@@ -107,10 +138,14 @@ fn m31_e_process_notes_and_tool_names_require_an_explicit_question() {
         "**核验结论：**台账有 53 条 calc 记录。",
         "读数来自 \x60pdf_read\x60。",
         "调用 workbook_trace。",
+        "证据：scenario_calc。",
+        "计算记录为 read-1841021136407931000-5086-91。",
         "本轮为聊天回答，未生成文档。",
         "本轮未生成文档。",
         "核查结论：数据齐全。",
         "自查覆盖情况如下。",
+        "价格仍需查验。\n\n**改写：**对照竞品调价日期。",
+        "审校稿：成本仍有压力。",
         "台账中有 3 条。",
         "spreadsheet_range 已返回。",
         "依赖 UNIT_CONVERT。",
@@ -128,6 +163,8 @@ fn m31_e_process_notes_and_tool_names_require_an_explicit_question() {
         ),
         ("解释 pdf_read 的用途", "pdf_read 支持逐页读取。"),
         ("按核验结论作标题", "核验结论：应收账龄待查。"),
+        ("请改写这段话", "改写：产品降价仍在持续。"),
+        ("对比披露", "公告修订稿：取消原有折扣。"),
         ("讨论产品", "示例函数 my_pdf_reader 涉及 PDF。"),
         (
             "Why did costs rise?",
@@ -187,5 +224,30 @@ fn m31_d_declared_historical_cash_and_unrelated_conditions() {
         assert!(!hits(&verify(q, s), Code::TaxCashTiming), "{s}");
     }
     let s = "应收账龄待核实，但已核实：经营现金流从6升至7。";
-    assert!(hits(&verify(q, s), Code::TaxCashTiming));
+    let report = verify(q, s);
+    assert!(!hits(&report, Code::TaxCashTiming) && !report.can_skip_llm_audit);
+}
+
+#[test]
+fn bookings_growth_and_recognized_revenue_need_a_bridge() {
+    let q = "新增客户数和平均合同额的变化可以解释总收入增速吗？";
+    for (s, bad) in [
+        (
+            "客户数×1.60与合同额×0.80相乘=1.28，收入应为+28.00%，与30%差2.00个百分点。",
+            true,
+        ),
+        ("新客签约额增加16%，总收入应增长16%。", true),
+        ("可比口径新客签约额增16%，不能认定总收入应增长16%。", false),
+        ("若过去只做新客户，合同额全部确认，收入应增长16%。", false),
+        (
+            "新客签约额增长16%，总收入增长18%，分母和确认期不同，不能直接相减。",
+            false,
+        ),
+    ] {
+        let report = verify(q, s);
+        assert!(!hits(&report, Code::BookingsRecognition), "{s}");
+        if bad {
+            assert!(!report.can_skip_llm_audit, "{s}");
+        }
+    }
 }

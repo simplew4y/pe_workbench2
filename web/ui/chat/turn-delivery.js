@@ -1,5 +1,5 @@
 /** Reconcile the persisted user turn on both chat transports. */
-const terminal = new Set(['completed', 'partial', 'failed', 'cancelled']);
+const terminal = new Set(['completed', 'locally_rechecked', 'revision_checked', 'partial', 'failed', 'cancelled']);
 
 export function wasDelivered(messages, turnId) {
   return Boolean(turnId && messages.some(message =>
@@ -21,29 +21,49 @@ export function startTurn(state, { turnId, question, startedAt }) {
   return true;
 }
 
-export function applyTurnPreview(state,event) {
-  const live=state.live;
-  if(!state.streaming || !event.turnId || live.turnId!==event.turnId || wasDelivered(state.messages,event.turnId))return false;
-  if(event.type==='assistant.draft_reset'){delete live.draftText;live.verifying=false;}
-  else if(event.type==='turn.verifying')live.verifying=true;
-  else if(event.type==='assistant.draft_delta') {
-    const prefix=live.draftText || '';
-    if(typeof event.delta!=='string' || prefix.length!==event.offset)return false;
-    live.draftText=prefix+event.delta;live.verifying=false;
-  } else return false;
-  return true;
+// A terminal, qualified answer must keep the explanation that goes with it.
+// Old provisional snapshots and interrupted streams have no such notice.
+export function hasReviewNotice(record) {
+  const notice = record.reviewNotice;
+  return record.status === 'partial' && ['needs_review', 'unavailable'].includes(record.verificationStatus)
+    && Boolean(record.text?.trim() && notice?.title && notice.items?.length);
+}
+
+export function isLocallyRechecked(record) {
+  return record.status === 'locally_rechecked' && record.verificationStatus === 'locally_rechecked'
+    && ['revised','compressed'].includes(record.verificationMethod) && Boolean(record.text?.trim() && record.reason);
+}
+
+export function isRevisionChecked(record) {
+  return record.status === 'revision_checked' && record.verificationStatus === 'revision_checked'
+    && record.verificationMethod === 'targeted' && Boolean(record.text?.trim() && record.reason);
+}
+
+function publicMessage(record) {
+  if (record.role === 'user') return record;
+  if (record.verificationStatus === 'async_pending') {
+    return { turnId:record.turnId, role:'assistant', status:'pending', text:'', verifying:true };
+  }
+  if (record.status === 'completed' && (!record.verificationStatus || record.verificationStatus === 'reviewed')) return record;
+  if (isLocallyRechecked(record) || isRevisionChecked(record) || hasReviewNotice(record)) return record;
+  if (record.status === 'pending') {
+    return { turnId:record.turnId, turnStartedAt:record.turnStartedAt, role:'assistant',
+      status:'pending', tools:record.tools, verifying:record.verifying, retrying:record.retrying, text:'' };
+  }
+  return { turnId:record.turnId, role:'assistant', status:record.status === 'completed' ? 'partial' : record.status,
+    text:'', reason:record.text ? '本次分析未完成，请重试。' : record.reason,
+    readingNotes:record.text ? [] : record.readingNotes };
 }
 
 export function receiveDelivery(state, record) {
   if (!record?.turnId || !terminal.has(record.status) || wasDelivered(state.messages, record.turnId)) return false;
+  record = publicMessage(record);
+  if (record.status === 'pending') return false;
   const active = state.live.turnId;
   const tools = record.tools ?? ((!active || active === record.turnId) ? state.live.tools : []);
   const message = {
     ...record, role: 'assistant', turnId: record.turnId, text: record.text || '',
-    ...(active===record.turnId && state.live.draftText && ['completed','partial'].includes(record.status) &&
-      state.live.draftText!==record.text ? {previewRevised:true} : {}),
     citations: record.citations || [], status: record.status, reason: record.reason,
-    ...(record.verificationStatus?{verificationStatus:record.verificationStatus,verificationIssues:record.verificationIssues || []}:{}),
     turnStartedAt: record.turnStartedAt ?? (active === record.turnId ? state.live.startedAt : undefined),
     finishedAt: record.finishedAt, tools: tools.map(tool => tool.status === 'running' ? { ...tool, status: 'error' } : tool),
     ...(record.analysisState ? {
@@ -62,20 +82,8 @@ export function receiveDelivery(state, record) {
   return true;
 }
 
-export function applyTurnAudit(state,{turnId,status,issues,text,record}) {
-  const row=state.messages.find(m=>m.role==='assistant' && m.turnId===turnId);
-  if(row?.verificationStatus!=='async_pending' || !['reviewed','needs_review','unavailable'].includes(status))return false;
-  const replacement = text ?? record?.text;
-  const changed = typeof replacement === 'string' && replacement !== row.text;
-  const updated = changed || row.previewRevised || record?.previewRevised;
-  Object.assign(row, record, { verificationStatus: status, verificationIssues: issues ?? record?.verificationIssues ?? [] });
-  if (changed) row.text = replacement;
-  if (updated) row.previewRevised = true;
-  return true;
-}
-
 export function applyTurnSnapshot(state, snapshot, { preserveLive = false, forceStopped = false } = {}) {
-  const messages = snapshot.messages || [];
+  const messages = (snapshot.messages || []).map(publicMessage);
   // A poll issued before delivery or the opening frame of an old connection
   // may still contain a pending row (or no row) for this turn.
   const finals = new Set(messages.filter(m => m.role === 'assistant' && terminal.has(m.status)).map(m => m.turnId));
@@ -84,14 +92,7 @@ export function applyTurnSnapshot(state, snapshot, { preserveLive = false, force
   const live = state.live;
   if (live.turnId && live.turnId !== active && !finals.has(live.turnId)) return false;
   const pending = messages.find(m => m.role === 'assistant' && m.turnId === active && m.status === 'pending');
-  const revised=new Set(state.messages.filter(m=>m.previewRevised).map(m=>m.turnId));
-  const audits=new Map(state.messages.filter(m=>m.verificationStatus && m.verificationStatus!=='async_pending').map(m=>[m.turnId,m]));
-  if(live.draftText && finals.has(live.turnId) && messages.some(m=>m.role==='assistant' && m.turnId===live.turnId &&
-    ['completed','partial'].includes(m.status) && m.text!==live.draftText))revised.add(live.turnId);
-  state.messages = messages.filter(m=>m!==pending).map(m=>m.role==='assistant' && revised.has(m.turnId)?{...m,previewRevised:true}:m);
-  for(const m of state.messages)if(m.verificationStatus==='async_pending' && audits.has(m.turnId)) {
-    Object.assign(m, audits.get(m.turnId));
-  }
+  state.messages = messages.filter(m => m !== pending);
   state.streaming = Boolean(active || (snapshot.streaming && !forceStopped));
   if (active) {
     const tools = new Map((pending?.tools || []).map(tool => [tool.id, tool]));
@@ -100,8 +101,8 @@ export function applyTurnSnapshot(state, snapshot, { preserveLive = false, force
         if (!tools.has(tool.id) || tools.get(tool.id).status === 'running') tools.set(tool.id, tool);
       }
     }
-    state.live = { ...(pending?.draftText!==undefined ? {draftText:pending.draftText} : {}),
-      ...(live.turnId===active && (live.draftText || '').startsWith(pending?.draftText || '') && live.draftText!==undefined ? {draftText:live.draftText} : {}),
+    state.live = {
+      retrying: pending?.retrying,
       ...(pending?.verifying || (live.turnId===active && live.verifying) ? {verifying:true} : {}),turnId: active, text: '', tools: [...tools.values()], startedAt: new Date(pending?.turnStartedAt).getTime() || live.startedAt || Date.now() };
   } else if (!state.streaming || !preserveLive) {
     state.live = { text: '', tools: [], startedAt: state.streaming ? Date.now() : 0 };

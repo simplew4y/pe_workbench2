@@ -4,6 +4,8 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[derive(Debug, Default)]
 pub struct Block {
     pub text: String,
+    /// Byte offsets in the rendered text, without URLs inflating the word count.
+    pub links: Vec<(usize, String)>,
     pub row: String,
     pub column: String,
     pub heading: String,
@@ -40,7 +42,9 @@ pub(crate) fn pages(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
         let m = c.get(0).unwrap();
         let before = text[..m.start()].trim_end();
         if before.ends_with("印刷")
-            || (c.name("before").is_some() && before.ends_with(['共', '计']))
+            || (c.name("before").is_some()
+                && (before.ends_with(['共', '计'])
+                    || patterns::issue_number_end().is_match(before)))
             || (c.name("upper").is_some()
                 && c.name("suffix").is_none()
                 && !s.to_ascii_uppercase().starts_with("PDF")
@@ -58,25 +62,36 @@ pub(crate) fn pages(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
                 }))
     })
 }
+/// Page hints for passage selection. Do not use an unbound number as proof
+/// that a specific document has been read.
+pub fn page_numbers(text: &str) -> impl Iterator<Item = u64> + '_ {
+    pages(text).filter_map(|c| {
+        c.name("first")
+            .or_else(|| c.name("before"))?
+            .as_str()
+            .parse()
+            .ok()
+    })
+}
+
 pub(crate) fn urls(text: &str) -> impl Iterator<Item = &str> {
     patterns::source_url()
         .find_iter(text)
         .map(|m| m.as_str().trim_end_matches(['.', ',', ';', ':']))
 }
-fn flush(doc: &mut Document, buf: &mut String, heading: &str) {
-    if !buf.trim().is_empty() {
+fn flush(doc: &mut Document, buf: &mut Block, heading: &str) {
+    if !buf.text.trim().is_empty() {
         doc.blocks.push(Block {
-            text: std::mem::take(buf),
             heading: heading.to_owned(),
-            ..Default::default()
+            ..std::mem::take(buf)
         });
     } else {
-        buf.clear();
+        *buf = Block::default();
     }
 }
 pub fn parse(text: &str) -> Document {
     let mut out = Document::default();
-    let mut buf = String::new();
+    let mut buf = Block::default();
     let mut heading = String::new();
     let mut table: Option<Table> = None;
     let mut row = Vec::new();
@@ -98,41 +113,35 @@ pub fn parse(text: &str) -> Document {
             Event::End(TagEnd::TableCell) => row.push(std::mem::take(&mut buf)),
             Event::End(TagEnd::TableHead) => {
                 if let Some(t) = &mut table {
-                    for h in &row {
-                        out.blocks.push(Block {
-                            text: h.clone(),
-                            heading: heading.clone(),
-                            ..Default::default()
-                        });
+                    t.headers = row.iter().map(|h| h.text.clone()).collect();
+                    for mut cell in row.drain(..) {
+                        cell.heading.clone_from(&heading);
+                        out.blocks.push(cell);
                     }
-                    t.headers = std::mem::take(&mut row);
                 }
                 head = false;
             }
             Event::End(TagEnd::TableRow) if !head => {
                 if let Some(t) = &mut table {
-                    t.rows.push(std::mem::take(&mut row));
+                    let values: Vec<_> = row.iter().map(|c| c.text.clone()).collect();
+                    for (i, mut cell) in row.drain(..).enumerate() {
+                        if !cell.text.is_empty() {
+                            cell.row = values.first().cloned().unwrap_or_default();
+                            cell.column = t.headers.get(i).cloned().unwrap_or_default();
+                            cell.heading.clone_from(&heading);
+                            out.blocks.push(cell);
+                        }
+                    }
+                    t.rows.push(values);
                 }
             }
             Event::End(TagEnd::Table) => {
                 if let Some(t) = table.take() {
-                    for r in &t.rows {
-                        for (i, s) in r.iter().enumerate() {
-                            if !s.is_empty() {
-                                out.blocks.push(Block {
-                                    text: s.clone(),
-                                    row: r.first().cloned().unwrap_or_default(),
-                                    column: t.headers.get(i).cloned().unwrap_or_default(),
-                                    heading: heading.clone(),
-                                });
-                            }
-                        }
-                    }
                     out.tables.push(t);
                 }
             }
             Event::End(TagEnd::Heading(_)) => {
-                heading = buf.clone();
+                heading = buf.text.clone();
                 flush(&mut out, &mut buf, &heading);
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::CodeBlock) if table.is_none() => {
@@ -141,19 +150,24 @@ pub fn parse(text: &str) -> Document {
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. })
                 if dest_url.starts_with("http://") || dest_url.starts_with("https://") =>
             {
+                buf.links.push((buf.text.len(), dest_url.to_string()));
                 out.urls.push(dest_url.into_string())
             }
             Event::Text(s) | Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s) => {
                 out.visible_chars += s.chars().filter(|c| !c.is_whitespace()).count();
-                buf.push_str(&s);
+                buf.text.push_str(&s);
             }
-            Event::SoftBreak | Event::HardBreak => buf.push('\n'),
+            Event::SoftBreak | Event::HardBreak => buf.text.push('\n'),
             _ => {}
         }
     }
     flush(&mut out, &mut buf, &heading);
-    for b in &out.blocks {
-        out.urls.extend(urls(&b.text).map(str::to_owned));
+    for b in &mut out.blocks {
+        for m in patterns::source_url().find_iter(&b.text) {
+            let url = m.as_str().trim_end_matches(['.', ',', ';', ':']);
+            b.links.push((m.start(), url.to_owned()));
+            out.urls.push(url.to_owned());
+        }
         out.cells.extend(cells(&b.text).map(|c| c[0].to_owned()));
         out.pages.extend(pages(&b.text).map(|c| c[0].to_owned()));
     }

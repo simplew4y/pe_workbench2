@@ -35,6 +35,7 @@ pub struct Script {
     frames: Vec<Value>,
     json_endpoint: Option<(&'static str, Value)>,
     done: bool,
+    response: Option<&'static [u8]>,
     pub hold: Option<Arc<Notify>>,
 }
 fn delta(v: Value) -> Value {
@@ -51,15 +52,20 @@ impl Script {
         Self {
             frames: vec![],
             json_endpoint: Some((path, reply)),
+            response: None,
             done: true,
             hold: None,
         }
     }
 
+    pub fn checked(quote: &str) -> Self {
+        Self::text(&json!({"checks":[{"id":1,"state":"fixed","quote":quote,"reason":"有关限制已写入相应表述。"}]}).to_string())
+    }
     pub fn text(s: &str) -> Self {
         let i = s.char_indices().nth(2).map_or(s.len(), |(n, _)| n);
         Self {
             json_endpoint: None,
+            response: None,
             frames: vec![
                 delta(json!({"content":&s[..i]})),
                 delta(json!({"content":&s[i..]})),
@@ -81,6 +87,7 @@ impl Script {
         }
         Self {
             json_endpoint: None,
+            response: None,
             frames: vec![
                 delta(json!({"reasoning_content":reason})),
                 delta(json!({"reasoning_content":"。","tool_calls":first})),
@@ -95,14 +102,40 @@ impl Script {
     pub fn cut() -> Self {
         Self {
             json_endpoint: None,
+            response: None,
             frames: vec![delta(json!({"content":APPROVE}))],
             done: false,
             hold: None,
         }
     }
+    pub fn without_done(mut self) -> Self {
+        self.done = false;
+        self
+    }
+    pub fn raw(response: &'static [u8]) -> Self {
+        Self {
+            response: Some(response),
+            ..Self::cut()
+        }
+    }
+    pub fn disconnected() -> Self {
+        Self::raw(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 800\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"incomplete\"}}]}\n\n")
+    }
+    pub fn reasoning_cutoff() -> Self {
+        Self {
+            frames: vec![
+                delta(json!({"reasoning_content":"private-thought"})),
+                end("length"),
+                json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":16384,
+                    "completion_tokens_details":{"reasoning_tokens":16384}}}),
+            ],
+            ..Self::text("")
+        }
+    }
     pub fn truncated() -> Self {
         Self {
             json_endpoint: None,
+            response: None,
             frames: vec![delta(json!({"content":APPROVE})), end("length"), usage()],
             done: true,
             hold: None,
@@ -158,6 +191,10 @@ impl Mock {
                     let _=write.write_all(b"HTTP/1.1 503 Unscripted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     continue;
                 };
+                if let Some(response) = script.response {
+                    let _ = write.write_all(response).await;
+                    continue;
+                }
                 if let Some((expected, reply)) = &script.json_endpoint {
                     assert_eq!(&target, expected);
                     let json = reply.to_string();

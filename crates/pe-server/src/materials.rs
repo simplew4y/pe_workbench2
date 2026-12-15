@@ -190,6 +190,48 @@ pub fn bound(root: &Path, project: &str, path: &str) -> Result<String> {
     record(root, project, n)?;
     Ok(n.into())
 }
+/// Resolve output paths through the project registry. A newly published report
+/// gets an immutable snapshot before it can become a source for another turn.
+pub fn chat_attachment(root: &Path, project: &str, path: &str) -> Result<Value> {
+    let id = if let Some(rel) = path.strip_prefix("exports/") {
+        transport::relative(rel)?;
+        let controlled: Option<String> = store::db(root)?
+            .query_row("SELECT id FROM tracking_files WHERE rel=?", [path], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        controlled.unwrap_or_else(|| output_id(rel))
+    } else {
+        bound(root, project, path)?
+    };
+    let mut item = record(root, project, &id)?;
+    if id.starts_with("report:") && item["versions"][0]["sha256"].is_null() {
+        let (_, source) = output(root, &id)?;
+        archive_report(
+            root,
+            project,
+            &id,
+            item["name"].as_str().context("缺少报告名")?,
+            &source,
+        )?;
+        item = record(root, project, &id)?;
+    }
+    Ok(json!({"id":id,"relPath":item["relPath"],"name":item["name"],"version":item["version"]}))
+}
+fn archive_report(root: &Path, project: &str, id: &str, name: &str, path: &Path) -> Result<()> {
+    let mut archive = Store::open(root.join("research.sqlite"))?;
+    let project_id = ProjectId(project.into());
+    let material = MaterialId(id.into());
+    if archive
+        .latest_material_version(&project_id, &material)?
+        .is_none()
+    {
+        let at = date(path.metadata()?.modified()?);
+        archive.import_material(&project_id, &material, name, "report", path)?;
+        store::db(root)?.execute("UPDATE material_versions SET parsed_at=?,summary_json='{ \"type\":\"text\" }' WHERE material_id=? AND version=1",params![at,id])?;
+    }
+    Ok(())
+}
 pub(crate) fn blob(
     root: &Path,
     project: &str,
@@ -270,13 +312,45 @@ fn preview(
                 .clamp(1, pe_core::MAX_COL);
             let maxrow = s.cells.keys().map(|c| c.row).max().unwrap_or(1);
             let maxcol = s.cells.keys().map(|c| c.col).max().unwrap_or(1);
+            // Calculate only formulas visible in this window, including their dependencies.
+            let formulas = s
+                .cells
+                .iter()
+                .filter(|(c, cell)| {
+                    cell.formula.is_some()
+                        && (start..=start + 39).contains(&c.row)
+                        && (left..=left + 19).contains(&c.col)
+                })
+                .map(|(coord, _)| pe_core::CellRef {
+                    sheet: sheet.to_owned(),
+                    coord: *coord,
+                })
+                .collect::<Vec<_>>();
+            let computed = w
+                .calculate(&formulas)
+                .targets
+                .into_iter()
+                .map(|row| {
+                    let display = if row.reliable {
+                        row.after_value.as_ref().map(text)
+                    } else {
+                        None
+                    };
+                    (
+                        row.cell.coord,
+                        display.unwrap_or_else(|| "无法可靠计算".to_owned()),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
             let rows = (start..=maxrow.min(start + 39))
                 .map(|r| {
                     (left..=maxcol.min(left + 19))
                         .map(|c| {
-                            s.cells
-                                .get(&CellCoord { row: r, col: c })
-                                .map(|x| text(&x.value))
+                            let coord = CellCoord { row: r, col: c };
+                            computed
+                                .get(&coord)
+                                .cloned()
+                                .or_else(|| s.cells.get(&coord).map(|x| text(&x.value)))
                                 .unwrap_or_default()
                         })
                         .collect::<Vec<_>>()
@@ -286,7 +360,7 @@ fn preview(
                 json!({"type":"workbook","sheets":w.sheet_order,"sheet":sheet,"rows":rows,"startRow":start,"startCol":left,"maxRow":maxrow,"maxCol":maxcol,"url":link}),
             )
         }
-        "md" | "markdown" | "txt" | "csv" => {
+        "md" | "markdown" | "txt" | "csv" | "tsv" | "json" => {
             Ok(json!({"type":"text","text":fs::read_to_string(path)?,"url":link}))
         }
         _ => Ok(json!({"type":"binary","url":link})),
@@ -328,17 +402,7 @@ pub fn restore(a: &App, project: &str, root: &Path, id: &str, version: u32) -> R
     }
     let (name, path, _) = blob(root, project, id, Some(version))?;
     let staged = if id.starts_with("report:") {
-        let mut archive = Store::open(root.join("research.sqlite"))?;
-        let project_id = ProjectId(project.into());
-        let material = MaterialId(id.into());
-        if archive
-            .latest_material_version(&project_id, &material)?
-            .is_none()
-        {
-            let at = date(path.metadata()?.modified()?);
-            archive.import_material(&project_id, &material, &name, "report", &path)?;
-            store::db(root)?.execute("UPDATE material_versions SET parsed_at=?,summary_json='{ \"type\":\"text\" }' WHERE material_id=? AND version=1",params![at,id])?;
-        }
+        archive_report(root, project, id, &name, &path)?;
         None
     } else {
         let dir = area(root, "uploads")?;

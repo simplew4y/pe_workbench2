@@ -70,7 +70,8 @@ try {
 
   await click('[data-panel="files"]');
   await click('[data-filter="trace"]');
-  await textVisible('#fileList','交付审校');
+  await textVisible('#fileList','研究答复交付');
+  assert.doesNotMatch(await loc('#fileList').innerText(), /交付审校/);
   await click('[data-trace-verdict="low"]');
   await loc('#traceNote').fill('请复核账期');
   const j=await operation('[data-trace-submit]','/judge');

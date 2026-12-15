@@ -135,17 +135,16 @@ pub fn start(a: &App, p: &str, c: &mut Connection, id: &str, due: bool) -> Resul
         let row = get(&tx, &id)?;
         let at = store::now(&tx)?;
         let (ok, status, body, turn) = match out {
-            Ok(r) => (
-                r["status"] == "completed" && r["verificationStatus"] == "reviewed",
-                r["status"].as_str().unwrap_or("failed").to_owned(),
-                r["text"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or(r["reason"].as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                r["turnId"].clone(),
-            ),
+            Ok(r) => {
+                let ok = r["status"] == "completed" && r["verificationStatus"] == "reviewed";
+                let message = if ok { &r["text"] } else { &r["reason"] };
+                (
+                    ok,
+                    r["status"].as_str().unwrap_or("failed").to_owned(),
+                    message.as_str().unwrap_or_default().to_owned(),
+                    r["turnId"].clone(),
+                )
+            }
             Err(e) => (false, "failed".into(), e.to_string(), Value::Null),
         };
         let result =

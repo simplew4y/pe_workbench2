@@ -24,6 +24,18 @@ fn fact(id: &str, mat: &MaterialId, version: u32) -> Fact {
             currency: Currency::Cny,
         },
         source_kind: SourceKind::WorkbookCell,
+        origin: CellOrigin {
+            table: "IS".into(),
+            row: 2,
+            col: 2,
+            row_label: "营业收入".into(),
+            headers: vec!["2024".into()],
+            measure: Measure::Amount,
+            raw_text: "100".into(),
+            page: None,
+            report_period: None,
+            bbox: None,
+        },
     }
 }
 #[test]
@@ -346,4 +358,61 @@ fn m4_version_migration_preserves_old_facts_hashes_and_foreign_keys() {
     assert!(c
         .execute("DELETE FROM material_versions WHERE version=1", [])
         .is_err());
+}
+
+#[test]
+fn old_untyped_index_remains_untouched_and_typed_filters_match_the_material() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("project.db");
+    let p = ProjectId::from("project");
+    let m = MaterialId::from("book");
+    let mut s = Store::open(&path).unwrap();
+    s.create_project(&p, "project", ".").unwrap();
+    let file = temp.path().join("source");
+    fs::write(&file, "data").unwrap();
+    let linked = s.import_material(&p, &m, "source", "xlsx", &file).unwrap();
+    let old = fact("before", &m, 1);
+    s.write_facts(&p, &[old]).unwrap();
+    let sql = Connection::open(&path).unwrap();
+    sql.execute(
+        "UPDATE facts SET payload_json=json_remove(payload_json,'$.origin') WHERE fact_id='before'",
+        [],
+    )
+    .unwrap();
+    assert!(s.query_facts(&p, &FactQuery::default()).unwrap().is_empty());
+    let new = fact("now", &m, 1);
+    for change in ["period", "metric", "unit", "locator", "amount", "basis"] {
+        let mut bad = new.clone();
+        match change {
+            "period" => bad.period = Period::Annual(2023),
+            "metric" => bad.metric = "净利".into(),
+            "unit" => bad.quantity.unit = Unit::Percent,
+            "locator" => bad.locator = "IS!B5".into(),
+            "amount" => bad.quantity.value += Decimal::ONE,
+            _ => bad.basis_type = BasisType::Assumption,
+        }
+        assert!(s.write_facts(&p, &[bad]).is_err(), "{change}");
+    }
+    s.write_facts(&p, &[new]).unwrap();
+    let scope = FactQuery {
+        entity: Some("甲公司"),
+        period: Some(&Period::Annual(2024)),
+        material: Some(&m),
+        basis_type: Some(BasisType::Actual),
+        ..Default::default()
+    };
+    let rows = s.query_facts(&p, &scope).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sha256, linked.blob_sha256);
+    assert!(s
+        .query_facts(
+            &p,
+            &FactQuery {
+                entity: Some("乙公司"),
+                ..scope
+            }
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(sql.query_row("SELECT count(*) FROM facts WHERE fact_id='before' AND json_type(payload_json,'$.origin') IS NULL",[],|r|r.get::<_,i32>(0)).unwrap(),1);
 }

@@ -37,9 +37,10 @@ fn insert(
         "title": b::required(body,"title")?,
         "url": url,
         "domain": url.as_deref().and_then(|u|url::Url::parse(u).ok()).and_then(|u|u.host_str().map(str::to_owned)),
-        "publishedAt": at,
+        "publishedAt": body["publishedAt"],
         "createdAt": at,
-        "sourceTier": body["sourceTier"].as_u64().unwrap_or(3),
+        "sourceTier": body["sourceTier"].as_u64(),
+        "sourceLabel": if adapter=="manual" {"人工录入"} else {"本地材料版本"},
         "triageStatus": "pending",
         "payload": {"snippet":s(body,"snippet"),"content":s(body,"content"),"materialId":body["materialId"],"version":body["version"],"sha256":body["sha256"]}
     });

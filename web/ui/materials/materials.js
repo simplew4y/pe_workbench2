@@ -1,5 +1,6 @@
 /** Right-hand materials panel, versions cards, tasks, filters and notifications. */
 
+import { renderJournal } from "../chat/journal.js";
 import {
   $, $$, esc, icon, win, threadEl, fileListEl, attachmentsEl, inputEl,
   kindOf, extOf, formatSize, shortTime, isNarrow, STATUS, SOURCE,
@@ -32,20 +33,21 @@ function visibleFiles() {
 }
 
 function renderPanel() {
-  if (state.panelTab === 'watch') {
-    const filesView = $('#filesView');
-    const watchView = $('#watchView');
-    if (filesView) filesView.hidden = true;
-    if (watchView) watchView.hidden = false;
-    const newTrack = $('#newTrackBtn');
-    if (newTrack) newTrack.hidden = true;
-    window.Watch?.renderPanel?.();
+  $$('#panelTabs .rp-tab').forEach(button => {
+    const active = button.dataset.panel === state.panelTab;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  $('#filesView').hidden = state.panelTab !== 'files';
+  $('#watchView').hidden = state.panelTab !== 'watch';
+  $('#researchView').hidden = state.panelTab !== 'research';
+  renderJournal();
+  runtime.renderTraceHitl?.();
+  if (state.panelTab !== 'files') {
+    $('#newTrackBtn').hidden = true;
+    if (state.panelTab === 'watch') window.Watch.renderPanel();
     return;
   }
-  const filesView = $('#filesView');
-  const watchView = $('#watchView');
-  if (filesView) filesView.hidden = false;
-  if (watchView) watchView.hidden = true;
   const tasks = state.filter === 'tasks';
   $('#planCreator').hidden = !tasks;
   const tracking = state.filter === 'tracking';

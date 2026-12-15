@@ -1,4 +1,7 @@
-use crate::{Error, Result, Value, Workbook};
+use crate::{
+    formula::{Expr, Op},
+    Error, Result, Value, Workbook,
+};
 use pe_core::{CellCoord, CellRef, Decimal};
 use quick_xml::{
     events::{BytesStart, Event},
@@ -14,6 +17,58 @@ use zip::{ZipArchive, ZipWriter};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
+}
+
+// A successful recalculation can still produce a broken balance sheet.
+// Compare the book's own check rows against a recomputed baseline, never its cache.
+fn verify_check(
+    wb: &Workbook,
+    r: &CellRef,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Result<()> {
+    let Some(sh) = wb.sheets.get(&r.sheet) else {
+        return Err(invalid(format!("缺少工作表 {r}")));
+    };
+    if !sh
+        .rows
+        .get(&r.coord.row)
+        .is_some_and(|row| row.balance_check)
+    {
+        return Ok(());
+    }
+    let c = sh
+        .cells
+        .get(&r.coord)
+        .ok_or_else(|| invalid(format!("缺少校验格 {r}")))?;
+    let Some(formula) = &c.formula else {
+        return Ok(());
+    };
+    let passed = match after {
+        Some(Value::Bool(ok)) => *ok || matches!(before, Some(Value::Bool(false))),
+        Some(Value::Number(n))
+            if matches!(formula.ast, Ok(Expr::Binary(Op::Sub | Op::Add, _, _))) =>
+        {
+            let tolerance = wb
+                .styles
+                .get(c.style)
+                .and_then(|s| s.percent_places.map(|p| p.max(2) + 2).or(s.decimal_places))
+                .map_or(Decimal::new(1, 8), |p| Decimal::new(5, p.clamp(2, 27) + 1));
+            n.abs() <= tolerance
+                || before
+                    .and_then(Value::decimal)
+                    .is_some_and(|old| n.abs() <= old.abs())
+        }
+        _ => false,
+    };
+    if !passed {
+        return Err(invalid(format!(
+            "勾稽校验未通过 {r}（{} → {}）",
+            before.map(Value::text).unwrap_or_default(),
+            after.map(Value::text).unwrap_or_default()
+        )));
+    }
+    Ok(())
 }
 
 /// Only existing numeric inputs may be edited. Recalculate every formula both in
@@ -72,11 +127,12 @@ pub fn write_verified_inputs(
     }
     let calculated = wb.calculate(&targets);
     let mut expected = BTreeMap::new();
-    for row in &calculated.targets {
+    for (old, row) in before.targets.iter().zip(&calculated.targets) {
         let r = &row.cell;
         if !row.reliable && (affected.contains(r) || !prior.contains(r)) {
             return Err(invalid(format!("重算失败 {r}")));
         }
+        verify_check(&wb, r, old.after_value.as_ref(), row.after_value.as_ref())?;
         if outputs.contains(r) {
             let Some(Value::Number(n)) = row.after_value else {
                 return Err(invalid(format!("校验输出不可读 {r}")));

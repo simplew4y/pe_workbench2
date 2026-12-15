@@ -22,6 +22,7 @@ pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 pub(crate) struct Asset {
     pub name: String,
     pub kind: String,
+    pub display_name: String,
     pub material: Material,
     blob: PathBuf,
     book: OnceLock<Result<Workbook, String>>,
@@ -39,7 +40,7 @@ impl Asset {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
     fn meta(&self) -> Value {
-        json!({"file":self.name,"name":self.name,"kind":self.kind,"version":self.material.version,"sha256":self.material.sha256})
+        json!({"file":self.name,"name":self.display_name,"kind":self.kind,"version":self.material.version,"sha256":self.material.sha256})
     }
 }
 pub(crate) struct Tools {
@@ -108,7 +109,8 @@ impl Tools {
                     blob.starts_with(self.root.join("blobs")),
                     "附件超出项目范围"
                 );
-                let kind = Path::new(&name)
+                let display_name = store.material_name(&self.project, &MaterialId(name.clone()))?;
+                let kind = Path::new(&display_name)
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
@@ -117,6 +119,7 @@ impl Tools {
                     name.clone(),
                     Arc::new(Asset {
                         name: name.clone(),
+                        display_name,
                         kind,
                         blob,
                         material: Material {
@@ -152,7 +155,6 @@ impl Tools {
     pub fn persist(
         &self,
         out: &mut TurnOutcome,
-        background: bool,
         clock: &crate::llm::TurnStream,
         path: Option<&str>,
         materials: &BTreeMap<String, Material>,
@@ -163,53 +165,42 @@ impl Tools {
             audit[out.audit.len() - 1]["reason"] = json!(&out.reason);
         }
         let mut db = self.store.lock().unwrap();
-        if background {
-            db.complete_review(
-                &self.project,
-                &self.session,
-                &id,
-                &out.timing,
-                &serde_json::to_value(&*out)?,
-                &audit,
-            )?;
+        let versions = if path.is_some() {
+            materials
+                .iter()
+                .map(|(name, m)| (name.as_str(), m.version, m.sha256.as_str()))
+                .collect()
         } else {
-            let versions = if path.is_some() {
-                materials
-                    .iter()
-                    .map(|(name, m)| (name.as_str(), m.version, m.sha256.as_str()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let timing = out.timing.clone();
-            db.deliver_prepared(
-                &self.project,
-                &self.session,
-                &id,
-                &timing,
-                &versions,
-                |current| {
-                    if clock.cancel.is_cancelled() {
-                        return Err(pe_store::Error::Invalid("轮次已取消"));
-                    }
-                    if let Some(path) = path {
-                        let published = if current {
-                            self.publish(path, out)
-                        } else {
-                            Err(anyhow::anyhow!("审校后附件版本已变化"))
-                        };
-                        match published {
-                            Ok(receipt) => out.report = Some(receipt),
-                            Err(e) => {
-                                out.status = crate::Status::Partial;
-                                out.reason = e.to_string();
-                            }
+            Vec::new()
+        };
+        let timing = out.timing.clone();
+        db.deliver_prepared(
+            &self.project,
+            &self.session,
+            &id,
+            &timing,
+            &versions,
+            |current| {
+                if clock.cancel.is_cancelled() {
+                    return Err(pe_store::Error::Invalid("轮次已取消"));
+                }
+                if let Some(path) = path {
+                    let published = if current {
+                        self.publish(path, out)
+                    } else {
+                        Err(anyhow::anyhow!("审校后附件版本已变化"))
+                    };
+                    match published {
+                        Ok(receipt) => out.report = Some(receipt),
+                        Err(e) => {
+                            out.status = crate::Status::Partial;
+                            out.reason = e.to_string();
                         }
                     }
-                    Ok((serde_json::to_value(&*out)?, audit.clone()))
-                },
-            )?;
-        }
+                }
+                Ok((serde_json::to_value(&*out)?, audit.clone()))
+            },
+        )?;
         let value = serde_json::to_value(&*out)?;
         ensure!(
             db.entries(&self.project, &id, Stream::Event)?
@@ -222,18 +213,23 @@ impl Tools {
             "交付或审校记录回读不一致"
         );
         out.timing.total_ms = clock.start.elapsed().as_millis() as u64;
-        if out.status == crate::Status::Pending {
-            out.pending_delivery_ms = Some(out.timing.total_ms);
+        db.confirm_delivery_time(&self.project, &id, 1, out.timing.total_ms)?;
+        // The index records verified cells, never a sentence or value from
+        // the answer. A failed review cannot invalidate an original receipt.
+        let facts = crate::facts::from_receipts(&out.sources, materials);
+        if !facts.is_empty() {
+            // The transaction rechecks the current version on concurrent uploads.
+            if let Err(err) = db.write_facts(&self.project, &facts) {
+                eprintln!("项目事实索引未更新，仍可读取原件：{err}");
+            }
         }
-        db.confirm_delivery_time(
-            &self.project,
-            &id,
-            if background { 3 } else { 1 },
-            out.timing.total_ms,
-        )?;
         Ok(())
     }
     fn publish(&self, path: &str, out: &TurnOutcome) -> Result<SavedReport> {
+        ensure!(
+            out.reviewed_sha256.as_deref() == Some(&out.verification.draft_sha256),
+            "报告正文缺少对应的独立审校"
+        );
         let receipt = pe_verify::publish_report(
             &self.root,
             path,
@@ -254,16 +250,28 @@ pub(crate) struct Scope {
     pub schemas: Vec<Value>,
 }
 impl Scope {
-    pub fn new(assets: Assets, history: Vec<Value>, online: bool, save: bool) -> Self {
+    pub fn new(
+        assets: Assets,
+        history: Vec<Value>,
+        online: bool,
+        save: bool,
+        style: crate::ApiStyle,
+    ) -> Self {
         let has = |k: &str| assets.values().any(|a| a.kind == k);
         let schemas = SCHEMAS
             .iter()
             .filter(|t| match t["function"]["name"].as_str().unwrap() {
+                "fact_query" => has("pdf") || has("xlsx") || has("xlsm"),
                 "pdf_read" => has("pdf"),
-                "text_read" => has("txt") || has("md"),
+                "text_read" => ["txt", "md", "csv", "json", "tsv"]
+                    .iter()
+                    .any(|ext| has(ext)),
                 "workbook_query" | "workbook_trace" | "model_whatif" => has("xlsx") || has("xlsm"),
                 "report_save" => save,
-                "web_fetch" | "deepseek_fetch" | "deepseek_search" | "anysearch_search" => online,
+                "deepseek_fetch" | "deepseek_search" => {
+                    online && style == crate::ApiStyle::DeepSeek
+                }
+                "web_fetch" | "anysearch_search" => online,
                 _ => true,
             })
             .cloned()
@@ -277,7 +285,10 @@ impl Scope {
 }
 
 pub(crate) fn source(name: &str) -> bool {
-    !matches!(name, "materials" | "history_search" | "report_save")
+    !matches!(
+        name,
+        "materials" | "history_search" | "fact_query" | "report_save"
+    )
 }
 pub(crate) fn report_path(name: &str) -> Result<String> {
     let path = Path::new(name);
@@ -319,6 +330,20 @@ impl crate::Runtime {
     }
 }
 impl Tools {
+    pub fn indexed_read(
+        &self,
+        file: &Asset,
+        question: &str,
+        period: &pe_core::Period,
+    ) -> Result<Option<crate::facts::IndexedRead>> {
+        crate::facts::indexed_read(
+            &self.store.lock().unwrap(),
+            &self.project,
+            file,
+            question,
+            period,
+        )
+    }
     fn local_tool(&self, name: &str, args: &Value, scope: &Scope) -> Result<Value> {
         let asset = match args.get("file") {
             Some(_) => Some(
@@ -330,6 +355,7 @@ impl Tools {
             None => None,
         };
         let mut result = match name {
+            "scenario_calc" => return crate::calculate_scenario(args.clone(), false),
             "materials" => {
                 return Ok(json!(scope
                     .assets
@@ -337,13 +363,18 @@ impl Tools {
                     .map(|a| a.meta())
                     .collect::<Vec<_>>()))
             }
+            "fact_query" => {
+                let file = asset.context("请指定本次绑定的源材料")?;
+                return crate::facts::locators(
+                    &self.store.lock().unwrap(),
+                    &self.project,
+                    file,
+                    args,
+                );
+            }
             "history_search" => {
                 let keyword = args["keyword"].as_str().unwrap_or("");
-                let matches=scope.history.iter().filter(|row|{
-                    keyword.is_empty() || ["question","text"].iter().any(|k|row[k].as_str().is_some_and(|s|s.contains(keyword)))
-                        || row["sources"].to_string().contains(keyword)
-                }).rev().take(8).map(|row|json!({"id":row["id"],"question":row["question"],"text":row["text"],"sources":row["sources"]})).collect::<Vec<_>>();
-                return Ok(json!(matches));
+                return Ok(crate::research::journal::search(&scope.history, keyword));
             }
             "report_save" => {
                 let path = report_path(field(args, "name")?)?;
@@ -362,7 +393,10 @@ impl Tools {
             }
             "text_read" => {
                 let file = asset.context("需要文本附件")?;
-                ensure!(matches!(file.kind.as_str(), "txt" | "md"), "需要文本附件");
+                ensure!(
+                    matches!(file.kind.as_str(), "txt" | "md" | "csv" | "json" | "tsv"),
+                    "需要文本附件"
+                );
                 let start = args["start"].as_u64().unwrap_or(1).max(1) as usize;
                 let count = args["count"].as_u64().unwrap_or(60).clamp(1, 160) as usize;
                 let raw = std::fs::read_to_string(&file.blob)?;
@@ -388,7 +422,7 @@ impl Tools {
         Ok(result)
     }
 }
-pub(crate) fn previous(history: &[Value]) -> Result<Vec<Receipt>> {
+pub(crate) fn previous(history: &[&Value]) -> Result<Vec<Receipt>> {
     history
         .iter()
         .flat_map(|h| h["sources"].as_array().into_iter().flatten())

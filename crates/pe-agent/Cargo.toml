@@ -13,6 +13,7 @@ serde_json.workspace = true
 regex.workspace = true
 anyhow = "1"
 futures-util = "0.3"
+hyper = { version = "1", features = ["http1", "client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

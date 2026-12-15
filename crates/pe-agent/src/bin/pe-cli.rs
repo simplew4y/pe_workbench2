@@ -3,7 +3,6 @@ use pe_agent::{AgentConfig, CancellationToken, EventSink, ResearchAgent, TurnReq
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -108,6 +107,9 @@ async fn main() -> Result<()> {
     let m = read_options(args)?;
     let mut cfg = AgentConfig::new(m.directory, &m.project, &m.session);
     cfg.apply_env()?;
+    if let Ok(model) = env::var("PE_MODEL") {
+        cfg.model = model;
+    }
     if let Some(url) = m.endpoint.or_else(|| env::var("PE_LLM_ENDPOINT").ok()) {
         cfg.endpoint = url;
     }
@@ -125,9 +127,10 @@ async fn main() -> Result<()> {
     } else if !local {
         cfg.api_key = env::var("PE_LLM_API_KEY").ok();
     }
-    cfg.async_chat_audit = m
+    cfg.require_chat_review = m
         .async_chat_audit
         .unwrap_or_else(|| env::var("PE_ASYNC_CHAT_AUDIT").as_deref() == Ok("1"));
+    cfg.public_dns_fallback = env::var("PE_PUBLIC_DNS_FALLBACK").map_or(true, |s| s == "1");
     cfg.enable_web = m
         .enable_web
         .unwrap_or_else(|| env::var("PE_ENABLE_WEB").as_deref() == Ok("1"));
@@ -147,35 +150,44 @@ async fn main() -> Result<()> {
             signal.cancel();
         }
     });
-    let mut pending = BTreeSet::new();
     for turn in m.turns {
         let id = turn.id.clone();
         let events: EventSink = Arc::new(move |event| {
+            // Model deltas and audit replies can include discarded analysis.
+            if !matches!(
+                event,
+                pe_agent::StreamEvent::ToolStart { .. } | pe_agent::StreamEvent::ToolEnd { .. }
+            ) {
+                return;
+            }
             let mut e = json!(event);
             e["turn_id"] = json!(id);
             let _ = writeln!(io::stdout().lock(), "{e}");
         });
         let out = agent.turn(turn, cancel.clone(), events).await?;
-        let path = write_telemetry(&root, &m.session, &json!(out))?;
+        let receipt = json!(out);
+        let path = write_telemetry(&root, &m.session, &receipt)?;
+        let mut delivery = json!({"event":"turn_delivered","turn_id":out.id,"id":out.id,
+            "status":out.status,"text":pe_agent::released_answer(&receipt).unwrap_or("")});
+        if let Some((body, notice)) = pe_agent::qualified_answer(&receipt) {
+            delivery["text"] = json!(body);
+            if let Some((status, method)) = notice.checked_edit {
+                delivery["verificationStatus"] = json!(status);
+                delivery["verificationMethod"] = json!(method);
+                delivery["reason"] = json!(notice.title);
+            } else {
+                delivery["reviewNotice"] = json!(notice);
+            }
+        } else if out.status == pe_agent::Status::Failed {
+            delivery["reason"] = json!(
+                pe_agent::model_failure_message(&receipt).unwrap_or("未取得可交付的研究正文。")
+            );
+        }
+        println!("{delivery}");
         println!(
             "{}",
             json!({"event":"telemetry","id":out.id,"status":out.status,"path":path,"total_ms":out.timing.total_ms})
         );
-        if out.status == pe_agent::Status::Pending {
-            pending.insert(out.id);
-        }
-    }
-    agent.finish_background().await?;
-    if !pending.is_empty() {
-        for h in agent.history()? {
-            if h["id"].as_str().is_some_and(|id| pending.contains(id)) {
-                let path = write_telemetry(&root, &m.session, &h)?;
-                println!(
-                    "{}",
-                    json!({"event":"telemetry","id":h["id"],"status":h["status"],"path":path,"total_ms":h["timing"]["total_ms"]})
-                );
-            }
-        }
     }
     Ok(())
 }

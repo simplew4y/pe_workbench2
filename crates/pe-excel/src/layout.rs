@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Default)]
 pub struct RowLayout {
     pub metric: String,
+    /// Present only below an explicit header, with a literal label to the left.
+    pub source_label: Option<String>,
     pub unit: Unit,
     pub entity: Option<String>,
     pub currency: Currency,
     pub section: Option<String>,
     pub indent: u32,
     pub assumption: bool,
+    pub balance_check: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Header {
@@ -22,29 +25,25 @@ pub(crate) struct LayoutContext {
     currency: Currency,
     unit: Unit,
     section: Option<String>,
+    in_table: bool,
 }
 fn issuer(title: &str) -> Option<String> {
     let (first, _) = title
         .split_once(['（', '(', '·', '|'])
         .unwrap_or((title, ""));
-    let s = first
-        .trim()
-        .trim_start_matches("主体：")
-        .trim_start_matches("公司名称：")
-        .trim();
-    let s = ["经营数据", "经营模型", "经营简表", "财务模型", "财务报表"]
+    let first = first.trim();
+    let marked = first
+        .split_once([':', '：'])
+        .filter(|(key, _)| matches!(key.trim(), "主体" | "公司名称" | "Entity" | "Issuer"));
+    let value = marked.map_or(first, |(_, name)| name).trim();
+    let titled = ["经营数据", "经营模型", "经营简表", "财务模型", "财务报表"]
         .iter()
-        .find_map(|tail| s.strip_suffix(tail))
-        .unwrap_or(s)
-        .trim();
-    if !s.is_empty()
-        && (s.ends_with("公司")
-            || title.contains("虚构") && (s.len() > 1 && !s.contains(['：', ':'])))
-    {
-        Some(s.to_owned())
-    } else {
-        None
-    }
+        .find_map(|tail| value.strip_suffix(tail));
+    let entity = titled.unwrap_or(value).trim();
+    (!entity.is_empty()
+        && !entity.contains(['：', ':', '\n', '\r'])
+        && (entity.ends_with("公司") || marked.is_some() || titled.is_some()))
+    .then(|| entity.to_owned())
 }
 fn metric_unit(s: &str) -> (String, Unit) {
     if let Some(i) = s.rfind(['（', '(']) {
@@ -52,7 +51,7 @@ fn metric_unit(s: &str) -> (String, Unit) {
             .trim_start_matches(['（', '('])
             .strip_suffix(['）', ')'])
         {
-            let u = Unit::parse(tag);
+            let u = Unit::declared(tag);
             if u != Unit::Unknown {
                 return (s[..i].trim().into(), u);
             }
@@ -72,7 +71,7 @@ pub(crate) fn layout_row(
         .iter()
         .filter_map(|k| sheet.cells.get(k).map(|c| (*k, c)))
         .find(|(_, c)| matches!(&c.value,Value::Text(t) if !t.trim().is_empty()));
-    let Some((_, first_c)) = first else {
+    let Some((label_coord, first_c)) = first else {
         let mut years = Header::default();
         if cols.len() < 2 {
             return;
@@ -100,6 +99,9 @@ pub(crate) fn layout_row(
             .len()
             > 1
         {
+            // Number-only rows can also be data. Preserve the tentative period
+            // for navigation but never use it for an authoritative binding.
+            ctx.in_table = false;
             sheet.headers.insert(row, years);
         }
         return;
@@ -145,24 +147,35 @@ pub(crate) fn layout_row(
             .is_some_and(|c| c.formula.is_some() || matches!(c.value, Value::Number(_)))
     });
     if !data || !header.columns.is_empty() {
+        // A section, sub-header or new issuer interrupts a simple table.
+        ctx.in_table = false;
         for coord in cols {
             if let Value::Text(label) = &sheet.cells[coord].value {
                 if let Some(e) = issuer(label) {
-                    ctx.entity = Some(e)
+                    if ctx.entity.as_ref() != Some(&e) {
+                        ctx.unit = Unit::Unknown;
+                        ctx.currency = Currency::Unknown;
+                    }
+                    ctx.entity = sheet.cells[coord].formula.is_none().then_some(e)
                 }
                 let currency = Currency::parse(label);
                 if currency != Currency::Unknown {
                     ctx.currency = currency
                 }
-                if label.contains("单位") {
-                    let unit = Unit::parse(label);
-                    if unit != Unit::Unknown {
-                        ctx.unit = unit
-                    }
+                if let Some((_, declaration)) = label.rsplit_once("单位") {
+                    let unit = declaration
+                        .split(['；', ';', '\n'])
+                        .next()
+                        .unwrap_or_default();
+                    ctx.unit = Unit::declared(unit.trim().trim_start_matches([':', '：']));
                 }
             }
         }
         if !header.columns.is_empty() {
+            ctx.in_table = maybe_number_year
+                && header.columns.keys().all(|&col| col > label_coord.col)
+                && cols.iter().all(|k| sheet.cells[k].formula.is_none())
+                && header.columns.values().collect::<HashSet<_>>().len() == header.columns.len();
             sheet.headers.insert(row, header);
             return;
         }
@@ -172,6 +185,12 @@ pub(crate) fn layout_row(
         return;
     }
     let (metric, unit) = metric_unit(title);
+    let row_currency = Currency::parse(title);
+    let balance_check = cols.iter().any(|coord| {
+        matches!(&sheet.cells[coord].value, Value::Text(label)
+            if matches!(label.trim().to_ascii_lowercase().as_str(),
+            "check" | "balance check" | "平衡校验" | "勾稽校验"))
+    });
     let indent = styles.get(first_c.style).map_or(0, |s| s.indent)
         + outline
         + if let Value::Text(raw) = &first_c.value {
@@ -182,6 +201,13 @@ pub(crate) fn layout_row(
     sheet.rows.insert(
         row,
         RowLayout {
+            source_label: (ctx.in_table
+                && first_c.formula.is_none()
+                && !title.contains(['\n', '\r'])
+                && cols.iter().all(|k| {
+                    k.col > label_coord.col || !matches!(sheet.cells[k].value, Value::Number(_))
+                }))
+            .then(|| title.to_string()),
             metric,
             unit: if unit == Unit::Unknown {
                 ctx.unit
@@ -189,7 +215,12 @@ pub(crate) fn layout_row(
                 unit
             },
             entity: ctx.entity.clone(),
-            currency: ctx.currency,
+            currency: if row_currency == Currency::Unknown {
+                ctx.currency
+            } else {
+                row_currency
+            },
+            balance_check,
             section: ctx.section.clone(),
             indent,
             assumption: title.contains("假设") || title.to_ascii_lowercase().contains("assumption"),
@@ -203,6 +234,10 @@ pub struct CellFact {
     pub entity: Option<String>,
     pub metric: String,
     pub period: Option<Period>,
+    #[serde(default)]
+    pub column_header: Option<String>,
+    #[serde(default)]
+    pub row_label: Option<String>,
     pub basis_type: BasisType,
     pub raw_value: Value,
     pub display_value: String,
@@ -218,6 +253,10 @@ pub struct CellFact {
 }
 impl Workbook {
     pub fn fact(&self, r: &CellRef) -> Option<CellFact> {
+        self.fact_with_value(r, &self.cell(r)?.value)
+    }
+    /// Format a freshly calculated value with its original style and metadata.
+    pub fn fact_with_value(&self, r: &CellRef, value: &Value) -> Option<CellFact> {
         let resolved = self.resolved(r);
         let r = resolved.as_ref();
         let sh = self.sheets.get(&r.sheet)?;
@@ -228,19 +267,33 @@ impl Workbook {
             .range(..=r.coord.row)
             .next_back()
             .and_then(|(row, h)| {
-                h.columns.get(&r.coord.col).or_else(|| {
-                    let m = sh.merges.iter().find(|m| {
-                        m.start.row == *row
-                            && m.start.col <= r.coord.col
-                            && m.end.col >= r.coord.col
-                    })?;
-                    h.columns.get(&m.start.col)
-                })
+                let col = if h.columns.contains_key(&r.coord.col) {
+                    r.coord.col
+                } else {
+                    sh.merges
+                        .iter()
+                        .find(|m| {
+                            m.start.row == *row && (m.start.col..=m.end.col).contains(&r.coord.col)
+                        })?
+                        .start
+                        .col
+                };
+                let key = CellCoord { row: *row, col };
+                let header = sh.cells.get(&key)?;
+                let title = (col == r.coord.col
+                    && header.formula.is_none()
+                    && !sh.merges.iter().any(|m| {
+                        m.start.row <= *row
+                            && m.end.row >= *row
+                            && (m.start.col..=m.end.col).contains(&col)
+                    }))
+                .then(|| header.value.text());
+                Some((h.columns.get(&col)?, title))
             });
         let style = self.styles.get(c.style);
         let mut unit = layout.map_or(Unit::Unknown, |x| x.unit);
-        let (mut display, mut display_unit) = (c.value.text(), unit);
-        if let Value::Number(n) = c.value {
+        let (mut display, mut display_unit) = (value.text(), unit);
+        if let Value::Number(n) = *value {
             if let Some(dp) = style.and_then(|s| s.percent_places) {
                 unit = Unit::DecimalRatio;
                 display_unit = Unit::Percent;
@@ -259,17 +312,29 @@ impl Workbook {
                 display = format!("{rounded:.dp$}", dp = dp as usize)
             }
         }
+        let label = layout.and_then(|l| l.source_label.clone());
+        let numeric = matches!(c.value, Value::Number(_))
+            && c.formula.is_none()
+            && !sh.merges.iter().any(|m| {
+                m.start.row <= r.coord.row && m.end.row >= r.coord.row && m.start.col <= r.coord.col
+            });
+        let literal_header = period
+            .as_ref()
+            .and_then(|(_, title)| title.clone())
+            .filter(|_| label.is_some() && numeric);
         Some(CellFact {
             reference: r.clone(),
             entity: layout.and_then(|x| x.entity.clone()),
             metric: layout.map(|x| x.metric.clone()).unwrap_or_default(),
-            period: period.map(|(p, _)| p.clone()),
+            period: period.as_ref().map(|((p, _), _)| p.clone()),
+            column_header: literal_header,
+            row_label: label,
             basis_type: if layout.is_some_and(|l| l.assumption) {
                 BasisType::Assumption
             } else {
-                period.map_or(BasisType::Unknown, |(_, b)| *b)
+                period.map_or(BasisType::Unknown, |((_, b), _)| *b)
             },
-            raw_value: c.value.clone(),
+            raw_value: value.clone(),
             display_value: display,
             unit,
             display_unit,

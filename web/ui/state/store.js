@@ -14,6 +14,7 @@ const target = {
   filter: "all",
   panelTab: "files",
   pending: [],
+  sessionAttachments: null,
   picked: new Set(),
   filesOpen: true,
   typing: false,
@@ -112,6 +113,7 @@ export function resetForProject(project) {
     s.files = [];
     s.tasks = [];
     s.pending = [];
+    s.sessionAttachments = null;
     s.picked = new Set();
     s.streaming = false;
     s.live = { text: "", tools: [], startedAt: 0 };

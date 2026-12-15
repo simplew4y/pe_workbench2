@@ -59,7 +59,7 @@ fn inputs(expr: &str, ledger: &Ledger) -> Option<Vec<usize>> {
 }
 pub(crate) fn receipt(expr: &str, reported: Decimal, l: &mut Ledger) {
     if value(expr) == Some(reported) {
-        if let Some(p) = inputs(expr, l) {
+        if let Some(p) = inputs(expr, l).filter(|p| l.operands_in_scope(p, expr)) {
             let unit = if expr.contains(['/', '÷']) {
                 Unit::DecimalRatio
             } else {
@@ -69,8 +69,16 @@ pub(crate) fn receipt(expr: &str, reported: Decimal, l: &mut Ledger) {
         }
     }
 }
-/// When a formula contains written units, resolve its dimensions before comparing the result.
-fn written_value(expr: &str, shown: Unit) -> Option<Decimal> {
+/// Resolve the expression tree before comparing to the displayed result.
+/// Infer missing money and share scales only from unambiguous source values.
+fn typed_value(
+    expr: &str,
+    shown: Unit,
+    ledger: &Ledger,
+    infer: bool,
+    assumptions: &[Number],
+) -> Option<Decimal> {
+    use formula::{Expr, Op};
     let normalized = normalized(expr);
     let token = patterns::typed_number();
     let mut leaves = Vec::new();
@@ -80,14 +88,29 @@ fn written_value(expr: &str, shown: Unit) -> Option<Decimal> {
         let m = c.get(0)?;
         formula.push_str(&normalized[end..m.start()]);
         formula.push_str(&format!("A{}", leaves.len() + 1));
-        leaves.push((
-            c["n"].parse::<Decimal>().ok()?,
-            numbers::written_unit(c.name("unit").map_or("", |m| m.as_str())),
-        ));
+        let value = c["n"].parse::<Decimal>().ok()?;
+        let unit = match c.name("unit") {
+            Some(u) => numbers::written_unit(u.as_str()),
+            None if !infer || normalized[m.end()..].starts_with('%') => Unit::Unknown,
+            None => {
+                let mut hints = assumptions.iter().filter(|n| n.value == value);
+                if let Some(n) = hints.next() {
+                    hints.all(|other| other.unit == n.unit).then_some(n.unit)?
+                } else {
+                    match ledger.inferred_arithmetic_unit(value)? {
+                        // A bare count is scalar. Its spelling can also be the
+                        // final conversion factor, handled below.
+                        Unit::Count => Unit::Unknown,
+                        u => u,
+                    }
+                }
+            }
+        };
+        leaves.push((value, unit));
         end = m.end();
     }
     if leaves.iter().all(|(_, u)| *u == Unit::Unknown) {
-        return None;
+        return value(expr);
     }
     formula.push_str(&normalized[end..]);
     fn typed(x: &formula::Expr, leaves: &[(Decimal, Unit)]) -> Option<(Decimal, Unit)> {
@@ -119,6 +142,36 @@ fn written_value(expr: &str, shown: Unit) -> Option<Decimal> {
                             unit,
                         ))
                     }
+                    Op::Div if numbers::is_money(u) && numbers::is_shares(v) => {
+                        let amount = numbers::converted(x, u, Unit::Yuan)?;
+                        let shares = numbers::converted(y, v, Unit::Shares)?;
+                        Some((amount.checked_div(shares)?, Unit::PerShare))
+                    }
+                    Op::Mul
+                        if numbers::is_shares(u) && matches!(v, Unit::Yuan | Unit::PerShare) =>
+                    {
+                        Some((
+                            numbers::converted(x, u, Unit::Shares)?.checked_mul(y)?,
+                            Unit::Yuan,
+                        ))
+                    }
+                    Op::Mul
+                        if numbers::is_shares(v) && matches!(u, Unit::Yuan | Unit::PerShare) =>
+                    {
+                        Some((
+                            numbers::converted(y, v, Unit::Shares)?.checked_mul(x)?,
+                            Unit::Yuan,
+                        ))
+                    }
+                    Op::Mul if u == Unit::Count && numbers::is_money(v) => {
+                        Some((x.checked_mul(y)?, v))
+                    }
+                    Op::Mul if v == Unit::Count && numbers::is_money(u) => {
+                        Some((x.checked_mul(y)?, u))
+                    }
+                    Op::Div if v == Unit::Count && numbers::is_money(u) => {
+                        Some((x.checked_div(y)?, u))
+                    }
                     Op::Mul
                         if matches!(u, Unknown | DecimalRatio)
                             || matches!(v, Unknown | DecimalRatio) =>
@@ -140,12 +193,39 @@ fn written_value(expr: &str, shown: Unit) -> Option<Decimal> {
             _ => None,
         }
     }
-    let (val, u) = typed(&formula::parse(&formula).ok()?, &leaves)?;
-    if u == Unit::DecimalRatio && shown == Unit::PercentagePoints {
-        val.checked_mul(Decimal::ONE_HUNDRED)
-    } else {
-        numbers::converted(val, u, shown)
+    let tree = formula::parse(&formula).ok()?;
+    let (val, unit) = typed(&tree, &leaves)?;
+    if unit == Unit::DecimalRatio && shown == Unit::Unknown {
+        return Some(val);
     }
+    if unit == Unit::PerShare && shown == Unit::Yuan {
+        return Some(val);
+    }
+    if unit == Unit::DecimalRatio && shown == Unit::PercentagePoints {
+        return val.checked_mul(Decimal::ONE_HUNDRED);
+    }
+    // An explicit final × or ÷ can be the currency conversion itself.
+    // A matching number of units sold or people paid is a business input.
+    if unit != shown && numbers::is_money(unit) && numbers::is_money(shown) {
+        if let Expr::Binary(op, _, rhs) = &tree {
+            if let Expr::Ref(a) = rhs.as_ref() {
+                let (factor, u) = *leaves.get(a.coord.row as usize - 1)?;
+                let scale = match op {
+                    Op::Mul => numbers::converted(Decimal::ONE, unit, shown),
+                    Op::Div => numbers::converted(Decimal::ONE, shown, unit),
+                    _ => None,
+                };
+                if u == Unit::Unknown
+                    && scale == Some(factor)
+                    && (!ledger.stated_quantity(factor)
+                        || leaves[..leaves.len() - 1].iter().any(|(v, _)| *v == factor))
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    numbers::converted(val, unit, shown)
 }
 pub(crate) fn cell_receipt(
     expr: &str,
@@ -274,7 +354,7 @@ fn left(s: &str, end: usize) -> Option<(usize, &str)> {
 }
 // Re-evaluate using a previously computed unrounded intermediate only when its
 // displayed fractional value unambiguously identifies that intermediate.
-fn with_intermediates(expr: &str, ledger: &Ledger) -> Option<Decimal> {
+fn with_intermediates(expr: &str, ledger: &Ledger) -> Option<String> {
     let s = normalized(expr);
     let mut exact = String::new();
     let mut end = 0;
@@ -300,12 +380,60 @@ fn with_intermediates(expr: &str, ledger: &Ledger) -> Option<Decimal> {
         end = n.end();
     }
     exact.push_str(&s[end..]);
-    replaced.then(|| value(&exact)).flatten()
+    replaced.then_some(exact)
 }
 fn rhs_number(s: &str) -> Option<Number> {
     let n = numbers::scan(s).next()?;
     s[..n.start].trim().is_empty().then_some(n)
 }
+// In √(a+b)=√c=d the second equality does not prove the first one.
+// Only compare wholly numeric expressions with a single displayed radicand.
+fn check_roots(lhs: &str, rhs: &str, ledger: &Ledger, out: &mut VerifyReport) {
+    let Some(right) = ["√", "sqrt", "SQRT"]
+        .iter()
+        .find_map(|op| rhs.trim_start().strip_prefix(op))
+    else {
+        return;
+    };
+    let left = normalized(lhs);
+    let Some(inner) = left.strip_prefix("SQRT(").and_then(|x| x.strip_suffix(')')) else {
+        return;
+    };
+    if !inner.chars().all(is_math) || !inner.contains(['+', '-', '*', '/', '^']) {
+        return;
+    }
+    let right = right.trim_start();
+    let bracketed = right.starts_with(['(', '（']);
+    let right = right.trim_start_matches(['(', '（']).trim_start();
+    let Some(n) = rhs_number(right).filter(|n| n.unit == Unit::Unknown) else {
+        return;
+    };
+    let rest = right[n.end..].trim_start();
+    if bracketed && !rest.starts_with([')', '）']) {
+        return;
+    }
+    if rest
+        .trim_start_matches([')', '）'])
+        .trim_start()
+        .starts_with([
+            '+', '-', '−', '－', '×', '÷', '*', '/', '^', '²', '³', '%', '％',
+        ])
+    {
+        return;
+    }
+    let Some(computed) = value(inner) else {
+        return;
+    };
+    if !numbers::rounded(computed, &n)
+        && !with_intermediates(inner, ledger)
+            .as_deref()
+            .and_then(value)
+            .is_some_and(|v| numbers::rounded(v, &n))
+    {
+        out.block(Code::ArithmeticMismatch, lhs, format!("根号内按展示算式复算为{}，与所写{}不一致。请核对交叉项、相关系数和百分数换算，修正代入式后再开方。",computed.normalize(),n.raw));
+    }
+}
+
 pub(crate) fn verify(
     text: &str,
     ctx: &str,
@@ -335,6 +463,9 @@ pub(crate) fn verify(
             continue;
         };
         let tail = marker.end();
+        if !verbal {
+            check_roots(expr, &text[tail..], l, out);
+        }
         let Some(n) = rhs_number(&text[tail..]) else {
             continue;
         };
@@ -368,34 +499,52 @@ pub(crate) fn verify(
         }
         let show_percent = matches!(n.unit, Unit::Percent | Unit::PercentagePoints)
             && !normalized(expr).ends_with("*100");
-        let parents = inputs(expr, l);
-        let want = if pure_math {
-            value(expr).and_then(|v| {
-                if show_percent {
-                    v.checked_mul(Decimal::ONE_HUNDRED)
-                } else {
-                    if numbers::is_money(n.unit)
-                        && !expr.contains(['÷', '/', '^'])
-                        && (!expr.contains(['×', '*']) || expr.contains(['%', '％']))
-                    {
-                        let mut units = parents
-                            .iter()
-                            .flatten()
-                            .map(|i| l.fact(*i).unit)
-                            .filter(|u| numbers::is_money(*u));
-                        if let Some(u) = units.next() {
-                            if units.all(|x| x == u) {
-                                return numbers::converted(v, u, n.unit);
-                            }
-                        }
-                    }
-                    Some(v)
-                }
-            })
+        let scale_money =
+            (numbers::is_money(n.unit) || n.unit == Unit::PerShare) && normal.contains(['*', '/']);
+        // A share count stated only in this sentence can explain the units
+        // of its formula. It cannot establish the underlying number of shares.
+        let mut assumptions = vec![];
+        if scale_money {
+            let clause = prefix
+                .rsplit(['。', '；', ';', '\n'])
+                .next()
+                .unwrap_or_default();
+            assumptions.extend(numbers::scan(clause).filter(|s| {
+                numbers::is_shares(s.unit)
+                    && l.inferred_arithmetic_unit(s.value) == Some(Unit::Unknown)
+                    && numbers::scan(expr).any(|v| v.value == s.value && v.unit == Unit::Unknown)
+            }));
+        }
+        let parents = if assumptions.is_empty() {
+            inputs(expr, l)
         } else {
-            written_value(expr, n.unit)
+            None
         };
-        let Some(mut want) = want else {
+        // Both the displayed formula and the full-precision retry need
+        // to use the same source unit and the same display scale.
+        let evaluate_shown = |formula: &str| {
+            if !pure_math || scale_money {
+                return typed_value(formula, n.unit, l, scale_money, &assumptions);
+            }
+            let amount = value(formula)?;
+            if show_percent {
+                return amount.checked_mul(Decimal::ONE_HUNDRED);
+            }
+            if numbers::is_money(n.unit) && !normal.contains('^') {
+                let mut units = parents
+                    .iter()
+                    .flatten()
+                    .map(|i| l.fact(*i).unit)
+                    .filter(|u| numbers::is_money(*u));
+                if let Some(u) = units.next() {
+                    if units.all(|x| x == u) {
+                        return numbers::converted(amount, u, n.unit);
+                    }
+                }
+            }
+            Some(amount)
+        };
+        let Some(mut want) = evaluate_shown(&normal) else {
             if contains_op {
                 out.issue(
                     Severity::Warning,
@@ -413,16 +562,22 @@ pub(crate) fn verify(
         };
         if !matches(want) && pure_math {
             if let Some(v) = with_intermediates(expr, l)
-                .and_then(|v| {
-                    if show_percent {
-                        v.checked_mul(Decimal::ONE_HUNDRED)
-                    } else {
-                        Some(v)
-                    }
-                })
+                .as_deref()
+                .and_then(evaluate_shown)
                 .filter(|&v| matches(v))
             {
                 want = v;
+            }
+        }
+        if !matches(want) && pure_math {
+            if let Some(full) = l
+                .scenario_check
+                .as_ref()
+                .and_then(|check| check.dcf_rounding(ctx, &normal, &n))
+            {
+                want = full;
+                out.issue(Severity::Warning,Code::ArithmeticMismatch,&text[begin..tail+n.end],
+                    "按未舍入的两项现值相加，总额正确。请用约等号或注明总额由未舍入数计算，避免展示尾差。");
             }
         }
         if !matches(want) {
@@ -497,7 +652,7 @@ pub(crate) fn verify(
                         v.normalize()
                     ),
                 );
-            } else if let Some(p) = inputs(&c[2], l) {
+            } else if let Some(p) = inputs(&c[2], l).filter(|p| l.operands_in_scope(p, ctx)) {
                 let i = l.derive(v, Unit::Percent, &p, &c[2]);
                 l.use_fact(i);
                 covered.push(c.get(0).unwrap().range());
@@ -505,4 +660,129 @@ pub(crate) fn verify(
         }
     }
     covered
+}
+
+/// Check the order of two *written* quantities. Never infer what an implicit
+/// comparator (a forecast, a threshold, an unnamed company) would be worth.
+pub(crate) fn comparisons(text: &str, out: &mut VerifyReport) {
+    use std::cmp::Ordering;
+    for sentence in text.split_inclusive(['。', '；', ';', '\n', '？', '?']) {
+        if sentence.ends_with(['？', '?'])
+            || patterns::denial().is_match(sentence)
+            || sentence.contains([
+                '“', '”', '「', '」', '"', '若', '假', '如', '否', '未', '不',
+            ])
+            || [
+                "阈值", "门槛", "条件", "原话", "转述", "反例", "声称", "除非", "能否", "一旦",
+                "假设", "须", "需要",
+            ]
+            .iter()
+            .any(|w| sentence.contains(w))
+        {
+            continue;
+        }
+        // Parenthesised changes decorate, but do not replace, their amounts.
+        let amounts: Vec<_> = numbers::scan(sentence)
+            .filter(|n| !numbers::metadata(sentence, n))
+            .filter(|n| {
+                !(n.unit == Unit::Percent
+                    && sentence[..n.start].trim_end().ends_with(['(', '（'])
+                    && sentence[n.end..].trim_start().starts_with([')', '）']))
+            })
+            .collect();
+        for pair in amounts.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let mut mid = sentence[a.end..b.start].trim();
+            let mut end = b.end;
+            // A naked magnitude can only be compared to the same written
+            // magnitude. It does not supply a currency for evidence matching.
+            if a.unit == Unit::Unknown || b.unit == Unit::Unknown {
+                let Some(scale) = ["万亿", "亿", "万"].into_iter().find(|scale| {
+                    mid.starts_with(scale) && sentence[b.end..].trim_start().starts_with(scale)
+                }) else {
+                    continue;
+                };
+                if a.unit != b.unit {
+                    continue;
+                }
+                let tail = &sentence[b.end..].trim_start()[scale.len()..];
+                if tail.starts_with(char::is_alphabetic) {
+                    continue;
+                }
+                end = sentence.len() - tail.len();
+                mid = mid[scale.len()..].trim_start();
+            }
+            if sentence[end..]
+                .trim_start()
+                .starts_with(char::is_alphabetic)
+                || a.unit == Unit::Count
+                || sentence[b.end..]
+                    .trim_start()
+                    .starts_with(['+', '-', '×', '÷', '*', '/', '^', '−', '－'])
+            {
+                continue;
+            }
+            let Some(right) = numbers::converted(b.value, b.unit, a.unit) else {
+                continue;
+            };
+            if let Some(rest) = mid.strip_prefix(['(', '（']) {
+                let Some((note, tail)) = rest.split_once([')', '）']) else {
+                    continue;
+                };
+                if !numbers::scan(note).any(|n| {
+                    n.unit == Unit::Percent
+                        && note[..n.start].trim().is_empty()
+                        && note[n.end..].trim().is_empty()
+                }) {
+                    continue;
+                }
+                mid = tail.trim();
+            }
+            mid = mid.trim_start_matches(['，', ',']).trim_start();
+            let Some((operator, expected)) = [
+                ("高于", Ordering::Greater),
+                ("大于", Ordering::Greater),
+                ("低于", Ordering::Less),
+                ("小于", Ordering::Less),
+                (">", Ordering::Greater),
+                ("＞", Ordering::Greater),
+                ("<", Ordering::Less),
+                ("＜", Ordering::Less),
+            ]
+            .into_iter()
+            .find(|(op, _)| mid.starts_with(op)) else {
+                continue;
+            };
+            let label = mid[operator.len()..].trim();
+            if pe_core::Currency::parse(&sentence[..a.start]) != pe_core::Currency::parse(label) {
+                continue;
+            }
+            // Only a short intervening label is allowed. No second predicate,
+            // formula or currency qualifier can change the comparison.
+            if label.chars().count() > 12
+                || !label.chars().all(|x| x.is_alphabetic() || x == ' ')
+                || label.contains([
+                    '增', '减', '升', '降', '涨', '跌', '超', '达', '约', '率', '至', '需', '差',
+                    '倍', '预', '比',
+                ])
+            {
+                continue;
+            }
+            if a.value.cmp(&right) != expected {
+                let relation = match a.value.cmp(&right) {
+                    Ordering::Greater => "大于",
+                    Ordering::Less => "小于",
+                    Ordering::Equal => "等于",
+                };
+                out.block(
+                    Code::ArithmeticMismatch,
+                    &sentence[a.start..end],
+                    format!(
+                        "按所列数值换算后，{}{}{}。请核对比较方向。",
+                        a.raw, relation, b.raw
+                    ),
+                );
+            }
+        }
+    }
 }

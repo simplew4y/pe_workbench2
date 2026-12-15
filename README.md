@@ -1,6 +1,12 @@
-# PE Workbench
+# PE Workbench · M6.1.2
 
 一个本地运行的 Rust 投研工作台，用来核对财务材料、完成多轮问答、发布带证据的报告，并将已确认的公告数据经人工审批写入 Excel 工作副本。[架构与交付边界](docs/architecture.md)
+
+[投研工作流与情景测算](docs/research.md)介绍如何从附件查原文、复核假设，以及在本机比较现金流折现、量价与毛利、产能与良率和组合风险。
+
+普通聊天只展示最终答文。需要精简时先压缩，再审校选中的正文。压缩失败会保留原文送审。AI 提出疑点并完成修订后，先核对算式和引用，再把原问题、原审校意见和修订稿发给同一模型逐项核对一次。只提示剩余疑点，不循环修改。审校中断、修订失败或明确的核验错误会另行说明。原件索引和引用按实际读取回执核对，答文仍有疑点时也能回到已核实的出处。正式报告和 Excel 写回沿用独立的发布和审批要求。
+
+网页版新会话默认开启「深度思考」（高档）。在输入框下方切换到「普通」后，该会话会保留你的选择。下次新建会话仍默认开启深度思考。
 
 ## 首次运行
 
@@ -42,10 +48,12 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 | `PE_DATA_DIR` | `data_rs/` | 项目数据、SQLite、材料与导出 |
 | `PE_WEB_DIR` | `web/` | 静态前端目录 |
 | `PE_MODEL` | `deepseek-flash` | 上游接受的模型 ID |
+| `PE_API_STYLE` | `auto` | 根据模型 ID 的末段判断请求格式，以 `deepseek`、`qwen` 开头时使用相应格式，其他名称采用通用格式。也可指定 `deepseek`、`qwen` 或 `openai`。 |
 | `PE_ENDPOINT` | `https://api.deepseek.com/chat/completions` | OpenAI 兼容聊天接口的完整 URL，包括路径 |
 | `PE_API_KEY` | 空 | 显式提供给所选模型端点的 Bearer 密钥，优先于官方密钥 |
 | `DEEPSEEK_API_KEY` | 空 | 仅在源为 `https://api.deepseek.com` 且没有显式密钥时使用；更换域名、协议或非默认端口均不会继承 |
-| `PE_ASYNC_CHAT_AUDIT` | `1` | 普通聊天在本地核验后先交付待审正文，随后推送审校与修订；设为 `0` 使用同步链路 |
+| 普通聊天 | 后台核验 | 完成后只展示一份答文。核验有疑点时保留可读正文并标出原因。审校中断时明确提示尚未核实。`PE_ASYNC_CHAT_AUDIT` 的两种取值都不会提前展示答案。 |
+| `PE_PUBLIC_DNS_FALLBACK` | `1` | 仅在公开 HTTPS 域名全部被解析到 198.18.0.0/15 时，向 [Cloudflare 解析服务](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)复查域名的 A 记录。设为 0 可禁止这一步。 |
 | `PE_ENABLE_WEB` | `1` | 允许联网工具；离线演示设为 `0` 并指定本机模型端点 |
 | `PE_SCHEDULER_INTERVAL_MS` | `30000` | 检查跟踪任务的间隔，必须为正整数，单位毫秒 |
 | `PE_ASR_ENABLED` | `0` | 开关音视频转文字服务 |
@@ -54,15 +62,20 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 
 例如，使用自定义网关时，将 `PE_ENDPOINT` 设为该网关给出的完整聊天 URL，`PE_MODEL` 设为该网关的模型 ID，`PE_API_KEY` 填入它签发的密钥。地址和模型名由操作者选择，网关自己的密钥要与地址一起更换。
 
+更换模型前先核对端点、模型和密钥。自定义别名可显式指定请求格式。`qwen` 按[百炼兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)传递 `enable_thinking`，开启思考时在本机解析审校结果。`openai` 省略供应商思考参数。仅 `deepseek` 格式启用 DeepSeek 专用搜索、读取工具，其他格式仍可使用通用联网工具和公告目录。具体模型须支持工具调用和所选格式，适配请求格式无法保证回答质量。
+
+模型连接中断、超时或遇到临时服务错误时，程序会等待 1 秒和 3 秒，最多自动重试两次当前请求。页面显示重试进度，随时可以停止。服务方可能对中断前的生成和重试分别计费。详见[核查边界](docs/research.md#核查边界)。
+
 ## 构建与测试
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_NET_OFFLINE=true
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release -p pe-server -p pe-agent
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+python -m unittest discover -s runtime -v
+cargo build --release --locked --offline -p pe-server -p pe-agent
 ```
 
 测试中模型、检索与转写请求由本机模拟端点响应，HTTP 和浏览器测试需要回环端口。浏览器库可在 Node 的模块解析路径中提供，也可显式设置位置。PDF worker 使用开发环境已有的 `target/research-venv/bin/python`，否则调用 `PATH` 中的 `python3`；启动脚本会将仓库 `.venv/bin` 加入 `PATH`。
@@ -75,8 +88,8 @@ cargo build --release -p pe-server -p pe-agent
 | CLI · `PE_LLM_ENDPOINT` | 同官方聊天地址 | CLI 使用的完整模型 URL，任务清单可覆盖 |
 | CLI · `PE_LLM_API_KEY` | 空 | 自定义非回环 HTTPS 端点密钥；CLI 访问官方源使用 `DEEPSEEK_API_KEY`，本机模拟端点免密钥 |
 | CLI · `PE_TOOL_THINKING`、`PE_PRIMARY_THINKING` | 均为 `off` | 工具阶段、主回答阶段的思考档位，可选 `off/low/high` |
-| CLI · `PE_AUDIT_THINKING`、`PE_REPAIR_THINKING` | 均为 `low` | 独立审校、修订阶段的思考档位 |
-| CLI · `PE_ASYNC_CHAT_AUDIT`、`PE_ENABLE_WEB` | CLI 均为 `0` | 可通过环境或任务清单单独开启；表上方的默认值适用于服务 |
+| CLI · `PE_AUDIT_THINKING`、`PE_REPAIR_THINKING` | 审校 `low`，聊天修订 `off`，报告修订 `low` | 显式设置修订档位时同时作用于聊天与报告。思考模式单次输出上限 16,384 token |
+| CLI · `PE_ASYNC_CHAT_AUDIT`、`PE_ENABLE_WEB` | CLI 均为 `0` | 前者设为 1 时，简短查数也会独立复核。后者启用网页工具。标准输出只发工具进度、终态和遥测位置。 |
 | CLI · `PYTHON_BIN` | 按上述 PDF worker 规则选择 | 显式指定 CLI 的 Python 解释器 |
 | 浏览器测试 · `PE_PLAYWRIGHT_PATH` | Node 可解析的 Playwright，或本机工具缓存 | 指向 Playwright 模块入口文件 |
 | 浏览器测试 · `PE_CHROME_PATH` | macOS 已装的 Chrome，或 Playwright 的 Chromium | 指向浏览器可执行文件 |

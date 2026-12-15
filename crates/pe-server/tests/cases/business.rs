@@ -406,7 +406,8 @@ async fn approvals_excel_labels_atomic_decision_reject_and_cross_project() -> Re
 }
 
 const FINDING: &str = r#"{"material":true,"summary":"回款节点已变化，详见绑定的会议记录。"}"#;
-const QUIET: &str = r#"{"material":false,"summary":"本次没有发现新的回款变化。"}"#;
+const QUIET: &str =
+    r#"{"material":false,"evidenceSufficient":true,"summary":"本次没有发现新的回款变化。"}"#;
 #[tokio::test]
 async fn watch_enabled_check_history_refresh_scheduled_quiet_read_and_delete() -> Result<()> {
     let (held, gate) = hold(QUIET);
@@ -420,6 +421,10 @@ async fn watch_enabled_check_history_refresh_scheduled_quiet_read_and_delete() -
             Script::text(APPROVE),
             Script::text("应当回访负责人。"),
             Script::text(APPROVE),
+            Script::calls(
+                vec![("text_read", json!({"file":"minutes.txt"}))],
+                "重读会议记录",
+            ),
             held,
             Script::text(APPROVE),
         ],
@@ -539,7 +544,7 @@ async fn watch_enabled_check_history_refresh_scheduled_quiet_read_and_delete() -
         final_view["watch"]["counts"],
         json!({"unread":0,"findings":1})
     );
-    assert_eq!(a.mock.requests().len(), 7);
+    assert_eq!(a.mock.requests().len(), 8);
     assert_eq!(a.http.delete(a.url(&path)).send().await?.status(), 200);
     assert_eq!(e.until("watch.deleted").await?["id"], id);
     assert!(a.get("/api/watch").await?["watch"].is_null());
@@ -553,19 +558,15 @@ async fn trace_real_delivery_and_review_judge_confirm_cancel_archive_isolation()
     let mut session = a.events(Some(&s)).await?;
     let mut global = a.events(None).await?;
     let turn = a.send(&s, "如何判断回款？").await?;
-    session.until("turn.delivered").await?;
-    let first = a.get("/api/trace/current").await?;
-    assert_eq!(first["entries"][0]["stage"], "delivery");
-    assert_eq!(first["entries"][0]["runId"], turn["turnId"]);
+    session.until("turn.verifying").await?;
+    assert_eq!(a.get("/api/trace/current").await?["entries"], json!([]));
     gate.notify_one();
-    session.until("turn.audit_updated").await?;
+    session.until("turn.delivered").await?;
     let complete = a.get("/api/trace/current").await?;
-    assert_eq!(complete["summary"]["total"], 2);
-    assert_eq!(complete["entries"][1]["stage"], "audit");
-    assert!(complete["entries"][1]["summary"]
-        .as_str()
-        .unwrap()
-        .contains("reviewed"));
+    assert_eq!(complete["summary"]["total"], 1);
+    assert_eq!(complete["entries"][0]["stage"], "delivery");
+    assert_eq!(complete["entries"][0]["runId"], turn["turnId"]);
+    assert_eq!(complete["entries"][0]["summary"], "应留意合同回款。");
     let record = write(
         &a,
         "/api/trace/record",
@@ -619,7 +620,7 @@ async fn trace_real_delivery_and_review_judge_confirm_cancel_archive_isolation()
             [],
             |r| r.get::<_, usize>(0)
         )?,
-        3
+        2
     );
     Ok(())
 }
@@ -744,6 +745,64 @@ async fn restore_archived_report_records_version_without_rewriting_delivered_fil
 }
 
 #[tokio::test]
+async fn watch_requires_new_evidence_and_rebuilds_valuation_focus() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text(r#"{"material":false,"summary":"资料不足，暂无法判断。"}"#),
+        Script::text(APPROVE),
+        Script::text(QUIET),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let mut st = json!({"subject":{"company":"星河科技"},"valuations":[{"scenario":"base","value":12}],
+        "sensitivities":[{"driver":"回款率","impact_percent":3},{"driver":"毛利率","impact_percent":-12}],
+        "falsifiers":[{"id":"F1","metric":"回款率","threshold":"75"}]});
+    a.upload("analysis-state.json", serde_json::to_vec(&st)?)
+        .await?;
+    let view = a.get("/api/watch").await?;
+    assert_eq!(view["detection"]["company"], "星河科技");
+    assert_eq!(
+        view["detection"]["focus"]["sensitivities"][0]["driver"],
+        "毛利率"
+    );
+    let watch = write(&a, "/api/watch", json!({"enabled":true}), 201).await?;
+    assert_eq!(watch["watch"]["brief"]["valuation"]["base"]["value"], 12);
+    assert_eq!(watch["watch"]["brief"]["falsifiers"][0]["id"], "F1");
+    let path = format!("/api/watch/{}", watch["watch"]["id"].as_str().unwrap());
+    st["valuations"][0]["value"] = json!(15);
+    a.upload("analysis-state.json", serde_json::to_vec(&st)?)
+        .await?;
+    let refreshed = write(&a, &format!("{path}/refresh"), json!({}), 200).await?;
+    assert_eq!(
+        refreshed["watch"]["brief"]["valuation"]["base"]["value"],
+        15
+    );
+    let mut events = a.events(None).await?;
+    for _ in 0..2 {
+        write(&a, &format!("{path}/check"), json!({}), 202).await?;
+        notice_event(
+            &mut events,
+            "watch.updated",
+            "watch",
+            "status",
+            &json!("checking"),
+        )
+        .await?;
+        let end = notice_event(
+            &mut events,
+            "watch.updated",
+            "watch",
+            "status",
+            &json!("idle"),
+        )
+        .await?;
+        assert_eq!(end["lastCheck"]["status"], "insufficient", "{end}");
+        assert!(end["lastCheck"]["result"]["material"].is_null());
+        assert_eq!(end["lastCheck"]["result"]["evidenceSufficient"], false);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn daily_watch_requires_read_evidence_for_findings_and_moves_next_deep_time() -> Result<()> {
     let a = Server::configured(
         vec![
@@ -816,10 +875,10 @@ async fn reset_during_background_review_keeps_archived_turn_archived() -> Result
     let s = a.session().await?;
     let mut events = a.events(Some(&s)).await?;
     a.send(&s, "如何检查？").await?;
-    events.until("turn.delivered").await?;
+    events.until("turn.verifying").await?;
     write(&a, "/api/trace/current/reset", json!({}), 200).await?;
     gate.notify_one();
-    events.until("turn.audit_updated").await?;
+    events.until("turn.delivered").await?;
     assert_eq!(a.get("/api/trace/current").await?["entries"], json!([]));
     Ok(())
 }
@@ -840,5 +899,39 @@ async fn approval_labels_follow_the_proposed_base_hash_after_new_upload() -> Res
     assert_eq!(row["materialId"], "model.xlsx");
     assert_eq!(row["baseVersion"], 1);
     assert_eq!(row["rowLabels"]["IS!B2"], "营业收入");
+    Ok(())
+}
+
+#[tokio::test]
+async fn locally_rechecked_plan_text_stays_in_chat_only() -> Result<()> {
+    let body = "计划中的未确认判断。";
+    let a = Server::start(vec![
+        Script::text("最初的判断。"),
+        Script::text(REJECT),
+        Script::text(body),
+    ])
+    .await?;
+    let mut e = a.events(None).await?;
+    let plan = write(
+        &a,
+        "/api/plans",
+        json!({"title":"调查","prompt":"分析回款情况","enabled":false,"intervalMs":60000}),
+        201,
+    )
+    .await?;
+    let id = plan["id"].as_str().unwrap();
+    write(&a, &format!("/api/plans/{id}/run"), json!({}), 202).await?;
+    let notice = e.until("notification.created").await?;
+    let result = &a.get("/api/plans").await?[0]["lastResult"];
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["status"], "locally_rechecked");
+    assert!(!notice.to_string().contains(body) && !result.to_string().contains(body));
+    let m = &a.state(plan["sessionId"].as_str().unwrap()).await?["messages"][1];
+    assert_eq!(m["text"], body);
+    assert_eq!(result["message"], m["reason"]);
+    assert!(m["reviewNotice"].is_null());
+    assert_eq!(m["verificationStatus"], "locally_rechecked");
+    assert_eq!(m["timing"]["reconcile_calls"], 0);
+    assert_eq!(a.mock.requests().len(), 3);
     Ok(())
 }

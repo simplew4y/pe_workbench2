@@ -272,6 +272,14 @@ export function renderTraceHitl(options = {}) {
     hide();
     return;
   }
+  // Ordinary deliveries also create trace entries. A request for a price
+  // judgment belongs in the trace workflow, not under every research reply.
+  const inTrace = state.panelTab === 'files' && state.filter === 'trace';
+  const entry = data.pendingJudgment?.entry ?? data.focus;
+  if (!inTrace && entry?.kind !== 'proposed') {
+    hide();
+    return;
+  }
   const reveal = options.reveal === true;
 
   if (data.pendingJudgment) {

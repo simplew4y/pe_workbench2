@@ -32,7 +32,7 @@ fn staged(body: &str) -> Script {
 fn assert_low(req: &Value) {
     assert_eq!(req["thinking"]["type"], "enabled");
     assert_eq!(req["reasoning_effort"], "low");
-    assert!(req["max_tokens"].as_u64().unwrap() >= 8192);
+    assert_eq!(req["max_tokens"], 16_384);
     assert_eq!(req["stream"], true);
 }
 fn assert_off(req: &Value) {
@@ -42,6 +42,12 @@ fn assert_off(req: &Value) {
 }
 fn audit(req: &Value) -> bool {
     req["response_format"]["type"] == "json_object"
+}
+fn audited_text(req: &Value) -> String {
+    assert!(audit(req));
+    let packet: Value =
+        serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+    packet["draft"].as_str().unwrap().into()
 }
 
 #[tokio::test]
@@ -73,7 +79,13 @@ async fn xlsx_followup_parallel_tools_zero_audits_and_live_ttft() {
         .unwrap();
     let b = agent.turn(bound("Q2", Q2), token, sink).await.unwrap();
     for (out, body) in [(&a, A1), (&b, A2)] {
-        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+        assert_eq!(
+            out.status,
+            Status::Completed,
+            "{} {:?}",
+            out.reason,
+            out.verification
+        );
         assert_eq!(out.text, body);
         assert!(out.verification.can_skip_llm_audit);
         assert_eq!(out.timing.audit_calls, 0);
@@ -221,7 +233,7 @@ async fn deepseek_stream_reasoning_round_trip_only_within_turn() {
 }
 
 #[tokio::test]
-async fn l0_repairs_dividend_and_root_then_independent_review_can_return_once() {
+async fn l0_and_review_issues_share_one_targeted_revision() {
     let dir = root();
     let f = dir.path().join("五粮液.txt");
     std::fs::write(&f, "2024年度每10股派发现金红利31.69元（含税）。").unwrap();
@@ -229,10 +241,9 @@ async fn l0_repairs_dividend_and_root_then_independent_review_can_return_once() 
     let mock = Mock::new(vec![
         Script::calls(vec![("text_read", json!({"file":"五粮液.txt"}))], "读原件"),
         Script::text("五粮液每股31.69元。波动率 √0.0075=10%。"),
-        Script::text(repaired),
         Script::text(REJECT),
         Script::text(&format!("{repaired}剩余应收及存货须分别核对。")),
-        Script::text(APPROVE),
+        Script::checked("剩余应收及存货须分别核对"),
     ])
     .await;
     let mut agent = mock.agent(dir.path());
@@ -243,21 +254,26 @@ async fn l0_repairs_dividend_and_root_then_independent_review_can_return_once() 
         .turn(t, CancellationToken::new(), events().0)
         .await
         .unwrap();
-    assert_eq!(a.status, Status::Completed, "{}", a.reason);
-    assert_eq!((a.timing.repair_calls, a.timing.audit_calls), (2, 2));
+    assert_eq!(a.status, Status::RevisionChecked, "{}", a.reason);
+    assert_eq!((a.timing.repair_calls, a.timing.audit_calls), (1, 1));
     assert!(a.verification.blocking_issues.is_empty());
     let r = mock.requests();
     let packet = r[2]["messages"].to_string();
     for code in [Code::DividendScaleMismatch, Code::ArithmeticMismatch] {
         assert!(packet.contains(&format!("{code:?}")), "{packet}");
     }
-    assert_eq!(a.audit.len(), 2);
+    assert_eq!(a.audit.len(), 1);
     assert!(matches!(a.audit[0], AuditVerdict::Rejected(_)));
-    assert_eq!(a.audit[1], AuditVerdict::Approved);
+    assert!(r[3]["messages"]
+        .to_string()
+        .contains("DividendScaleMismatch"));
+    assert!(r[3]["messages"].to_string().contains("剩余金额"));
+    assert!(a.text.contains(repaired));
+    assert!(pe_agent::released_answer(&json!(a)).is_none());
 }
 
 #[tokio::test]
-async fn approved_answer_keeps_once_shortened_text_and_exact_overage() {
+async fn once_shortened_chat_is_audited_on_its_exact_bytes_even_when_still_over_limit() {
     let dir = root();
     let base = A1;
     let visible = pe_verify::markdown::visible_char_count(base);
@@ -266,8 +282,8 @@ async fn approved_answer_keeps_once_shortened_text_and_exact_overage() {
     let mock = Mock::new(vec![
         Script::calls(vec![range("IS!B2")], "查数"),
         Script::text(&long),
-        Script::text(APPROVE),
         Script::text(&next),
+        Script::text(APPROVE),
     ])
     .await;
     let mut agent = mock.agent(dir.path());
@@ -290,19 +306,197 @@ async fn approved_answer_keeps_once_shortened_text_and_exact_overage() {
         .iter()
         .any(|x| x.contains("IS!B2")));
     let r = mock.requests();
-    assert!(r[0]["messages"].to_string().contains("320 字"));
-    assert!(r[0]["messages"].to_string().contains("禁止宽"));
+    assert!(r[0]["messages"].to_string().contains("按 240 字"));
+    assert!(r[0]["messages"].to_string().contains("避免宽"));
     assert_eq!(r.len(), 4);
-    let prompt = r[3]["messages"][0]["content"].as_str().unwrap();
-    assert!(
-        prompt.contains("当前 650 字") && prompt.contains("目标 340 字") && prompt.contains("48%")
+    assert_eq!(audited_text(&r[3]), next);
+    assert_eq!(
+        out.reviewed_sha256.as_ref(),
+        Some(&out.verification.draft_sha256)
     );
-    assert_off(&r[3]);
-    assert!(r[3].get("tools").is_none());
-    assert!(r[3]["messages"][1]["content"]
+    assert_eq!(pe_agent::released_answer(&json!(out)), Some(next.as_str()));
+    assert_eq!(out.timing.repair_calls, 0);
+    assert_eq!(out.timing.reconcile_calls, 0);
+    let prompt = r[2]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        prompt.contains("当前 650 字") && prompt.contains("目标 272 字") && prompt.contains("59%")
+    );
+    assert_off(&r[2]);
+    assert!(r[2].get("tools").is_none());
+    assert!(r[2]["messages"][1]["content"]
         .as_str()
         .unwrap()
         .ends_with(&long));
+}
+
+#[tokio::test]
+async fn compression_cannot_turn_a_draft_into_an_unaudited_lookup() {
+    let dir = root();
+    let long = format!("{A1}{}", "背景".repeat(100));
+    let mock = Mock::new(vec![
+        Script::calls(vec![range("IS!B2")], "查数"),
+        Script::text(&long),
+        Script::text(A1),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut agent = mock.agent(dir.path());
+    agent.import(book()).unwrap();
+    let mut turn = bound("short-lookup", Q1);
+    turn.limit = Some(100);
+    let out = agent
+        .turn(turn, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert!(out.verification.can_skip_llm_audit);
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.timing.audit_calls, 1);
+    assert_eq!(out.timing.compression_calls, 1);
+    assert_eq!(out.timing.revision_rounds, 0);
+    assert_eq!(audited_text(&mock.requests()[3]), A1);
+    let saved = &agent.history().unwrap()[0];
+    assert_eq!(pe_agent::released_answer(saved), Some(A1));
+    assert_eq!(
+        saved["reviewed_sha256"],
+        pe_verify::publish::hash(A1.as_bytes())
+    );
+    for (key, value) in [
+        ("reviewed_sha256", Value::Null),
+        (
+            "reviewed_sha256",
+            json!(pe_verify::publish::hash(long.as_bytes())),
+        ),
+        ("audit", json!([])),
+    ] {
+        let mut stale = saved.clone();
+        stale[key] = value;
+        assert!(pe_agent::released_answer(&stale).is_none());
+    }
+}
+
+#[tokio::test]
+async fn revision_does_not_acquire_a_lookup_skip_even_when_short_candidate_could_skip() {
+    for asynchronous in [false, true] {
+        let dir = root();
+        let long = format!("{A1}{}", "背景".repeat(100));
+        let flipped = format!("{long} 公司已盈利。");
+        let short = format!("{A1} 公司已盈利。");
+        let mock = Mock::new(vec![
+            Script::calls(vec![range("IS!B2")], "查数"),
+            Script::text(&flipped),
+            Script::text(&short),
+            Script::text(r#"{"pass":false,"issues":["收入不能证明盈利"]}"#),
+            Script::text(A1),
+            Script::checked("甲公司2024年营业收入"),
+        ])
+        .await;
+        let mut cfg = mock.config(dir.path());
+        cfg.async_chat_audit = asynchronous;
+        let mut agent = ResearchAgent::open(cfg).unwrap();
+        agent.import(book()).unwrap();
+        let mut turn = bound("short", Q1);
+        turn.limit = Some(100);
+        let out = agent
+            .turn(turn, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        agent.finish_background().await.unwrap();
+        assert_eq!(out.status, Status::RevisionChecked);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(audited_text(&requests[3]), short);
+        let h = agent.history().unwrap();
+        assert_eq!(h[0]["text"], A1);
+        assert_eq!(h[0]["status"], "revision_checked");
+        assert_eq!(h[0]["timing"]["compression_calls"], 1);
+        assert_eq!(h[0]["timing"]["repair_calls"], 1);
+        assert_eq!(h[0]["timing"]["reconcile_calls"], 1);
+        assert_eq!(
+            h[0]["reviewed_sha256"],
+            pe_verify::publish::hash(short.as_bytes())
+        );
+        assert_eq!(h[0]["timing"]["revision_rounds"], 1);
+        assert_eq!(h[0]["verification"]["can_skip_llm_audit"], true);
+        assert_eq!(pe_agent::released_answer(&h[0]), None);
+        assert_eq!(pe_agent::qualified_answer(&h[0]).unwrap().0, A1);
+    }
+}
+
+#[tokio::test]
+async fn overlong_draft_with_a_known_error_goes_directly_to_review_and_one_repair() {
+    let dir = root();
+    let bad = format!("√0.0075=10%。{}", "需要注意。".repeat(20));
+    let fixed = "√0.0075 约为 8.66%。";
+    let mock = Mock::new(vec![
+        Script::text(&bad),
+        Script::text(r#"{"pass":false,"issues":["平方根计算有误"]}"#),
+        Script::text(fixed),
+        Script::checked("8.66%"),
+    ])
+    .await;
+    let out = mock
+        .agent(dir.path())
+        .turn(
+            TurnRequest::new("hard", "复算波动率并解释结果，限30字。"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::RevisionChecked, "{}", out.reason);
+    assert_eq!(out.text, fixed);
+    assert_eq!(audited_text(&mock.requests()[1]), bad);
+    assert_eq!(out.timing.compression_calls, 0);
+    assert_eq!(
+        (out.timing.repair_calls, out.timing.reconcile_calls),
+        (1, 1)
+    );
+    assert_eq!(mock.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn unavailable_review_or_failed_edit_never_replaces_the_readable_answer() {
+    for tail in [
+        vec![Script::truncated()],
+        vec![Script::text(REJECT), Script::truncated()],
+        vec![Script::text(REJECT), Script::text("正在生成...")],
+        vec![Script::text(REJECT), Script::text(REJECT)],
+    ] {
+        let dir = root();
+        let long = "缺少成本数据，不能判断是否盈利。";
+        let mut scripts = vec![Script::text(long), Script::truncated()];
+        let count = scripts.len() + tail.len();
+        scripts.extend(tail);
+        let mock = Mock::new(scripts).await;
+        let mut cfg = mock.config(dir.path());
+        cfg.async_chat_audit = true;
+        let mut agent = ResearchAgent::open(cfg).unwrap();
+        let (sink, log) = events();
+        let out = agent
+            .turn(
+                TurnRequest::new("p", "能否判断盈利？限8字"),
+                CancellationToken::new(),
+                sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Partial);
+        assert_eq!(mock.requests().len(), count);
+        assert_eq!(out.timing.compression_calls, 1);
+        assert_eq!(audited_text(&mock.requests()[2]), long);
+        let h = agent.history().unwrap();
+        assert_eq!(h[0]["text"], long);
+        assert_eq!(h[0]["verification"], json!(out.verification));
+        assert_ne!(h[0]["status"], "completed");
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::TurnDelivered { .. }))
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
@@ -316,8 +510,8 @@ async fn arithmetic_or_source_loss_in_compression_preserves_best_full_markdown()
         let mock = Mock::new(vec![
             Script::calls(vec![range("IS!B2")], "查数"),
             Script::text(&long),
-            Script::text(APPROVE),
             Script::text(&bad),
+            Script::text(APPROVE),
         ])
         .await;
         let mut agent = mock.agent(dir.path());
@@ -330,6 +524,8 @@ async fn arithmetic_or_source_loss_in_compression_preserves_best_full_markdown()
             .unwrap();
         assert_eq!(a.status, Status::Completed);
         assert_eq!(a.text, long);
+        assert_eq!(audited_text(&mock.requests()[3]), long);
+        assert_eq!(pe_agent::released_answer(&json!(a)), Some(long.as_str()));
         assert_eq!(a.timing.compression_calls, 1);
         assert!(a.verification.blocking_issues.is_empty());
         assert!(a.verification.over_limit_by > 0);
@@ -435,7 +631,12 @@ async fn unavailable_rejected_and_unresolved_hard_errors_never_publish() {
         assert!(!dir.path().join("exports").exists());
     }
     let dir = root();
-    let mock = Mock::new(vec![staged("√0.0075=10%"), Script::text("√0.0075=10%")]).await;
+    let mock = Mock::new(vec![
+        staged("√0.0075=10%"),
+        Script::text(APPROVE),
+        Script::text("√0.0075=10%"),
+    ])
+    .await;
     let a = mock
         .agent(dir.path())
         .turn(
@@ -447,15 +648,15 @@ async fn unavailable_rejected_and_unresolved_hard_errors_never_publish() {
         .unwrap();
     assert_eq!(a.status, Status::Partial);
     assert_eq!(a.timing.repair_calls, 1);
-    assert_eq!(a.timing.audit_calls, 0);
+    assert_eq!(a.timing.audit_calls, 1);
     assert!(!dir.path().join("exports").exists());
 }
 
 #[tokio::test]
-async fn pending_is_durable_before_background_verdict() {
+async fn only_terminal_answer_is_committed_even_for_legacy_async_hosts() {
     for (verdict, status) in [
         (APPROVE, Status::Completed),
-        (REJECT, Status::ReviewedWithIssues),
+        (REJECT, Status::RevisionChecked),
     ] {
         let dir = root();
         let gate = Arc::new(Notify::new());
@@ -463,33 +664,54 @@ async fn pending_is_durable_before_background_verdict() {
         review.hold = Some(gate.clone());
         let mut scripts = vec![Script::text("须核查应收周转。"), review];
         if verdict == REJECT {
-            scripts.extend([Script::text("须核查应收周转和账龄。"), Script::text(REJECT)]);
+            scripts.push(Script::text("应收和存货分别剩余25、15，须核查账龄和库龄。"));
+            scripts.push(Script::checked("应收和存货分别剩余25、15"));
         }
         let mock = Mock::new(scripts).await;
         let mut cfg = mock.config(dir.path());
         cfg.async_chat_audit = true;
-        let mut agent = ResearchAgent::open(cfg).unwrap();
-        let a = agent
-            .turn(
-                TurnRequest::new("p", "评价经营风险"),
-                CancellationToken::new(),
-                events().0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(a.status, Status::Pending);
-        assert_eq!(agent.history().unwrap()[0], json!(a));
-        assert_eq!(a.timing.audit_calls, 0);
+        let mut agent = ResearchAgent::open(cfg.clone()).unwrap();
+        let (sink, log) = events();
+        let handle = tokio::spawn(async move {
+            agent
+                .turn(
+                    TurnRequest::new("p", "评价经营风险"),
+                    CancellationToken::new(),
+                    sink,
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while mock.requests().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let reopened = ResearchAgent::open(cfg).unwrap();
+        assert!(reopened.history().unwrap().is_empty());
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TurnDelivered { .. })));
         gate.notify_one();
-        agent.finish_background().await.unwrap();
-        let h = agent.history().unwrap();
-        assert_eq!(h[0]["status"], json!(status));
+        let out = handle.await.unwrap();
+        assert_eq!(out.status, status);
+        assert_eq!(out.timing.audit_calls, 1);
+        assert_eq!(out.timing.revision_rounds, u32::from(verdict == REJECT));
+        assert_eq!(out.timing.reconcile_calls, u32::from(verdict == REJECT));
+        assert_eq!(reopened.history().unwrap(), [json!(out)]);
+        assert!(out.pending_delivery_ms.is_none());
         assert_eq!(
-            h[0]["timing"]["audit_calls"],
-            if verdict == REJECT { 2 } else { 1 }
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::TurnDelivered { .. }))
+                .count(),
+            1
         );
-        assert_eq!(h[0]["text"], a.text);
-        assert_eq!(h[0]["pending_delivery_ms"], a.timing.total_ms);
     }
 }
 
@@ -569,16 +791,25 @@ async fn tools_enforce_bindings_and_retain_native_receipts() {
         .turn(t, CancellationToken::new(), events().0)
         .await
         .unwrap();
-    assert_eq!(a.timing.tool_calls, 8);
-    assert!(a.sources[..4].iter().all(|s| s.ok), "{:?}", a.sources);
-    assert!(!a.sources[0].result["cells"].as_array().unwrap().is_empty());
-    assert!(a.sources[1].result["scenario_targets"][0]["reliable"] == true);
-    assert_eq!(a.sources[2].result["value"], "10000");
-    assert!(a.sources[3].result["text"]
+    // The host now reads the attached document before asking the model.
+    assert_eq!(a.timing.tool_calls, 10);
+    assert_eq!(a.sources[0].args["mode"], "locate");
+    assert_eq!(a.sources[1].args["mode"], "page");
+    assert!(mock.requests()[0]["messages"]
+        .to_string()
+        .contains("Revenue 100"));
+    let requested = &a.sources[2..];
+    // The rejected report_save call counts as a tool call, never as evidence.
+    assert_eq!(requested.len(), 7);
+    assert!(requested[..4].iter().all(|s| s.ok), "{:?}", requested);
+    assert!(!requested[0].result["cells"].as_array().unwrap().is_empty());
+    assert!(requested[1].result["scenario_targets"][0]["reliable"] == true);
+    assert_eq!(requested[2].result["value"], "10000");
+    assert!(requested[3].result["text"]
         .as_str()
         .unwrap()
         .contains("Revenue 100"));
-    assert!(a.sources[4..].iter().all(|r| !r.ok));
+    assert!(requested[4..].iter().all(|r| !r.ok));
     assert!(!dir.path().join("exports").exists());
     let msgs = mock.requests()[1]["messages"].clone();
     assert!(
@@ -715,7 +946,7 @@ async fn configured_high_and_report_compression_review_the_exact_saved_bytes() {
     let reqs = mock.requests();
     for i in [0, 2] {
         assert_eq!(reqs[i]["reasoning_effort"], "high");
-        assert_eq!(reqs[i]["max_tokens"], 16000);
+        assert_eq!(reqs[i]["max_tokens"], 16_384);
     }
     assert_off(&reqs[1]);
     let packet: Value =
@@ -725,7 +956,42 @@ async fn configured_high_and_report_compression_review_the_exact_saved_bytes() {
 }
 
 #[tokio::test]
-async fn cli_manifest_emits_deltas_and_readable_per_turn_telemetry() {
+async fn rejected_compressed_report_is_never_saved_or_rewritten() {
+    let dir = root();
+    let short = "# 正式报告\n\n需核对销售回款。";
+    let long = format!("{short}{}", "原始背景".repeat(80));
+    let mock = Mock::new(vec![
+        staged(&long),
+        Script::text(short),
+        Script::text(REJECT),
+    ])
+    .await;
+    let out = mock
+        .agent(dir.path())
+        .turn(
+            TurnRequest::new("report", "保存正式报告，最多100字"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Partial);
+    assert!(out.report.is_none());
+    assert_eq!(out.text, short);
+    assert_eq!(
+        out.reviewed_sha256,
+        Some(pe_verify::publish::hash(short.as_bytes()))
+    );
+    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(
+        (out.timing.repair_calls, out.timing.reconcile_calls),
+        (0, 0)
+    );
+    assert!(pe_agent::released_answer(&json!(out)).is_none());
+}
+
+#[tokio::test]
+async fn cli_manifest_emits_only_final_answers_and_readable_per_turn_telemetry() {
     let dir = root();
     let mock = Mock::new(vec![
         Script::text("需要回款证据。"),
@@ -765,7 +1031,11 @@ async fn cli_manifest_emits_deltas_and_readable_per_turn_telemetry() {
         .lines()
         .map(|s| serde_json::from_str::<Value>(s).unwrap())
         .collect::<Vec<_>>();
-    assert!(rows.iter().any(|r| r["event"] == "text_delta"));
+    assert!(rows
+        .iter()
+        .all(|r| matches!(r["event"].as_str(), Some("turn_delivered" | "telemetry"))));
+    assert_eq!(rows[0]["text"], "需要回款证据。");
+    assert_eq!(rows[2]["text"], "继续核对应收。");
     let logs = rows
         .iter()
         .filter(|r| r["event"] == "telemetry")
@@ -783,20 +1053,22 @@ async fn cli_manifest_emits_deltas_and_readable_per_turn_telemetry() {
 }
 
 #[tokio::test]
-async fn m31_a_repair_packet_and_single_retry_protect_delivery_and_history() {
+async fn m31_a_repair_packet_and_single_attempt_protect_delivery_and_history() {
     let original = "结论暂缓，先核对回款。";
-    let good = "应收回款风险待核。";
+    let good = "应收剩余25、存货剩余15，回款风险待核。";
     let malformed = "{ \"issues\" : [\"残缺的审稿意见\"";
-    for succeeds in [true, false] {
-        let mut scripts = vec![
+    for candidate in [
+        good,
+        malformed,
+        &format!("\x60\x60\x60json\n{REJECT}\n\x60\x60\x60"),
+    ] {
+        let succeeds = candidate == good;
+        let scripts = vec![
             Script::text(original),
             Script::text(REJECT),
-            Script::text(&format!("\x60\x60\x60json\n{REJECT}\n\x60\x60\x60")),
-            Script::text(if succeeds { good } else { malformed }),
+            Script::text(candidate),
+            Script::checked("应收剩余25、存货剩余15"),
         ];
-        if succeeds {
-            scripts.push(Script::text(APPROVE));
-        }
         let mock = Mock::new(scripts).await;
         let dir = root();
         let mut agent = mock.agent(dir.path());
@@ -809,13 +1081,13 @@ async fn m31_a_repair_packet_and_single_retry_protect_delivery_and_history() {
             )
             .await
             .unwrap();
-        assert_eq!(out.timing.repair_calls, 2);
+        assert_eq!(out.timing.repair_calls, 1);
         let want = if succeeds { good } else { original };
         assert_eq!(out.text, want);
         assert_eq!(
             out.status,
             if succeeds {
-                Status::Completed
+                Status::RevisionChecked
             } else {
                 Status::Partial
             },
@@ -823,8 +1095,9 @@ async fn m31_a_repair_packet_and_single_retry_protect_delivery_and_history() {
             out.reason
         );
         if !succeeds {
-            assert!(out.reason.contains("连续两次"));
+            assert!(out.reason.contains("修订未取得"));
         }
+        assert!(pe_agent::qualified_answer(&json!(out)).is_some());
         assert_eq!(agent.history().unwrap()[0]["text"], want);
         assert!(events
             .lock()
@@ -834,8 +1107,9 @@ async fn m31_a_repair_packet_and_single_retry_protect_delivery_and_history() {
         let reqs = mock.requests();
         let audit_packet = reqs[1]["messages"][1]["content"].as_str().unwrap();
         let prefix = audit_packet.split_once(",\"protocol\":").unwrap().0;
-        for j in [2, 3] {
-            assert_low(&reqs[j]);
+        {
+            let j = 2;
+            assert_off(&reqs[j]);
             assert!(reqs[j].get("response_format").is_none());
             let raw = reqs[j]["messages"][1]["content"].as_str().unwrap();
             assert_eq!(raw.split_once(",\"question\":").unwrap().0, prefix);
@@ -847,18 +1121,15 @@ async fn m31_a_repair_packet_and_single_retry_protect_delivery_and_history() {
                 "materials",
                 "disclosure_index",
                 "prior_answers",
-                "domain_rules",
                 "local_findings",
             ] {
                 assert!(packet.get(name).is_some(), "{name}");
             }
+            assert!(packet.get("domain_rules").is_none());
             assert_eq!(packet["draft"], original);
             assert_eq!(packet["issues"][0], "遗漏应收和存货的剩余金额，请补全");
         }
-        assert!(reqs[3]["messages"][2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("直接回答原题"));
+        assert_eq!(reqs.len(), if succeeds { 4 } else { 3 });
     }
 }
 
@@ -903,11 +1174,10 @@ async fn m31_b_default_stage_settings_reach_the_wire() {
     let long = format!("{A1}{}", "背景".repeat(180));
     let mock = Mock::new(vec![
         Script::calls(vec![range("IS!B2")], "查表"),
-        Script::text(&long),
+        Script::text(A1),
         Script::text(REJECT),
         Script::text(&long),
-        Script::text(APPROVE),
-        Script::text(A1),
+        Script::checked("甲公司2024年营业收入"),
     ])
     .await;
     let dir = root();
@@ -921,17 +1191,21 @@ async fn m31_b_default_stage_settings_reach_the_wire() {
         )
         .await
         .unwrap();
-    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.status, Status::RevisionChecked, "{}", out.reason);
     let reqs = mock.requests();
-    assert_eq!(reqs.len(), 6);
-    for i in [0, 1, 5] {
+    assert_eq!(reqs.len(), 5);
+    for i in [0, 1] {
         assert_off(&reqs[i]);
     }
-    for i in [2, 3, 4] {
-        assert_low(&reqs[i]);
-        assert_eq!(reqs[i]["max_tokens"], 8192);
-    }
-    assert!(audit(&reqs[2]) && !audit(&reqs[3]) && audit(&reqs[4]));
+    assert_low(&reqs[2]);
+    assert_off(&reqs[3]);
+    assert!(audit(&reqs[4]));
+    assert_eq!(reqs[4]["max_tokens"], 1536);
+    assert_eq!(reqs[4]["thinking"]["type"], "disabled");
+    assert!(audit(&reqs[2]) && !audit(&reqs[3]));
+    assert_eq!(audited_text(&reqs[2]), A1);
+    assert_eq!(out.text, long);
+    assert_eq!(out.timing.compression_calls, 0);
 }
 
 #[tokio::test]
@@ -950,7 +1224,7 @@ async fn m31_c_compression_keeps_core_evidence_and_blocks_hard_errors() {
         (good.as_str(), true),
         (A1, false),
         (&format!("{core}\n\n√0.0075=10%。"), false),
-        (&format!("{core}\n\n未披露的获客成本为98765元。"), true),
+        (&format!("{core}\n\n未披露的获客成本为98765元。"), false),
     ] {
         let dir = root();
         let source = dir.path().join("链接.txt");
@@ -968,8 +1242,8 @@ async fn m31_c_compression_keeps_core_evidence_and_blocks_hard_errors() {
                 "查证",
             ),
             Script::text(&original),
-            Script::text(APPROVE),
             Script::text(candidate),
+            Script::text(APPROVE),
         ];
         let mock = Mock::new(scripts).await;
         let mut agent = mock.agent(dir.path());
@@ -987,7 +1261,7 @@ async fn m31_c_compression_keeps_core_evidence_and_blocks_hard_errors() {
             .unwrap();
         let want = if accepted { candidate } else { &original };
         let check: Value = serde_json::from_str(
-            mock.requests()[2]["messages"][1]["content"]
+            mock.requests()[3]["messages"][1]["content"]
                 .as_str()
                 .unwrap(),
         )
@@ -1000,24 +1274,27 @@ async fn m31_c_compression_keeps_core_evidence_and_blocks_hard_errors() {
         assert_eq!(out.timing.audit_calls, 1, "{}", out.reason);
         assert_eq!(out.timing.compression_calls, 1, "{}", out.reason);
         assert_eq!(out.text, want, "{}", out.reason);
+        assert_eq!(check["draft"], want);
+        if candidate.contains("98765") {
+            assert!(out.reason.contains("缺少依据"));
+            assert!(out
+                .verification
+                .warnings
+                .iter()
+                .all(|f| !f.claim.contains("98765")));
+        }
         assert_eq!(out.status, Status::Completed, "{}", out.reason);
+        assert_eq!(pe_agent::released_answer(&json!(out)), Some(want));
         if accepted {
             assert_eq!(
                 out.verification.visible_chars,
                 pe_verify::markdown::visible_char_count(candidate)
             );
-            if candidate.contains("98765") {
-                assert!(out
-                    .verification
-                    .warnings
-                    .iter()
-                    .any(|f| f.code == Code::UnsupportedValue && f.claim.contains("98765")));
-            }
             assert_eq!(out.verification.over_limit_by, 0);
             assert!(out
                 .verification
                 .content_anchors
-                .contains(&format!("url:{LINK}")));
+                .contains(&format!("printed-link:{LINK}")));
             assert!(out
                 .verification
                 .content_anchors
@@ -1059,8 +1336,11 @@ async fn m31_d_archived_final_answer_repaired_in_five_turn_session() {
     scripts.extend([
         read_sheet(),
         Script::text(ORIGINAL),
+        // Reject a no-op shortening and send the exact archived draft for review.
+        Script::text(ORIGINAL),
+        Script::text(r#"{"pass":false,"issues":["扣除资格不足以确认实际缴税时点。"]}"#),
         Script::text(FINAL),
-        Script::text(APPROVE),
+        Script::checked("实际缴税时点仍待核实"),
     ]);
     let mock = Mock::new(scripts).await;
     let dir = root();
@@ -1079,15 +1359,26 @@ async fn m31_d_archived_final_answer_repaired_in_five_turn_session() {
             .turn(turn, CancellationToken::new(), events().0)
             .await
             .unwrap();
-        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+        assert_eq!(
+            out.status,
+            if i == 4 {
+                Status::RevisionChecked
+            } else {
+                Status::Completed
+            },
+            "{}",
+            out.reason
+        );
         if i == 4 {
             assert_eq!(out.text, FINAL);
+            assert_eq!(out.timing.compression_calls, 1);
+            assert_eq!(out.timing.reconcile_calls, 1);
             assert_eq!((out.timing.repair_calls, out.timing.audit_calls), (1, 1));
         }
     }
     let reqs = mock.requests();
     let packet: Value =
-        serde_json::from_str(reqs[11]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        serde_json::from_str(reqs[12]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(packet["draft"], ORIGINAL);
     assert_eq!(packet["evidence"][0]["ok"], true);
     assert_eq!(
@@ -1096,58 +1387,78 @@ async fn m31_d_archived_final_answer_repaired_in_five_turn_session() {
     );
     assert_eq!(packet["prior_questions"].as_array().unwrap().len(), 4);
     let findings = packet["local_findings"].as_array().unwrap();
-    assert!(findings.iter().any(|f| f["code"] == "TaxCashTiming"));
-    assert!(findings
-        .iter()
-        .any(|f| f["code"] == "AccountingError" && f["claim"] == "存货"));
+    assert!(findings.iter().all(|f| f["code"] != "TaxCashTiming"));
+    assert!(!packet["prior_questions"].as_array().unwrap().is_empty());
+    let repair: Value =
+        serde_json::from_str(reqs[13]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert!(repair["issues"][0].as_str().unwrap().contains("缴税时点"));
+    assert_eq!(repair["draft"], ORIGINAL);
     let history = agent.history().unwrap();
     assert_eq!(history.len(), 5);
     assert_eq!(history[4]["text"], FINAL);
 }
 
 #[tokio::test]
-async fn m32_a_format_retry_preserves_audit_context_and_durable_diagnostics() {
-    let invalid = format!("{}不可进入摘要", "坏".repeat(200));
-    for (last, expected, finish) in [
-        (Script::text(APPROVE), Status::Completed, "stop"),
-        (Script::text(&invalid), Status::Partial, "stop"),
-        (Script::truncated(), Status::Partial, "length"),
+async fn m32_a_format_only_request_excludes_draft_evidence_and_cannot_reverse_a_vote() {
+    for (invalid, last, expected) in [
+        (
+            r#"{"pass":"true","issues":[]}"#,
+            Script::text(APPROVE),
+            Status::Completed,
+        ),
+        (
+            r#"{"pass":"false","issues":["判断错误"]}"#,
+            Script::text(APPROVE),
+            Status::Partial,
+        ),
+        (
+            r#"{"pass":"true","issues":[]}"#,
+            Script::text("仍不合法"),
+            Status::Partial,
+        ),
+        (
+            r#"{"pass":"true","issues":[]}"#,
+            Script::truncated(),
+            Status::Partial,
+        ),
     ] {
         let dir = root();
-        let mock = Mock::new(vec![
-            Script::text("应核对客户回款与账龄。"),
-            Script::text("第一份无效 JSON"),
-            last,
-        ])
-        .await;
+        let body = "应核对客户回款与账龄。";
+        let mock = Mock::new(vec![Script::text(body), Script::text(invalid), last]).await;
         let mut agent = mock.agent(dir.path());
         let (sink, events) = events();
         let mut t = TurnRequest::new("format", "分析客户回款风险。");
         t.task = Task::Open;
         let out = agent.turn(t, CancellationToken::new(), sink).await.unwrap();
         assert_eq!(out.status, expected, "{}", out.reason);
-        assert_eq!(out.timing.audit_calls, 2);
+        assert_eq!(
+            (
+                out.timing.audit_calls,
+                out.timing.audit_format_calls,
+                out.timing.revision_rounds
+            ),
+            (1, 1, 0)
+        );
+        assert!(out.timing.stage_tokens.audit_format.input > 0);
         assert_eq!(out.audit.len(), 1);
+        assert_eq!(out.text, body);
         let req = mock.requests();
         assert_eq!(req.len(), 3);
         assert!(audit(&req[1]) && audit(&req[2]));
-        assert_eq!(req[1]["messages"][1], req[2]["messages"][1]);
+        assert!(!req[2]["messages"].to_string().contains("客户"));
+        assert_eq!(req[2]["messages"].as_array().unwrap().len(), 2);
         assert_eq!(req[2]["thinking"]["type"], "disabled");
-        assert!(req[2]["messages"][2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("严格 JSON"));
+        assert!(req[2]["max_tokens"].as_i64().unwrap() < 1000);
+        assert_eq!(req[2]["messages"][1]["content"], invalid);
         if expected == Status::Partial {
-            let preview = if finish == "length" {
-                APPROVE.to_owned()
-            } else {
-                "坏".repeat(200)
-            };
-            assert!(
-                out.reason.contains(&format!("finish_reason={finish}"))
-                    && out.reason.ends_with(&preview)
-            );
-            assert!(events.lock().unwrap().iter().any(|event| matches!(event,StreamEvent::AuditCompleted{verdict:AuditVerdict::Unavailable,reason:Some(s)} if s.ends_with(&preview))));
+            assert!(!out.reason.contains(invalid));
+            assert!(events.lock().unwrap().iter().any(|event| matches!(
+                event,
+                StreamEvent::AuditCompleted {
+                    verdict: AuditVerdict::Unavailable,
+                    reason: Some(_)
+                }
+            )));
             let db = pe_store::Store::open(dir.path().join("research.sqlite")).unwrap();
             let log = db
                 .entries(&"test".into(), &"format".into(), pe_store::Stream::Audit)
@@ -1164,14 +1475,16 @@ async fn m32_a_format_retry_preserves_audit_context_and_durable_diagnostics() {
 #[tokio::test]
 async fn compression_spends_one_call_and_preserves_rounded_amount_page_and_url() {
     const LINK: &str = "https://www.hkexnews.hk/";
-    let short = format!("营业收入约3,492亿元。[官方公告]({LINK})。另见 brief.pdf 物理页1。");
+    let short = format!(
+        "营业收入约3,492亿元（《公告.txt》L1）。[官方公告]({LINK})。另见 brief.pdf 物理页1。"
+    );
     let long = format!(
-        "营业收入349,246百万元。[官方公告]({LINK})。另见 brief.pdf 物理页1。{}",
+        "营业收入349,246百万元（《公告.txt》L1）。[官方公告]({LINK})。另见 brief.pdf 物理页1。{}",
         "背景".repeat(140)
     );
     for (first, feedback) in [
         (
-            "营业收入约3,492亿元。另见 brief.pdf 物理页1。".to_owned(),
+            "营业收入约3,492亿元（《公告.txt》L1）。另见 brief.pdf 物理页1。".to_owned(),
             "官方链接",
         ),
         (format!("{short}√0.0075=10%。"), "硬错"),
@@ -1193,8 +1506,8 @@ async fn compression_spends_one_call_and_preserves_rounded_amount_page_and_url()
                 "同时查证",
             ),
             Script::text(&long),
-            Script::text(APPROVE),
             Script::text(&first),
+            Script::text(APPROVE),
         ])
         .await;
         let mut agent = mock.agent(dir.path());
@@ -1222,16 +1535,21 @@ async fn compression_spends_one_call_and_preserves_rounded_amount_page_and_url()
         assert_eq!(out.verification.over_limit_by == 0, feedback.is_empty());
         assert!(out
             .verification
-            .verified_facts
+            .matched_anchors
             .iter()
             .any(|f| f.value.to_string() == "349246"));
         let req = mock.requests();
         assert_eq!(req.len(), 4);
+        assert_eq!(audited_text(&req[3]), out.text);
+        assert_eq!(
+            pe_agent::released_answer(&json!(out)),
+            Some(out.text.as_str())
+        );
         assert!(out.reason.contains(feedback), "{}", out.reason);
-        let user = req[3]["messages"][1]["content"].as_str().unwrap();
+        let user = req[2]["messages"][1]["content"].as_str().unwrap();
         assert!(
             user.ends_with(&long)
-                && user.contains(&format!("url:{LINK}"))
+                && user.contains(&format!("printed-link:{LINK}"))
                 && user.contains("page:brief.pdf#1")
         );
         assert!(req[0]["messages"][0]["content"]
@@ -1291,3 +1609,626 @@ async fn official_link_prompt_exposes_real_search_and_fetch_and_delivers_the_ver
         .contains(&format!("url:{URL}")));
     assert_eq!(requests.len(), 6);
 }
+
+#[tokio::test]
+async fn scenarios_run_locally_before_writing_and_are_reviewable() {
+    let dir = root();
+    let args = json!({"kind":"margin","price":10,"unit_cost":6,"volume_change_pct":20,"price_change_pct":-10,"cost_change_pct":0});
+    let body = "收入增长8.00%，毛利额下降10.00%，新毛利率33.33%。";
+    let mock = Mock::new(vec![
+        Script::text(&args.to_string()),
+        Script::text(body),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut a = mock.agent(dir.path());
+    let mut r = TurnRequest::new(
+        "margin",
+        "计算售价从10降至9、单位成本维持6、销量增20%后的收入及毛利变化。",
+    );
+    r.task = Task::Open;
+    let out = a
+        .turn(r, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.timing.intent_calls, 1);
+    assert_eq!(out.timing.tool_calls, 1);
+    assert_eq!(out.sources[0].name, "scenario_calc");
+    let wire = mock.requests();
+    assert_eq!(wire[0]["response_format"]["type"], "json_object");
+    assert!(wire[1]["messages"].to_string().contains("gross_change_pct"));
+    let packet: Value =
+        serde_json::from_str(wire[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(packet["evidence"][0]["result"], out.sources[0].result);
+    assert_eq!(out.text, body);
+}
+
+#[tokio::test]
+async fn unreadable_attachment_cannot_pass_by_plausible_text() {
+    let dir = root();
+    let f = dir.path().join("damaged.pdf");
+    std::fs::write(&f, "not a pdf file").unwrap();
+    let m = Mock::new(vec![Script::text("该企业盈利稳定。")]).await;
+    let mut a = m.agent(dir.path());
+    a.import(&f).unwrap();
+    let mut q = TurnRequest::new("broken", "根据附件年报，分析业绩。");
+    q.files.push("damaged.pdf".into());
+    let v = a
+        .turn(q, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(v.status, Status::Partial);
+    assert!(v
+        .verification
+        .blocking_issues
+        .iter()
+        .any(|f| f.code == Code::MissingPrimarySource));
+    assert_eq!(m.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn revised_files_cannot_reappear_via_history_or_audit() {
+    let dir = root();
+    let f = dir.path().join("财务摘要.txt");
+    std::fs::write(&f, "obsolete_unreadable_version").unwrap();
+    let m = Mock::new(vec![
+        Script::text("初稿需补充口径，旧项目的回款风险偏高。"),
+        Script::text(APPROVE),
+        Script::calls(vec![("history_search", json!({}))], "回看历史"),
+        Script::text("新版仍需核对口径。"),
+        Script::text(APPROVE),
+        Script::text("只讨论题设。"),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut c = m.config(dir.path());
+    c.enable_web = true;
+    let mut a = ResearchAgent::open(c).unwrap();
+    for (id, question) in [
+        ("old", "根据材料分析风险。"),
+        ("new", "回查原件，再分析风险。"),
+        ("isolated", "仅用题设，说明高毛利是否意味着有护城河。"),
+    ] {
+        if id == "new" {
+            std::fs::write(&f, "latest_source_is_current").unwrap();
+        }
+        a.import(&f).unwrap();
+        let mut q = TurnRequest::new(id, question);
+        q.task = Task::Open;
+        q.files.push("财务摘要.txt".into());
+        let out = a
+            .turn(q, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+        if id == "isolated" {
+            assert!(out.sources.is_empty());
+        }
+    }
+    let req = m.requests();
+    assert!(req[0]["messages"]
+        .to_string()
+        .contains("obsolete_unreadable_version"));
+    for msg in &req[2..] {
+        assert!(!msg["messages"].to_string().contains("旧项目的回款风险偏高"));
+        assert!(!msg["messages"]
+            .to_string()
+            .contains("obsolete_unreadable_version"));
+    }
+    for msg in &req[2..5] {
+        assert!(msg["messages"]
+            .to_string()
+            .contains("latest_source_is_current"));
+    }
+    for msg in &req[5..] {
+        assert!(!msg["messages"]
+            .to_string()
+            .contains("latest_source_is_current"));
+        assert!(!msg["messages"].to_string().contains("新版仍需核对口径"));
+        assert!(!msg["tools"].to_string().contains("web_fetch"));
+        assert!(!msg["tools"].to_string().contains("text_read"));
+    }
+}
+
+#[tokio::test]
+async fn workbook_overview_reads_cells_not_just_metadata() {
+    let dir = root();
+    let mock = Mock::new(vec![Script::text("请先核对口径。"), Script::text(APPROVE)]).await;
+    let mut a = mock.agent(dir.path());
+    a.import(book()).unwrap();
+    let mut q = bound("sheet", "看一下附件，梳理业务。");
+    q.task = Task::Open;
+    let out = a
+        .turn(q, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert!(out
+        .sources
+        .iter()
+        .any(|r| r.args["mode"] == "range" && pe_agent::has_source_content(&r.name, &r.result)));
+    assert!(mock.requests()[0]["messages"].to_string().contains("IS!B2"));
+}
+
+#[tokio::test]
+async fn automatic_filing_search_is_opt_in_and_never_uses_private_file_names() {
+    let dir = root();
+    let file = dir.path().join("远洋科技_2022年报_内部甲组.pdf");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/brief.pdf"),
+        &file,
+    )
+    .unwrap();
+    let mock = Mock::new(vec![
+        Script::endpoint("/v1/tools/search", json!({"results":[]})),
+        Script::text("未核到原始链接。"),
+        Script::text(APPROVE),
+        Script::text("已只查附件。"),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.enable_web = true;
+    let mut a = ResearchAgent::open(cfg).unwrap();
+    a.import(&file).unwrap();
+    for (id, question, allow) in [
+        (
+            "allowed",
+            "请根据附件核对远洋科技2022年度报告并附官方链接。",
+            true,
+        ),
+        (
+            "offline",
+            "请根据附件核对远洋科技2022年度报告并附官方链接。不要联网。",
+            false,
+        ),
+    ] {
+        let mut t = TurnRequest::new(id, question);
+        t.task = Task::Open;
+        t.files = vec![file.file_name().unwrap().to_str().unwrap().to_owned()];
+        let out = a
+            .turn(t, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        let query = out.sources.iter().find(|s| s.name == "deepseek_search");
+        assert_eq!(query.is_some(), allow, "{} {:?}", out.reason, out.status);
+        if let Some(s) = query {
+            assert_eq!(s.args["query"], "远洋科技 2022年 年度报告 全文 官方 PDF");
+        }
+        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[0].to_string().contains("内部甲组"));
+}
+
+#[tokio::test]
+async fn fictional_pair_stays_separate_until_explicit_return_to_filing() {
+    let dir = root();
+    let f = dir.path().join("南海实业_摘要.txt");
+    std::fs::write(&f, "issuer_only_durable_evidence").unwrap();
+    let mock = Mock::new(vec![
+        Script::text("南海实业回款情况需要继续跟踪。"),
+        Script::text(APPROVE),
+        Script::text("虚构两者的现金可以覆盖分红。"),
+        Script::text(APPROVE),
+        Script::calls(vec![("history_search", json!({}))], "对照"),
+        Script::text("现金期限相同且估值可比时再看负债。"),
+        Script::text(APPROVE),
+        Script::text("回到实际资料核对。"),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut config = mock.config(dir.path());
+    config.enable_web = true;
+    let mut agent = ResearchAgent::open(config).unwrap();
+    let name = agent.import(&f).unwrap();
+    for (id, q) in [
+        ("issuer", "根据附件分析南海实业。"),
+        (
+            "pair",
+            "虚构案例，A现金65，B现金28，均分红8。讨论现金约束。",
+        ),
+        (
+            "choice",
+            "什么条件偏好A类现金特征，什么条件下B更优？结合估值和负债。",
+        ),
+        ("return", "回到真实公司，核对原件。"),
+    ] {
+        let mut req = TurnRequest::new(id, q);
+        req.task = Task::Open;
+        req.files.push(name.clone());
+        let out = agent
+            .turn(req, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    }
+    let sent = mock.requests();
+    assert_eq!(sent.len(), 9);
+    for request in &sent[2..7] {
+        let msgs = request["messages"].to_string();
+        assert!(msgs.contains("A现金65"), "{msgs}");
+        assert!(!msgs.contains("南海实业") && !msgs.contains("issuer_only_durable_evidence"));
+        assert!(!request["tools"].to_string().contains("web_fetch"));
+    }
+    assert!(sent[7]["messages"]
+        .to_string()
+        .contains("issuer_only_durable_evidence"));
+    assert_eq!(agent.history().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn original_risk_baseline_precedes_publication_and_repair_has_full_precision() {
+    let dir = root();
+    let orig = json!({"kind":"portfolio","correlation":1,"return_a_pct":6,"return_b_pct":5,"weight_a_pct":50,
+        "volatility_a_pct":10,"volatility_b_pct":20});
+    let mut alt = orig.clone();
+    alt["correlation"] = json!(-1);
+    alt["baseline"] = orig.clone();
+    let mut stress = orig.clone();
+    stress["volatility_a_pct"] = json!(60);
+    let right = "组合波动率40%，较原始情景升高25个百分点。";
+    let wrong = "组合波动率40%，较原始情景升高35个百分点。";
+    let mock = Mock::new(vec![
+        Script::text(&orig.to_string()),
+        Script::text("组合波动率15%。"),
+        Script::text(APPROVE),
+        Script::text(&alt.to_string()),
+        Script::text("组合波动率5%。"),
+        Script::text(APPROVE),
+        Script::text(&stress.to_string()),
+        Script::text(wrong),
+        Script::text(APPROVE),
+        Script::text(right),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.async_chat_audit = true;
+    let mut agent = ResearchAgent::open(cfg).unwrap();
+    for (id, q) in [
+        (
+            "original",
+            "A和B各一半，收益6%、5%，波动率10%、20%，相关系数1，计算组合波动率。",
+        ),
+        ("alternative", "改相关系数为−1，重算波动率。"),
+        (
+            "comparison",
+            "相关系数回到1，A的波动率改为60%，重算组合波动率并与原始情景比较。",
+        ),
+    ] {
+        let mut req = TurnRequest::new(id, q);
+        req.task = Task::Open;
+        let out = agent
+            .turn(req, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        if id == "comparison" {
+            assert_eq!(out.text, right, "{}", out.reason);
+            assert_eq!(out.sources[0].result["baseline"]["correlation"], "1");
+            assert_eq!(out.timing.repair_calls, 1);
+        }
+        agent.finish_background().await.unwrap();
+    }
+    let stored = agent.history().unwrap();
+    assert_eq!(stored[2]["text"], right);
+    assert_eq!(stored[2]["status"], "locally_rechecked");
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 10);
+    assert!(reqs[8]["messages"].to_string().contains("25.00"));
+    assert_eq!(audited_text(&reqs[8]), wrong);
+    assert!(reqs[9]["messages"].to_string().contains("25.00"));
+}
+
+#[tokio::test]
+async fn explicit_margin_reprices_before_writing_and_rejects_bad_headlines() {
+    let dir = root();
+    let body = "收入+4.00%，毛利额−56.67%，新毛利率12.50%，毛利率下降17.50个百分点。";
+    let mock = Mock::new(vec![
+        Script::text("毛利额增长20%。"),
+        Script::text(APPROVE),
+        Script::text(body),
+    ])
+    .await;
+    let mut agent = mock.agent(dir.path());
+    let mut req = TurnRequest::new(
+        "changes",
+        "销量增30%、单价降20%，单位成本不变，原毛利率30%。计算收入、毛利额及毛利率变化。",
+    );
+    req.task = Task::Open;
+    let out = agent
+        .turn(req, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::LocallyRechecked, "{}", out.reason);
+    assert_eq!(out.text, body);
+    assert_eq!(out.timing.intent_calls, 0);
+    assert_eq!(out.timing.repair_calls, 1);
+    assert_eq!(out.sources[0].result["inputs"]["kind"], "margin");
+    assert!(mock.requests()[1]["messages"]
+        .to_string()
+        .contains("-56.67"));
+    assert_eq!(audited_text(&mock.requests()[1]), "毛利额增长20%。");
+    assert!(mock.requests()[2]["messages"]
+        .to_string()
+        .contains("-56.67"));
+}
+
+#[tokio::test]
+async fn no_rebuild_or_second_review_after_a_single_evidence_based_revision() {
+    let wrong = "无依据的初始推断。";
+    let disputed = "未确认的二次推断。";
+    let limited="甲公司2024年营业收入为100亿元（IS!B2）。仅凭收入无法推出回款改善，需核对销售收现和应收账龄。";
+    for body in [limited, disputed, "√0.0075=10%。"] {
+        let dir = root();
+        let mock = Mock::new(vec![
+            Script::calls(vec![range("IS!A1:C3")], "查阅表格"),
+            Script::text(wrong),
+            Script::text(REJECT),
+            Script::text(body),
+            if body == limited {
+                Script::checked("仅凭收入无法推出回款改善")
+            } else {
+                Script::text(r#"{"checks":[{"id":1,"state":"open","quote":"未确认的二次推断","reason":"仍缺收现依据。"}]}"#)
+            },
+        ])
+        .await;
+        let mut config = mock.config(dir.path());
+        config.require_chat_review = true;
+        let mut agent = ResearchAgent::open(config).unwrap();
+        agent.import(book()).unwrap();
+        let mut request = bound(
+            "case",
+            "根据甲公司经营简表，给出2024年收入和依据，判断能否证明回款改善。",
+        );
+        request.task = Task::Open;
+        let (sink, log) = events();
+        let out = agent
+            .turn(request, CancellationToken::new(), sink)
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(
+            out.status,
+            if body != limited {
+                Status::Partial
+            } else {
+                Status::RevisionChecked
+            },
+            "{}",
+            out.reason
+        );
+        assert_eq!(requests.len(), if body.starts_with('√') { 4 } else { 5 });
+        assert_eq!(out.timing.audit_calls, 1);
+        assert_eq!(out.timing.repair_calls, 1);
+        assert_eq!(
+            out.timing.reconcile_calls,
+            u32::from(!body.starts_with('√'))
+        );
+        assert_eq!(
+            (out.timing.audit_rounds, out.timing.revision_rounds),
+            (1, 1)
+        );
+        let repair = &requests[3]["messages"];
+        assert!(repair.to_string().contains(wrong));
+        assert!(repair.to_string().contains("IS!B2"));
+        assert_eq!(out.text, if body.starts_with('√') { wrong } else { body });
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::TurnDelivered { .. }))
+                .count(),
+            1
+        );
+        let saved = agent.history().unwrap();
+        assert_eq!(pe_agent::released_answer(&saved[0]), None);
+    }
+}
+
+#[tokio::test]
+async fn rejected_prose_and_review_quotes_are_not_evidence_for_followups() {
+    let dir = root();
+    let rejected = "独有的错误叙述甲方必定还款。";
+    let mock = Mock::new(vec![
+        Script::text(rejected),
+        Script::text(REJECT),
+        Script::text(rejected),
+        Script::calls(vec![("history_search", json!({"keyword":"账期"}))], "定位"),
+        Script::text("需核实实际收款凭证。"),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.require_chat_review = true;
+    let mut agent = ResearchAgent::open(cfg).unwrap();
+    let first = agent
+        .turn(
+            TurnRequest::new("one", "如何判断账期变化？"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, Status::Partial);
+    let second = agent
+        .turn(
+            TurnRequest::new("two", "接着看需要补什么凭证。"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status, Status::Completed, "{}", second.reason);
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 6);
+    for r in &reqs[3..] {
+        assert!(r.to_string().contains("如何判断账期变化"));
+        assert!(r.to_string().contains(rejected));
+        assert!(r.to_string().contains("遗漏应收和存货的剩余金额"));
+    }
+    let audit: Value =
+        serde_json::from_str(reqs[5]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(audit["prior_answers"], json!([""]));
+    assert_eq!(audit["prior_unverified"][0]["answer"], rejected);
+    assert!(audit["prior_views"].is_null());
+    for field in ["previous_evidence", "disclosure_index", "input_check"] {
+        assert!(!audit[field].to_string().contains(rejected));
+    }
+}
+
+#[tokio::test]
+async fn alternate_wire_styles_keep_the_same_review_and_do_not_route_deepseek_tools() {
+    use pe_agent::ApiStyle;
+    for (id, style, qwen) in [
+        ("qwen-plus", ApiStyle::Auto, true),
+        ("local/model", ApiStyle::Qwen, true),
+        ("custom-model", ApiStyle::Auto, false),
+        ("qwen-custom", ApiStyle::OpenAi, false),
+    ] {
+        let mock = Mock::new(vec![
+            Script::calls(
+                vec![("calc", json!({"expression":"3+5"}))],
+                "不得进入其他供应商的消息字段",
+            ),
+            Script::text("应收增加需要进一步核实。"),
+            Script::text(APPROVE),
+        ])
+        .await;
+        let temp = root();
+        let mut config = mock.config(temp.path());
+        config.model = id.into();
+        config.api_style = style;
+        config.require_chat_review = true;
+        config.enable_web = true;
+        let mut agent = ResearchAgent::open(config).unwrap();
+        let (sink, _) = events();
+        let mut q = TurnRequest::new("check", "评价现金流风险");
+        q.online = Some(true);
+        let out = agent.turn(q, CancellationToken::new(), sink).await.unwrap();
+        assert_eq!(out.status, Status::Completed);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        let tools = requests[0]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["function"]["name"] == "web_fetch"));
+        assert!(tools
+            .iter()
+            .any(|t| t["function"]["name"] == "anysearch_search"));
+        for r in &requests {
+            assert_eq!(r["model"], id);
+            assert!(r.get("thinking").is_none() && r.get("reasoning_effort").is_none());
+            assert!(!r.to_string().contains("reasoning_content"));
+            assert!(!r["tools"].to_string().contains("deepseek_"));
+            assert_eq!(r.get("enable_thinking").is_some(), qwen);
+        }
+        if qwen {
+            assert_eq!(requests[0]["enable_thinking"], false);
+            assert_eq!(requests[2]["enable_thinking"], true);
+            assert!(requests[2].get("response_format").is_none());
+        }
+        assert!(requests[2]["messages"]
+            .to_string()
+            .contains("应收增加需要进一步核实"));
+    }
+}
+
+#[tokio::test]
+async fn topic_words_do_not_inject_answers_into_any_model_stage() {
+    // Exercise the actual outbound messages, including a follow-up on a different
+    // subject. History must remain available as data, not as new instructions.
+    let first = "研究封装工艺、存货、分红、续费和投资证伪。资料还缺什么？";
+    let next = "换个话题。如何核对机场客流口径？限150字。";
+    let final_text = "核对进出港旅客是否重复计数，确认中转客和过站客是否纳入。";
+    let short = "核对进出港旅客是否重复计数。";
+    let long = format!("{final_text}{}", "另需查清统计时点。".repeat(30));
+    for model in ["deepseek-flash", "qwen-plus", "local-test"] {
+        let mock = Mock::new(vec![
+            Script::text("请提供同一期间的原始报表与经营记录。"),
+            Script::text(APPROVE),
+            Script::text(&long),
+            Script::text(short),
+            Script::text(r#"{"pass":false,"issues":["需要说明中转客的处理"]}"#),
+            Script::text(final_text),
+            Script::checked("确认中转客和过站客是否纳入"),
+        ])
+        .await;
+        let dir = root();
+        let mut cfg = mock.config(dir.path());
+        cfg.model = model.into();
+        cfg.require_chat_review = true;
+        let mut agent = ResearchAgent::open(cfg).unwrap();
+        for (id, q) in [("first", first), ("next", next)] {
+            let mut req = TurnRequest::new(id, q);
+            req.task = Task::Open;
+            req.online = Some(false);
+            let out = agent
+                .turn(req, CancellationToken::new(), events().0)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.status,
+                if id == "next" {
+                    Status::RevisionChecked
+                } else {
+                    Status::Completed
+                },
+                "{model} {}",
+                out.reason
+            );
+            if id == "next" {
+                assert_eq!(out.text, final_text);
+                assert_eq!(out.timing.repair_calls, 1);
+                assert_eq!(out.timing.compression_calls, 1);
+                assert_eq!(out.timing.reconcile_calls, 1);
+            }
+        }
+        let rs = mock.requests();
+        assert_eq!(rs.len(), 7);
+        // Qwen's thinking mode omits response_format on the full audit.
+        let packet: Value =
+            serde_json::from_str(rs[4]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(packet["draft"], short);
+        assert_eq!(audit(&rs[4]), !model.starts_with("qwen"));
+        assert_eq!(rs[6]["response_format"]["type"], "json_object");
+        if model.starts_with("qwen") {
+            assert_eq!(rs[6]["enable_thinking"], false);
+        }
+        assert!(rs[2]["messages"].to_string().contains(first));
+        for r in rs {
+            let text = r["messages"].to_string();
+            for marker in [
+                "domain_rules",
+                "research_guidance",
+                "unidentified_balances",
+                "原情景指",
+                "每10股",
+                "缴税时点",
+                "观察窗口",
+                "最大损失",
+                "其余应收",
+                "其余存货",
+                "待核余额",
+                "晶体管制程密度",
+                "评分标准",
+            ] {
+                assert!(!text.contains(marker), "{model} {marker}");
+            }
+        }
+    }
+}
+
+#[path = "cases/continuity.rs"]
+mod continuity;
+
+#[path = "cases/retry.rs"]
+mod retry;
+
+#[path = "cases/m61.rs"]
+mod m61;
+
+#[path = "cases/m611.rs"]
+mod m611;
+
+#[path = "cases/revision.rs"]
+mod revision;

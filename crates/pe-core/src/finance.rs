@@ -20,11 +20,39 @@ pub enum Period {
     Raw(String),
 }
 static YEAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:FY)?((?:19|20|21)\d{2})(?:年)?(.*)$").unwrap());
-static US_Q: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([1-4])Q(\d{2}|\d{4})$").unwrap());
-static ISO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:FY)?((?:19|20|21)[0-9]{2})(?:年)?(.*)$").unwrap());
+static US_Q: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([1-4])Q([0-9]{2}|[0-9]{4})$").unwrap());
+static DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([0-9]{4})(?:-([0-9]{1,2})-([0-9]{1,2})|年([0-9]{1,2})月([0-9]{1,2})日)$")
+        .unwrap()
+});
+fn calendar_date(s: &str) -> Option<Period> {
+    let c = DATE.captures(s)?;
+    let year: u32 = c[1].parse().ok()?;
+    let month: u8 = c.get(2).or(c.get(4))?.as_str().parse().ok()?;
+    let day: u8 = c.get(3).or(c.get(5))?.as_str().parse().ok()?;
+    let leap = year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100));
+    let month_days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (1..=month_days)
+        .contains(&day)
+        .then(|| Period::Date(format!("{year:04}-{month:02}-{day:02}")))
+}
 impl Period {
+    pub fn previous_year(&self) -> Option<Self> {
+        match *self {
+            Self::Annual(year) => Some(Self::Annual(year.checked_sub(1)?)),
+            Self::Half(year, half) => Some(Self::Half(year.checked_sub(1)?, half)),
+            Self::Quarter(year, q) => Some(Self::Quarter(year.checked_sub(1)?, q)),
+            _ => None,
+        }
+    }
     pub fn parse(s: &str) -> Self {
         Self::with_basis(s).0
     }
@@ -33,8 +61,8 @@ impl Period {
     }
     pub fn with_basis(input: &str) -> (Self, BasisType) {
         let upper = input.trim().to_ascii_uppercase().replace(' ', "");
-        if ISO.is_match(&upper) {
-            return (Self::Date(upper), BasisType::Unknown);
+        if let Some(date) = calendar_date(&upper) {
+            return (date, BasisType::Unknown);
         }
         let (s, basis) = [
             ("预测", BasisType::Forecast),
@@ -56,13 +84,22 @@ impl Period {
             let y = c[1].parse().unwrap();
             let period = match &c[2] {
                 "" | "全年" => Self::Annual(y),
-                "Q1" | "第一季度" | "一季度" => Self::Quarter(y, 1),
-                "Q2" | "第二季度" | "二季度" => Self::Quarter(y, 2),
-                "Q3" | "第三季度" | "三季度" => Self::Quarter(y, 3),
-                "Q4" | "第四季度" | "四季度" => Self::Quarter(y, 4),
-                "H1" | "上半年" => Self::Half(y, 1),
+                "度" if s.ends_with("年度") => Self::Annual(y),
+                "Q1" | "第一季度" | "一季度" | "第一季" | "第1季" | "第1季度" | "1季度" => {
+                    Self::Quarter(y, 1)
+                }
+                "Q2" | "第二季度" | "二季度" | "第二季" | "第2季" | "第2季度" | "2季度" => {
+                    Self::Quarter(y, 2)
+                }
+                "Q3" | "第三季度" | "三季度" | "第三季" | "第3季" | "第3季度" | "3季度" => {
+                    Self::Quarter(y, 3)
+                }
+                "Q4" | "第四季度" | "四季度" | "第四季" | "第4季" | "第4季度" | "4季度" => {
+                    Self::Quarter(y, 4)
+                }
+                "H1" | "上半年" | "半年度" => Self::Half(y, 1),
                 "H2" | "下半年" => Self::Half(y, 2),
-                "前三季度" | "前九个月" | "9M" => Self::NineMonth(y),
+                "前三季度" | "前三季" | "前九个月" | "9M" => Self::NineMonth(y),
                 _ => return (Self::Raw(input.into()), BasisType::Unknown),
             };
             return (period, basis);
@@ -119,35 +156,53 @@ pub enum Unit {
     Unknown,
 }
 impl Unit {
+    const LABELS: &'static [(&'static [&'static str], Self)] = &[
+        (&["元/GB"], Self::PricePerGB),
+        (&["元/Gb"], Self::PricePerGb),
+        (&["GB"], Self::Gigabyte),
+        (&["Gb"], Self::Gigabit),
+        (&["元/股", "每股"], Self::PerShare),
+        (&["万亿元"], Self::WanYiYuan),
+        (&["百万元"], Self::BaiWanYuan),
+        (&["亿元"], Self::YiYuan),
+        (&["万元"], Self::WanYuan),
+        (&["千元"], Self::QianYuan),
+        (&["元"], Self::Yuan),
+        (&["百万股"], Self::BaiWanShares),
+        (&["亿股"], Self::YiShares),
+        (&["万股"], Self::WanShares),
+        (&["股"], Self::Shares),
+        (&["个百分点", "p.p."], Self::PercentagePoints),
+        (&["%", "％", "百分比"], Self::Percent),
+        (&["ratio"], Self::DecimalRatio),
+        (&["倍"], Self::Multiple),
+        (&["个", "件"], Self::Count),
+    ];
+    fn normalized(s: &str) -> String {
+        s.replace(' ', "")
+            .replace("美元", "元")
+            .replace("港元", "元")
+    }
+
+    /// A unit declaration must consist entirely of a unit. A qualifier
+    /// such as 归属于普通股股东 must not turn an amount into a share count.
+    pub fn declared(label: &str) -> Self {
+        let raw = Self::normalized(label.trim());
+        let s = ["人民币", "港币", "CNY", "RMB", "HKD", "USD"]
+            .into_iter()
+            .find_map(|c| raw.strip_prefix(c))
+            .unwrap_or(&raw);
+        Self::LABELS
+            .iter()
+            .find(|(names, _)| names.contains(&s))
+            .map_or(Self::Unknown, |(_, u)| *u)
+    }
     pub fn parse(s: &str) -> Self {
-        let s = s.replace(' ', "");
-        for (names, unit) in [
-            (&["元/GB"][..], Self::PricePerGB),
-            (&["元/Gb"][..], Self::PricePerGb),
-            (&["GB"][..], Self::Gigabyte),
-            (&["Gb"][..], Self::Gigabit),
-            (&["元/股", "每股"][..], Self::PerShare),
-            (&["万亿元"][..], Self::WanYiYuan),
-            (&["百万元"][..], Self::BaiWanYuan),
-            (&["亿元"][..], Self::YiYuan),
-            (&["万元"][..], Self::WanYuan),
-            (&["千元"][..], Self::QianYuan),
-            (&["元"][..], Self::Yuan),
-            (&["百万股"][..], Self::BaiWanShares),
-            (&["亿股"][..], Self::YiShares),
-            (&["万股"][..], Self::WanShares),
-            (&["股"][..], Self::Shares),
-            (&["个百分点", "p.p."][..], Self::PercentagePoints),
-            (&["%", "％", "百分比"][..], Self::Percent),
-            (&["ratio"][..], Self::DecimalRatio),
-            (&["倍"][..], Self::Multiple),
-            (&["个", "件"][..], Self::Count),
-        ] {
-            if names.iter().any(|n| s.contains(n)) {
-                return unit;
-            }
-        }
-        Self::Unknown
+        let raw = Self::normalized(s);
+        Self::LABELS
+            .iter()
+            .find(|(names, _)| names.iter().any(|n| raw.contains(n)))
+            .map_or(Self::Unknown, |(_, u)| *u)
     }
     fn dimension(self) -> Option<(u8, Decimal)> {
         use Unit::*;

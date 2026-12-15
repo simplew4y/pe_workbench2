@@ -739,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "hyper",
  "pe-core",
  "pe-excel",
  "pe-store",

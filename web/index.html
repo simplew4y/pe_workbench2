@@ -7,11 +7,13 @@
 <meta name="color-scheme" content="light">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23141414'/%3E%3Cpath d='M7 9l5 3 5-3M7 13.5l5 3 5-3' stroke='%23fff' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/ui/chat/scenarios.css">
 <link rel="stylesheet" href="/tracking.css">
 <link rel="stylesheet" href="/suggestions.css">
 <link rel="stylesheet" href="/dashboard.css">
 <link rel="stylesheet" href="/ui/trace/trace.css">
 <link rel="stylesheet" href="/ui/watch/watch.css">
+<link rel="stylesheet" href="/ui/chat/journal.css">
 </head>
 <body>
 <div class="desk">
@@ -95,6 +97,7 @@
             <div class="composer-bar">
               <div class="composer-left">
                 <button type="button" class="attach" id="attachBtn"><svg class="i" width="15" height="15"><use href="#i-paperclip"/></svg>添加附件</button>
+                <button type="button" class="attach" id="scenarioOpen" aria-haspopup="dialog" aria-controls="scenarioDialog"><svg class="i" width="15" height="15"><use href="#i-table"/></svg>情景测算</button>
                 <fieldset id="thinkingMode" class="thinking-mode" aria-label="回答模式" hidden>
                   <label><input type="radio" name="thinkingMode" value="normal"><span>普通</span></label>
                   <label><input type="radio" name="thinkingMode" value="deep" checked><span>深度思考</span></label>
@@ -121,8 +124,10 @@
         </header>
         <div class="rp-tabs" id="panelTabs" role="tablist" aria-label="右侧视图">
           <button class="rp-tab is-active" data-panel="files" role="tab" aria-selected="true">资料</button>
+          <button class="rp-tab" data-panel="research" role="tab" aria-controls="researchView" aria-selected="false">研究判断</button>
           <button class="rp-tab" data-panel="watch" role="tab" aria-selected="false">盯</button>
         </div>
+        <section class="rp-view research-journal" id="researchView" role="tabpanel" aria-label="当前会话的研究判断" hidden></section>
         <div class="rp-view" id="filesView">
           <div class="rp-filters" id="fileFilters" role="tablist" aria-label="资料分类">
             <button class="filter is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
@@ -130,7 +135,7 @@
             <button class="filter" data-filter="output" role="tab" aria-selected="false">产出</button>
             <button class="filter" data-filter="tasks" role="tab" aria-selected="false">计划</button>
             <button class="filter" data-filter="trace" role="tab" aria-selected="false">追踪</button>
-            <button class="filter" data-filter="tracking" role="tab" aria-selected="false">自动更新</button>
+            <button class="filter" data-filter="tracking" role="tab" aria-selected="false">自动跟踪</button>
           </div>
           <div class="rp-hint" id="fileHint" hidden>
             <span class="hint-icon" aria-hidden="true"><svg class="i" width="13" height="13"><use href="#i-check-square"/></svg></span>
@@ -328,6 +333,22 @@
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.7v.6"/></symbol>
 </svg>
 
+<dialog id="scenarioDialog" aria-labelledby="scenarioTitle">
+  <header><div><h2 id="scenarioTitle">情景测算</h2><span>本机计算 · 不调用模型 · 不改原文件</span></div>
+    <button id="scenarioClose" type="button" class="icon-btn" aria-label="关闭测算" autofocus>×</button></header>
+  <nav id="scenarioTabs" aria-label="选择测算模型"></nav>
+  <div class="scenario-layout">
+    <section class="scenario-edit">
+      <div class="scenario-top"><b id="scenarioOrigin"></b><button id="scenarioReset" type="button">恢复示例</button></div>
+      <div id="scenarioFields"></div>
+      <p id="scenarioHint" class="scenario-note"></p>
+      <div class="scenario-controls"><button id="scenarioPin" type="button" disabled>设为基准</button><button id="scenarioUnpin" type="button" hidden>清除基准</button></div>
+      <p id="scenarioBase" class="scenario-note"></p>
+    </section>
+    <section id="scenarioResult" aria-label="本地计算结果" aria-live="polite"></section>
+  </div>
+  <footer><span>手动输入仅在当前页面保留</span><button id="scenarioDownload" type="button" disabled>导出 CSV</button><button id="scenarioInsert" type="button" disabled>带入提问框</button></footer>
+</dialog>
 <script type="module" src="/app.js"></script>
 <script src="/tracking.js"></script>
 <script src="/suggestions.js"></script>

@@ -12,17 +12,20 @@ use std::collections::BTreeSet;
 pub fn items(c: &Connection, id: &str) -> Result<Vec<Value>> {
     b::rows(c,"SELECT json_set(item,'$.next_check_at',next_at,'$.nextCheckAt',next_at,'$.lastObserved',json_extract(item,'$.last_observed'),'$.lastCheckedAt',json_extract(item,'$.last_checked_at'),'$.thesisId',json_extract(item,'$.thesis_id'),'$.falsifierId',json_extract(item,'$.falsifier_id')) FROM monitor_items WHERE tracking_id=? ORDER BY rowid",[id])
 }
+fn interval_days(i: &Value) -> Option<i64> {
+    match s(i, "frequency") {
+        "daily" | "event" => Some(1),
+        "weekly" => Some(7),
+        "monthly" => Some(30),
+        "quarterly" => Some(90),
+        _ => None,
+    }
+}
 fn due(i: &Value) -> Result<Option<String>> {
     if i["enabled"] == false || i["status"] == "retired" || i["frequency"] == "event" {
         return Ok(None);
     }
-    let days = match s(i, "frequency") {
-        "daily" => 1,
-        "weekly" => 7,
-        "monthly" => 30,
-        "quarterly" => 90,
-        _ => return Err(bad("监测频率无效")),
-    };
+    let days = interval_days(i).ok_or_else(|| bad("监测频率无效"))?;
     Ok(Some(b::next(days * 86_400_000, None)?))
 }
 fn scalar(v: &Value) -> String {
@@ -261,19 +264,46 @@ fn matches_threshold(value: Decimal, rule: &Value, default_op: &str) -> Option<b
         _ => return None,
     })
 }
+fn observed_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, NaiveDate, TimeDelta};
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.to_utc())
+        .ok()
+        .or_else(|| {
+            // Date-only observations are effective at the start of the Shanghai day.
+            let day = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+            day.and_hms_opt(0, 0, 0)?
+                .and_utc()
+                .checked_sub_signed(TimeDelta::hours(8))
+        })
+}
+
 fn observe(st: &Value, i: &Value, at: &str) -> Value {
     let obs = arr(st, "observations").iter().rev().find(|o| {
         o["monitor_id"] == i["ruleId"]
             || o["falsifier_id"]
                 .as_str()
-                .is_some_and(|f| f == s(i, "falsifier_id"))
+                .is_some_and(|f| !f.is_empty() && f == s(i, "falsifier_id"))
     });
     let f = arr(st, "falsifiers")
         .iter()
         .find(|f| f["id"].is_string() && f["id"] == i["falsifier_id"]);
-    let observed = obs
-        .and_then(|o| o.get("value").or(o.get("observed")))
-        .or_else(|| f.and_then(|v| v.get("last_observed").or(v.get("observed"))));
+    let source = obs.or(f).unwrap_or(&Value::Null);
+    let observed = if obs.is_some() {
+        source.get("value").or(source.get("observed"))
+    } else {
+        source.get("last_observed").or(source.get("observed"))
+    };
+    let stamp = ["observed_at", "last_observed_at", "as_of", "date"]
+        .iter()
+        .find_map(|k| source[*k].as_str());
+    let timestamp = stamp.and_then(observed_time);
+    let last = i["last_checked_at"].as_str().and_then(observed_time);
+    let fresh = timestamp.zip(observed_time(at)).is_some_and(|(seen, now)| {
+        seen <= now
+            && now - seen < chrono::TimeDelta::days(interval_days(i).unwrap_or(1))
+            && last.is_none_or(|prior| seen > prior)
+    });
     let val = observed.and_then(|v| scalar(v).parse::<Decimal>().ok());
     let op = s(i, "operator");
     let status = match val.and_then(|v| matches_threshold(v, &i["threshold"], op)) {
@@ -285,9 +315,25 @@ fn observe(st: &Value, i: &Value, at: &str) -> Value {
         None => "unknown",
     };
     let mut row = i.clone();
-    row["status"] = json!(status);
+    // A poll time is not an observation time. Undated or repeated local data
+    // may be shown for context, but must not clear or trigger a fresh alert.
+    row["status"] = json!(if fresh { status } else { "unknown" });
     row["last_checked_at"] = json!(at);
-    row["last_observed"] = json!(observed.map(scalar));
+    row["last_observed"] = json!(observed.filter(|_| fresh).map(scalar));
+    row["observedAt"] = json!(stamp);
+    row["localValue"] = json!(observed.map(scalar));
+    row["sourceKind"] = json!("local_state");
+    row["note"] = json!(if val.is_none() {
+        "本地分析状态缺少可核验的数值"
+    } else if timestamp.is_none() {
+        "本地记录缺少有效观测日期"
+    } else if !fresh {
+        "未取得本轮有效的新观测"
+    } else if status == "unknown" {
+        "阈值无法核对"
+    } else {
+        "依据本地分析状态核对"
+    });
     row
 }
 pub fn start(
@@ -355,7 +401,7 @@ pub fn start(
     let rid = run.clone();
     b::spawn(a, p, async move {
         let prompt = format!(
-            "复核这些监测记录与证据缺口，简要说明需要关注的变化。记录：{}",
+            "只读复核本地分析状态中的监测记录与证据缺口。unknown 表示尚未核实，localValue 仅供参考，不能当成本轮观测。记录：{}",
             json!(checks)
         );
         let out = chat::job_turn(
@@ -363,7 +409,7 @@ pub fn start(
             &project,
             s(&t, "sessionId"),
             &root,
-            json!({"text":prompt}),
+            json!({"text":prompt,"readOnly":true}),
         )
         .await;
         let _lock = app.writes.lock().unwrap();
@@ -380,7 +426,8 @@ pub fn start(
         for i in &checks {
             save(&tx, &tracking, i)?;
         }
-        let result = json!({"id":rid,"at":at,"status":if reviewed{"completed"}else{"needs_review"},"monitorChecks":checks,"conclusion":body,"turnId":turn});
+        let complete = reviewed && checks.iter().all(|i| i["status"] != "unknown");
+        let result = json!({"id":rid,"at":at,"status":if complete{"completed"}else{"needs_review"},"monitorChecks":checks,"conclusion":body,"turnId":turn,"sourceKind":"local_state"});
         tx.execute(
             "UPDATE monitor_runs SET result=? WHERE id=?",
             params![result.to_string(), rid],
@@ -391,10 +438,18 @@ pub fn start(
         )?;
         let note = b::notice(
             &tx,
-            "监测检查完成",
+            if complete {
+                "本地监测检查完成"
+            } else {
+                "本地监测待复核"
+            },
             &body,
             "monitor",
-            if checks.iter().any(|i| i["status"] == "triggered") {
+            if !complete
+                || checks
+                    .iter()
+                    .any(|i| i["status"] == "triggered" || i["status"] == "warning")
+            {
                 "warn"
             } else {
                 "info"
@@ -417,4 +472,33 @@ pub fn start(
         StatusCode::ACCEPTED,
         json!({"runId":run,"tracking":tracking::detail(c,id)?}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitoring_only_accepts_dated_observations_within_the_current_period() {
+        let rule = json!({"ruleId":"MON1","frequency":"daily","threshold":"<75"});
+        let at = "2026-12-14T02:00:00.000Z";
+        let check = |date: Option<&str>| {
+            let st =
+                json!({"observations":[{"monitor_id":"MON1","value":"72","observed_at":date}]});
+            observe(&st, &rule, at)
+        };
+        // The source day is in Shanghai local time.
+        assert_eq!(check(Some("2026-12-14"))["status"], "triggered");
+        for date in [
+            None,
+            Some("invalid"),
+            Some("2026-12-13"),
+            Some("2026-12-15"),
+        ] {
+            let result = check(date);
+            assert_eq!(result["status"], "unknown");
+            assert!(result["last_observed"].is_null());
+            assert_eq!(result["localValue"], "72");
+        }
+    }
 }

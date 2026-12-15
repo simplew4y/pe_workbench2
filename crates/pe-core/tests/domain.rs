@@ -56,12 +56,23 @@ fn periods_basis_and_currency() {
     for s in ["2024Q1", "2024年第一季度"] {
         assert_eq!(Period::parse(s), Quarter(2024, 1))
     }
+    for s in ["2024年第四季", "2024年第4季", "2024年4季度"] {
+        assert_eq!(Period::parse(s), Quarter(2024, 4));
+    }
+    assert_eq!(Period::parse("2024年前三季"), NineMonth(2024));
     assert_eq!(Period::parse("1Q25"), Quarter(2025, 1));
     assert_eq!(Period::parse("2024年上半年"), Half(2024, 1));
     assert_eq!(Period::parse("2024H1"), Half(2024, 1));
     assert_eq!(Period::parse("2024年前三季度"), NineMonth(2024));
     assert!(!Annual(2024).is_same_period(&Quarter(2024, 1)));
     assert!(!Annual(2024).is_same_period(&Half(2024, 1)));
+    assert_eq!(Period::parse("2024年2月29日"), Date("2024-02-29".into()));
+    assert_eq!(Period::parse("2025-6-1"), Date("2025-06-01".into()));
+    for invalid in ["2025年2月29日", "2025-04-31", "2025-00-00", "2Q٢١"] {
+        assert!(matches!(Period::parse(invalid), Raw(_)));
+    }
+    assert_eq!(Unit::parse("万美元"), Unit::WanYuan);
+    assert_eq!(Unit::parse("百万港元"), Unit::BaiWanYuan);
     assert_ne!(Period::with_basis("2025E"), Period::with_basis("2025A"));
     assert_eq!(Period::with_basis("2025E").1, BasisType::Forecast);
     for s in ["人民币", "RMB", "cny"] {

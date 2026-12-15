@@ -180,6 +180,59 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn attachment_first_request_follows_the_web_thinking_selection() -> Result<()> {
+    // A pre-read attachment can be answered without calling any of the offered tools.
+    let body = "还需要核对客户回款和账龄。";
+    let a = Server::start(vec![
+        Script::text(body),
+        Script::text(APPROVE),
+        Script::text(body),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let file = a
+        .upload("book.xlsx", std::fs::read(support::book())?)
+        .await?;
+    let s = a.session().await?;
+    let mut stream = a.events(Some(&s)).await?;
+    // Use the new session default on upload, then opt out with the file inherited.
+    for (level, attachments) in [(None, json!([file["relPath"]])), (Some("off"), json!([]))] {
+        if let Some(level) = level {
+            a.post(
+                &format!("/api/sessions/{s}/model"),
+                json!({"thinkingLevel":level}),
+            )
+            .await?
+            .error_for_status()?;
+        }
+        a.post(
+            &format!("/api/sessions/{s}/messages"),
+            json!({"text":"概括回款风险。","attachments":attachments}),
+        )
+        .await?
+        .error_for_status()?;
+        let delivered = stream.until("turn.delivered").await?;
+        assert_eq!(delivered["record"]["text"], body);
+        assert_eq!(delivered["record"]["timing"]["primary_calls"], 1);
+    }
+    let requests = a.mock.requests();
+    assert_eq!(requests.len(), 4);
+    for [primary, audit] in requests.as_chunks::<2>().0 {
+        assert!(primary["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "workbook_query"));
+        assert_eq!(audit["reasoning_effort"], "low");
+    }
+    assert_eq!(requests[0]["thinking"]["type"], "enabled");
+    assert_eq!(requests[0]["reasoning_effort"], "high");
+    assert_eq!(requests[2]["thinking"]["type"], "disabled");
+    assert!(requests[2].get("reasoning_effort").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn static_boot_api_project_isolation_and_models() -> Result<()> {
     let a = Server::start(vec![]).await?;
     for (path, typ) in [
@@ -210,7 +263,9 @@ async fn static_boot_api_project_isolation_and_models() -> Result<()> {
     assert_eq!(trace["summary"]["total"], 0);
     let h = a.get("/api/health").await?;
     assert_eq!(h["backend"], "rust-pe-server");
-    assert_eq!(h["asyncChatAudit"], true);
+    assert_eq!(h["defaultThinkingLevel"], "high");
+    assert_eq!(h["asyncChatAudit"], false);
+    assert_eq!(h["finalOnly"], true);
     assert_eq!(a.get("/api/projects").await?[0]["id"], "default");
     let r: Value = a
         .post("/api/projects", json!({"name":"独立项目"}))
@@ -398,7 +453,7 @@ async fn uploaded_versions_warmup_sse_previews_ranges_and_containment() -> Resul
 }
 
 #[tokio::test]
-async fn early_durable_delivery_utf16_offsets_then_async_approval() -> Result<()> {
+async fn no_provisional_text_in_events_database_or_snapshots() -> Result<()> {
     let (audit, gate) = hold(APPROVE);
     let a = Server::start(vec![Script::text("研📚应核对回款风险。"), audit]).await?;
     let s = a.session().await?;
@@ -406,29 +461,36 @@ async fn early_durable_delivery_utf16_offsets_then_async_approval() -> Result<()
     let ack = a.send(&s, "分析客户回款风险").await?;
     let started = e.until("turn.started").await?;
     assert_eq!(started["turnId"], ack["turnId"]);
-    let mut draft = String::new();
-    let pending = loop {
+    loop {
         let v = e.next().await?;
-        match v["type"].as_str() {
-            Some("assistant.draft_delta") => {
-                assert_eq!(v["offset"], draft.encode_utf16().count());
-                draft.push_str(v["delta"].as_str().unwrap());
-            }
-            Some("turn.delivered") => break v,
-            x => assert_ne!(x, Some("turn.audit_updated")),
+        assert!(!v.to_string().contains("研📚"));
+        assert!(!matches!(
+            v["type"].as_str(),
+            Some(
+                "assistant.draft_delta"
+                    | "assistant.delta"
+                    | "turn.delivered"
+                    | "turn.audit_updated"
+            )
+        ));
+        if v["type"] == "turn.verifying" {
+            break;
         }
-    };
-    assert_eq!(draft, "研📚应核对回款风险。");
-    assert_eq!(pending["record"]["verificationStatus"], "async_pending");
-    assert!(pending["record"]["timing"]["pendingDeliveryMs"].is_number());
-    assert_eq!(
-        a.state(&s).await?["messages"][1]["verificationStatus"],
-        "async_pending"
-    );
+    }
+    let during = a.state(&s).await?;
+    assert_eq!(during["activeTurnId"], ack["turnId"]);
+    assert_eq!(during["messages"][1]["status"], "pending");
+    assert_eq!(during["messages"][1]["text"], "");
+    assert!(during["messages"][1].get("draftText").is_none());
+    assert!(!during.to_string().contains("研📚"));
+    assert!(pe_store::Store::reader(a.root().join("research.sqlite"))?
+        .session_deliveries(&"default".into(), &s.as_str().into())?
+        .is_empty());
     gate.notify_one();
-    let final_event = e.until("turn.audit_updated").await?;
-    assert_eq!(final_event["status"], "reviewed");
-    assert_eq!(final_event["revised"], false);
+    let final_event = e.until("turn.delivered").await?;
+    assert_eq!(final_event["record"]["text"], "研📚应核对回款风险。");
+    assert_eq!(final_event["record"]["verificationStatus"], "reviewed");
+    assert!(final_event["record"].get("audit").is_none());
     let snap = a.state(&s).await?;
     let row = &snap["messages"][1];
     assert_eq!(row, &final_event["record"]);
@@ -442,28 +504,141 @@ async fn early_durable_delivery_utf16_offsets_then_async_approval() -> Result<()
 }
 
 #[tokio::test]
-async fn background_repair_reaudits_and_replaces_only_its_turn() -> Result<()> {
-    let (audit, gate) = hold(REJECT);
+async fn compressed_chat_delivers_only_the_audited_text_or_its_qualified_repair() -> Result<()> {
+    let long = "原始长文，尚需核对回款。".repeat(8);
+    let short = "应收款已经收齐。";
+    let revised = "应收款已全额到账。";
+    let incomplete =
+        r#"{"checks":[{"id":1,"state":"open","quote":"已全额到账","reason":"仍缺少银行回单。"}]}"#;
+    for (tail, expected, status) in [
+        (vec![Script::text(APPROVE)], short, "reviewed"),
+        (vec![Script::truncated()], short, "unavailable"),
+        (
+            vec![
+                Script::text(r#"{"pass":false,"issues":["不能断定回款已收齐"]}"#),
+                Script::text(revised),
+                Script::text(incomplete),
+            ],
+            revised,
+            "needs_review",
+        ),
+    ] {
+        let mut scripts = vec![Script::text(&long), Script::text(short)];
+        scripts.extend(tail);
+        let count = scripts.len();
+        let a = Server::start(scripts).await?;
+        let s = a.session().await?;
+        let mut events = a.events(Some(&s)).await?;
+        a.send(&s, "分析回款，限30字。").await?;
+        let event = events.until("turn.delivered").await?;
+        let row = &event["record"];
+        assert_eq!(row["text"], expected);
+        assert_eq!(row["verificationStatus"], status);
+        assert_eq!(row["timing"]["compression_calls"], 1);
+        assert_eq!(row["timing"]["audit_calls"], 1);
+        assert_eq!(row["timing"]["llmCalls"], count);
+        assert_eq!(&a.state(&s).await?["messages"][1], row);
+        assert!(!row.to_string().contains("原始长文"));
+        let requests = a.mock.requests();
+        assert_eq!(requests.len(), count);
+        let packet: Value =
+            serde_json::from_str(requests[2]["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(packet["draft"], short);
+        if status == "reviewed" {
+            assert_eq!(row["verificationMethod"], "independent");
+            assert_eq!(row["status"], "completed");
+            assert!(row.get("reviewNotice").is_none());
+        } else {
+            assert_eq!(row["status"], "partial");
+            let items = row["reviewNotice"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1);
+            if status == "needs_review" {
+                assert_eq!(items[0]["quotes"], json!(["已全额到账"]));
+                assert_eq!(row["timing"]["repair_calls"], 1);
+                assert_eq!(row["timing"]["reconcile_calls"], 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_repair_publishes_one_qualified_answer_without_the_old_draft() -> Result<()> {
+    let (check, gate) = hold(
+        r#"{"checks":[{"id":1,"state":"fixed","quote":"存货库龄","reason":"已增加库龄核查。"}]}"#,
+    );
     let a = Server::start(vec![
         Script::text("应核查回款。"),
-        audit,
+        Script::text(r#"{"pass":false,"issues":["遗漏存货核查"]}"#),
         Script::text("应核查回款和存货库龄。"),
-        Script::text(APPROVE),
+        check,
     ])
     .await?;
     let s = a.session().await?;
     let mut e = a.events(Some(&s)).await?;
     a.send(&s, "分析风险").await?;
-    assert_eq!(
-        e.until("turn.delivered").await?["record"]["text"],
-        "应核查回款。"
-    );
+    e.until("turn.verifying").await?;
+    timeout(Duration::from_secs(3), async {
+        while a.mock.requests().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!a.state(&s).await?.to_string().contains("存货库龄"));
+    assert!(!a.state(&s).await?.to_string().contains("应核查回款。"));
     gate.notify_one();
-    let update = e.until("turn.audit_updated").await?;
-    assert_eq!(update["revised"], true);
-    assert_eq!(update["status"], "reviewed");
-    assert_eq!(update["text"], "应核查回款和存货库龄。");
-    assert_eq!(update["record"]["audit"], json!(["Rejected", "Approved"]));
+    let update = loop {
+        let frame = e.next().await?;
+        assert!(!frame.to_string().contains("应核查回款。"));
+        assert!(!matches!(
+            frame["type"].as_str(),
+            Some("assistant.draft_delta" | "turn.audit_updated")
+        ));
+        if frame["type"] == "turn.delivered" {
+            break frame;
+        }
+    };
+    assert_eq!(update["record"]["text"], "应核查回款和存货库龄。");
+    assert_eq!(update["record"]["verificationStatus"], "revision_checked");
+    assert_eq!(update["record"]["status"], "revision_checked");
+    assert_eq!(update["record"]["verificationMethod"], "targeted");
+    assert_eq!(update["record"]["timing"]["llmCalls"], 4);
+    assert_eq!(update["record"]["timing"]["reconcile_calls"], 1);
+    assert_eq!(update["record"]["timing"]["revision_rounds"], 1);
+    assert_eq!(update["record"]["timing"]["audit_rounds"], 1);
+    assert!(update["record"].get("reviewNotice").is_none());
+    assert_eq!(update["record"]["reason"], "AI 已逐项复核原有 1 项疑点");
+    for s in [
+        "遗漏存货核查",
+        "已增加库龄核查",
+        "request_sha256",
+        "revision_check\"",
+    ] {
+        assert!(!update.to_string().contains(s));
+    }
+    let trace = a.get("/api/trace/current").await?;
+    assert_eq!(trace["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["entries"][0]["summary"], "");
+    let db = rusqlite::Connection::open(a.root().join("research.sqlite"))?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM turn_events WHERE kind='research.delivery'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        a.http
+            .get(a.url(&format!(
+                "/api/sessions/{s}/turns/{}/revision",
+                update["turnId"].as_str().unwrap()
+            )))
+            .send()
+            .await?
+            .status(),
+        404
+    );
     assert_eq!(a.mock.requests().len(), 4);
     let snap = a.state(&s).await?;
     assert_eq!(snap["messages"][1], update["record"]);
@@ -475,24 +650,47 @@ async fn background_repair_reaudits_and_replaces_only_its_turn() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unavailable_and_repeated_rejections_are_durable_non_green() -> Result<()> {
-    for (scripts, status) in [
+async fn unavailable_and_unresolved_revisions_are_durable_non_green() -> Result<()> {
+    for (scripts, status, body, finding) in [
+        (
+            vec![
+                Script::text("√0.0075=10%。"),
+                Script::text(APPROVE),
+                Script::text("核查客户账龄。"),
+            ],
+            "locally_rechecked",
+            "核查客户账龄。",
+            "已修正并通过本地复核",
+        ),
         (
             vec![
                 Script::text("核查账龄。"),
                 Script::text(REJECT),
                 Script::text("核查客户账龄。"),
-                Script::text(REJECT),
+                Script::text(
+                    r#"{"checks":[{"id":1,"state":"open","quote":"客户账龄","reason":"仍未列出应收与存货余额。"}]}"#,
+                ),
             ],
             "needs_review",
+            "核查客户账龄。",
+            "仍未列出应收与存货余额",
         ),
         (
             vec![
                 Script::text("核查账龄。"),
-                Script::text("无效回执"),
-                Script::truncated(),
+                Script::text(REJECT),
+                Script::text("核查客户账龄。"),
+                Script::text(APPROVE),
             ],
             "unavailable",
+            "核查客户账龄。",
+            "逐项对应",
+        ),
+        (
+            vec![Script::text("核查账龄。"), Script::text("无效回执")],
+            "unavailable",
+            "核查账龄。",
+            "未收到有效的审校结果",
         ),
         (
             vec![
@@ -501,29 +699,113 @@ async fn unavailable_and_repeated_rejections_are_durable_non_green() -> Result<(
                 Script::text("√0.0075=10%。"),
             ],
             "needs_review",
+            "核查账龄。",
+            "遗漏应收和存货的剩余金额",
+        ),
+        (
+            vec![
+                Script::text("√0.0075=10%。"),
+                Script::text(APPROVE),
+                Script::truncated(),
+            ],
+            "needs_review",
+            "√0.0075=10%。",
+            "0.0075",
         ),
     ] {
+        let count = scripts.len();
         let a = Server::start(scripts).await?;
         let s = a.session().await?;
         let mut e = a.events(Some(&s)).await?;
         a.send(&s, "分析风险").await?;
-        e.until("turn.delivered").await?;
-        let u = e.until("turn.audit_updated").await?;
-        assert_eq!(u["status"], status);
-        assert!(!u["issues"].as_array().unwrap().is_empty());
+        let u = e.until("turn.delivered").await?;
         let row = &a.state(&s).await?["messages"][1];
+        assert_eq!(row, &u["record"]);
         assert_eq!(row["verificationStatus"], status);
-        assert_eq!(row["status"], "partial");
-        assert_eq!(row["text"], "核查账龄。");
-        assert_eq!(row["verificationIssues"], u["issues"]);
-        assert_eq!(u["revised"], false);
-        if status == "unavailable" {
-            assert!(row["reason"]
-                .as_str()
-                .unwrap()
-                .contains("finish_reason=length"));
+        assert_eq!(row["text"], body);
+        if status == "locally_rechecked" {
+            assert_eq!(row["status"], status);
+            assert!(row["reviewNotice"].is_null());
+            assert!(row["reason"].as_str().unwrap().contains(finding));
+        } else {
+            assert_eq!(row["status"], "partial");
+            assert_eq!(row["reason"], row["reviewNotice"]["title"]);
+            assert!(
+                row["reviewNotice"]["items"].to_string().contains(finding),
+                "{row}"
+            );
         }
-        assert!(!row["text"].as_str().unwrap().contains("issues"));
+        assert_eq!(row["citations"], json!([]));
+        assert_eq!(a.mock.requests().len(), count);
+        assert!(row["report"].is_null() && row["researchViews"].is_null());
+        if body != "核查账龄。" {
+            assert!(!u.to_string().contains("核查账龄。"));
+        }
+        if body.contains('√') {
+            assert!(!u.to_string().contains("遗漏应收"));
+        }
+        let trace = a.get("/api/trace/current").await?;
+        assert_eq!(trace["entries"][0]["summary"], "");
+        assert!(!trace.to_string().contains(body));
+        if status == "locally_rechecked" {
+            assert_eq!(trace["entries"][0]["reason"], row["reason"]);
+            assert_eq!(trace["entries"][0]["title"], "研究答复已本地复核");
+            assert!(!trace.to_string().contains("遗漏应收"));
+        } else {
+            assert!(!trace.to_string().contains(finding));
+        }
+        for private in ["无效回执", "issues", "draft_sha256", "reasoning_content"] {
+            assert!(!u.to_string().contains(private), "{private} leaked in {u}");
+            assert!(!trace.to_string().contains(private));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_reconnects_in_the_same_turn_and_retains_text_on_exhaustion() -> Result<()> {
+    for restored in [true, false] {
+        let body = "现金流波动还需要核对回款周期。";
+        let a = Server::start(vec![
+            Script::text(body),
+            Script::disconnected(),
+            Script::cut(),
+            if restored {
+                Script::text(APPROVE)
+            } else {
+                Script::disconnected()
+            },
+        ])
+        .await?;
+        let s = a.session().await?;
+        let mut e = a.events(Some(&s)).await?;
+        let id = a.send(&s, "分析现金流").await?["turnId"].clone();
+        for n in 1..=2 {
+            let retry = e.until("turn.retrying").await?;
+            assert_eq!(retry["turnId"], id);
+            assert_eq!(retry["attempt"], n);
+            let state = a.state(&s).await?;
+            assert_eq!(state["activeTurnId"], id);
+            assert_eq!(state["messages"][1]["retrying"], n);
+            assert_eq!(state["messages"][1]["text"], "");
+            assert!(!state.to_string().contains("incomplete"));
+        }
+        let record = e.until("turn.delivered").await?["record"].clone();
+        assert_eq!(record, a.state(&s).await?["messages"][1]);
+        assert_eq!(record["text"], body);
+        assert_eq!(record["timing"]["transport_retries"], 2);
+        assert_eq!(record["timing"]["llmCalls"], 4);
+        assert_eq!(record["timing"]["primary_calls"], 1);
+        assert_eq!(record["timing"]["audit_calls"], 3);
+        assert_eq!(a.mock.requests().len(), 4);
+        if restored {
+            assert_eq!(record["status"], "completed");
+            assert!(record.get("reviewNotice").is_none());
+        } else {
+            assert_eq!(record["status"], "partial");
+            assert_eq!(record["verificationStatus"], "unavailable");
+            assert!(record["reviewNotice"].to_string().contains("自动重试两次"));
+        }
     }
     Ok(())
 }
@@ -545,7 +827,14 @@ async fn abort_then_publish_formal_report_only_after_approval_and_hash_readback(
     let s = a.session().await?;
     let mut e = a.events(Some(&s)).await?;
     a.send(&s, "分析客户回款").await?;
-    e.until("assistant.draft_delta").await?;
+    e.until("turn.started").await?;
+    timeout(Duration::from_secs(3), async {
+        while a.mock.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!a.state(&s).await?.to_string().contains("等待取消"));
     assert_eq!(
         a.post(
             &format!("/api/sessions/{s}/messages"),
@@ -604,13 +893,17 @@ async fn abort_then_publish_formal_report_only_after_approval_and_hash_readback(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_frontend_initial_load_submit_revision_and_cited_preview() -> Result<()> {
+async fn real_frontend_reload_during_review_then_verified_answer_and_citations() -> Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let facts="甲公司2024年营业收入100亿元（[甲公司经营简表.xlsx]IS!B2）。见 brief.pdf 物理页1 及[公告](https://www1.hkexnews.hk/listedco/listconews/sehk/2025/0408/2025040800668_c.pdf)。";
-    let initial = format!("应核对客户回款。{facts}");
+    let facts="甲公司2024年营业收入100亿元（[甲公司经营简表.xlsx]IS!B2）。见 brief.pdf 物理页1 及[公告](https://www1.hkexnews.hk/listedco/listconews/sehk/2025/0408/2025040800668_c.pdf)。应收口径见《来源.txt》L2–L3。";
     let corrected = format!("应核对客户回款和存货库龄。{facts}");
-    let (audit, gate) = hold(REJECT);
+    let (audit, gate) = hold(
+        r#"{"pass":true,"issues":[],"views":[
+            {"id":0,"change":"提出","quote":"应核对客户回款和存货库龄"},
+            {"id":0,"change":"提出","quote":"只存在于审校中的捏造结论"}
+        ]}"#,
+    );
     let a = Server::start(vec![
         Script::calls(
             vec![
@@ -622,14 +915,13 @@ async fn real_frontend_initial_load_submit_revision_and_cited_preview() -> Resul
                     "workbook_query",
                     json!({"file":"甲公司经营简表.xlsx","mode":"range","address":"IS!B2"}),
                 ),
+                ("scenario_calc",json!({"kind":"dcf","fcff":70,"growth_pct":7,"years":4,"discount_pct":9,"terminal_pct":2,"net_debt":40,"shares":20})),
                 ("text_read", json!({"file":"来源.txt"})),
             ],
             "读取附件",
         ),
-        Script::text(&initial),
-        audit,
         Script::text(&corrected),
-        Script::text(APPROVE),
+        audit,
     ])
     .await?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/browser.mjs");
@@ -645,8 +937,8 @@ async fn real_frontend_initial_load_submit_revision_and_cited_preview() -> Resul
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
     let got = timeout(Duration::from_secs(35), out.next_line()).await??;
     anyhow::ensure!(
-        got.as_deref() == Some("pending visible"),
-        "浏览器未看到待审首稿: {got:?}"
+        got.as_deref() == Some("review hidden"),
+        "浏览器未确认审校期间正文隐藏: {got:?}"
     );
     gate.notify_one();
     let exit = timeout(Duration::from_secs(40), child.wait()).await??;
@@ -655,7 +947,7 @@ async fn real_frontend_initial_load_submit_revision_and_cited_preview() -> Resul
 }
 
 #[tokio::test]
-async fn earlier_audit_update_preserves_an_active_followup_and_its_draft() -> Result<()> {
+async fn followup_sees_only_the_verified_answer() -> Result<()> {
     let (review, first_gate) = hold(APPROVE);
     let (reply, second_gate) = hold("第二轮继续分析回款。");
     let a = Server::start(vec![
@@ -668,39 +960,86 @@ async fn earlier_audit_update_preserves_an_active_followup_and_its_draft() -> Re
     let s = a.session().await?;
     let mut e = a.events(Some(&s)).await?;
     let first = a.send(&s, "分析回款风险").await?;
-    e.until("turn.delivered").await?;
+    e.until("turn.verifying").await?;
+    assert_eq!(
+        a.post(
+            &format!("/api/sessions/{s}/messages"),
+            json!({"text":"提前追问"})
+        )
+        .await?
+        .status(),
+        409
+    );
+    assert_eq!(a.state(&s).await?["activeTurnId"], first["turnId"]);
+    first_gate.notify_one();
+    assert_eq!(e.until("turn.delivered").await?["turnId"], first["turnId"]);
+    let second = a.send(&s, "继续上一题").await?;
+    e.until("turn.started").await?;
     timeout(Duration::from_secs(3), async {
-        while a.mock.requests().len() < 2 {
+        while a.mock.requests().len() < 3 {
             tokio::task::yield_now().await;
         }
     })
     .await?;
-    let second = a.send(&s, "继续上一题").await?;
-    e.until("assistant.draft_delta").await?;
-    first_gate.notify_one();
-    assert_eq!(
-        e.until("turn.audit_updated").await?["turnId"],
-        first["turnId"]
-    );
     let state = a.state(&s).await?;
     assert_eq!(state["activeTurnId"], second["turnId"]);
     assert_eq!(state["messages"][1]["verificationStatus"], "reviewed");
-    assert_eq!(state["messages"][3]["draftText"], "第二");
+    assert_eq!(state["messages"][3]["text"], "");
+    assert!(!state.to_string().contains("第二轮继续分析"));
     assert!(a.mock.requests()[2]["messages"]
         .as_array()
         .unwrap()
         .iter()
         .any(|m| m["role"] == "assistant" && m["content"] == "第一轮关注回款。"));
     second_gate.notify_one();
-    e.until("turn.delivered").await?;
-    assert_eq!(
-        e.until("turn.audit_updated").await?["turnId"],
-        second["turnId"]
-    );
+    assert_eq!(e.until("turn.delivered").await?["turnId"], second["turnId"]);
     Ok(())
 }
 #[tokio::test]
-async fn restart_recovers_interrupted_review_as_unavailable_without_model_calls() -> Result<()> {
+async fn cancelling_a_pending_review_never_releases_the_answer_or_reuses_it() -> Result<()> {
+    let (review, gate) = hold(APPROVE);
+    let private = "已取消的账期判断不可使用。";
+    let a = Server::start(vec![
+        Script::text(private),
+        review,
+        Script::text("应先核对收款凭证。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let s = a.session().await?;
+    let mut events = a.events(Some(&s)).await?;
+    let first = a.send(&s, "先分析回款风险").await?;
+    events.until("turn.verifying").await?;
+    timeout(Duration::from_secs(3), async {
+        while a.mock.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    a.post(&format!("/api/sessions/{s}/abort"), json!({}))
+        .await?
+        .error_for_status()?;
+    let stopped = events.until("turn.delivered").await?;
+    assert_eq!(stopped["turnId"], first["turnId"]);
+    assert_eq!(stopped["record"]["status"], "cancelled");
+    assert!(!stopped.to_string().contains(private));
+    gate.notify_one();
+
+    let next = a.send(&s, "再分析一次回款风险").await?;
+    let done = events.until("turn.delivered").await?;
+    assert_eq!(done["turnId"], next["turnId"]);
+    assert_eq!(done["record"]["text"], "应先核对收款凭证。");
+    let state = a.state(&s).await?;
+    assert_eq!(state["messages"][1]["status"], "cancelled");
+    assert!(!state.to_string().contains(private));
+    assert!(!a.mock.requests()[2]["messages"]
+        .to_string()
+        .contains(private));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_after_interrupted_review_has_no_text_or_new_model_calls() -> Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = support::root();
@@ -762,10 +1101,7 @@ async fn restart_recovers_interrupted_review_as_unavailable_without_model_calls(
         .send()
         .await?
         .error_for_status()?;
-    assert_eq!(
-        e.until("turn.delivered").await?["verificationStatus"],
-        "async_pending"
-    );
+    e.until("turn.verifying").await?;
     timeout(Duration::from_secs(3), async {
         while mock.requests().len() < 2 {
             tokio::task::yield_now().await;
@@ -784,11 +1120,287 @@ async fn restart_recovers_interrupted_review_as_unavailable_without_model_calls(
         .json()
         .await?;
     let final_row = &snapshot["messages"][1];
-    assert_eq!(final_row["verificationStatus"], "unavailable");
-    assert_eq!(final_row["text"], "已核对原始账龄资料。");
-    assert_eq!(final_row["status"], "partial");
+    assert_eq!(final_row["text"], "");
+    assert!(!snapshot.to_string().contains("已核对原始账龄资料"));
+    assert_eq!(final_row["status"], "cancelled");
     assert!(final_row["reason"].as_str().unwrap().contains("重启"));
     assert_eq!(mock.requests().len(), 2);
     restored.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn followups_inherit_only_current_session_files_and_can_clear_them() -> Result<()> {
+    let read = |address: &str| {
+        Script::calls(
+            vec![(
+                "workbook_query",
+                json!({"file":"book.xlsx","address":address,"mode":"range"}),
+            )],
+            "读原表",
+        )
+    };
+    let a = Server::start(vec![
+        read("IS!B2"),
+        Script::text("2024年营业收入100亿元，见 IS!B2。"),
+        read("IS!C2"),
+        Script::text("2025年收入120亿元，见 IS!C2。"),
+        Script::text(APPROVE),
+        Script::text("不再读取附件。"),
+        Script::text(APPROVE),
+        Script::calls(
+            vec![("fact_query", json!({"file":"book.xlsx"}))],
+            "找原表位置",
+        ),
+        Script::text("已有定位线索，请核对原表。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    a.upload("book.xlsx", std::fs::read(support::book())?)
+        .await?;
+    let session = a.session().await?;
+    let other = a.session().await?;
+    let mut stream = a.events(Some(&session)).await?;
+    let uri = format!("/api/sessions/{session}/messages");
+    for (i, question) in [
+        json!({"text":"2024年营业收入是多少？","attachments":["uploads/book.xlsx"]}),
+        json!({"text":"再读下一年的收入。","attachments":[]}),
+        json!({"text":"本轮移除原表。","attachments":[],"inheritAttachments":false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sent = a.post(&uri, question).await?;
+        assert_eq!(sent.status(), 202);
+        let delivered = stream.until("turn.delivered").await?;
+        if i < 2 {
+            assert_eq!(
+                delivered["record"]["tools"][0]["status"], "ok",
+                "{delivered}"
+            );
+        }
+        if i == 0 {
+            assert_eq!(delivered["record"]["timing"]["audit_calls"], 0);
+            assert_eq!(delivered["record"]["status"], "completed");
+        }
+        let scope = a.state(&session).await?["sessionAttachments"].clone();
+        assert_eq!(scope.as_array().unwrap().len(), usize::from(i < 2));
+        assert_eq!(a.state(&other).await?["sessionAttachments"], json!([]));
+    }
+    let reqs = a.mock.requests();
+    let has_book = |r: &Value| {
+        r["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "workbook_query")
+    };
+    assert!(has_book(&reqs[2]));
+    assert!(!has_book(&reqs[5]));
+    let c = rusqlite::Connection::open(a.root().join("research.sqlite"))?;
+    let active = || {
+        c.query_row(
+            "SELECT count(*) FROM facts WHERE material_id='book.xlsx' AND lifecycle='active'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert!(active()? >= 1);
+    let mut second_stream = a.events(Some(&other)).await?;
+    let sent = a
+        .post(
+            &format!("/api/sessions/{other}/messages"),
+            json!({"text":"之前核过哪些位置？","attachments":["uploads/book.xlsx"]}),
+        )
+        .await?;
+    assert_eq!(sent.status(), 202);
+    let delivered = second_stream.until("turn.delivered").await?;
+    assert_eq!(delivered["record"]["tools"][0]["status"], "ok");
+    assert_eq!(delivered["record"]["evidenceReads"], json!([]));
+    assert!(a
+        .mock
+        .requests()
+        .iter()
+        .any(|r| r["messages"].as_array().unwrap().iter().any(|m| {
+            let s = m["content"].as_str().unwrap_or_default();
+            m["role"] == "tool"
+                && s.contains("locator_index")
+                && s.contains("IS!B2")
+                && !s.contains("value")
+                && !s.contains("100亿元")
+        })));
+    a.upload(
+        "book.xlsx",
+        std::fs::read(support::book().with_file_name("星河科技经营模型_虚构演示.xlsx"))?,
+    )
+    .await?;
+    assert_eq!(active()?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_report_can_be_bound_by_ui_path_without_opening_arbitrary_files() -> Result<()> {
+    let body = "本期客户已按时回款。";
+    let id = "report:7265706f72742e6d64";
+    let a = Server::start(vec![
+        Script::calls(
+            vec![("report_save", json!({"name":"report.md","text":body}))],
+            "保存",
+        ),
+        Script::text(APPROVE),
+        Script::calls(vec![("text_read", json!({"file":id}))], "回读"),
+        Script::text(body),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let s = a.session().await?;
+    let mut e = a.events(Some(&s)).await?;
+    a.send(&s, "保存为 report.md").await?;
+    assert_eq!(
+        e.until("turn.delivered").await?["record"]["report"]["path"],
+        "exports/report.md"
+    );
+    let dest = a.session().await?;
+    let mut stream = a.events(Some(&dest)).await?;
+    let submit = |path: &str| json!({"text":"请阅读这份报告","attachments":[path]});
+    let uri = format!("/api/sessions/{dest}/messages");
+    for path in [
+        "exports/../report.md",
+        "exports//report.md",
+        "exports/../research.sqlite",
+        "../report.md",
+    ] {
+        assert!(a.post(&uri, submit(path)).await?.status().is_client_error());
+    }
+    let r = a.post(&uri, submit("exports/report.md")).await?;
+    assert_eq!(r.status(), 202);
+    let record = stream.until("turn.delivered").await?["record"].clone();
+    assert_eq!(record["tools"][0]["status"], "ok");
+    assert_eq!(record["evidenceReads"][0]["version"], 1);
+    assert!(a.mock.requests()[3]["messages"].to_string().contains(body));
+    assert_eq!(
+        std::fs::read_to_string(a.root().join("exports/report.md"))?,
+        body
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scenario_api_reprices_locally_and_validates_boundaries() -> Result<()> {
+    let a = Server::start(vec![]).await?;
+    let mut req = json!({"kind":"portfolio","weight_a_pct":60,"return_a_pct":10,"return_b_pct":5,"volatility_a_pct":15,"volatility_b_pct":8,"correlation":"-0.4"});
+    let mut baseline = req.clone();
+    baseline["correlation"] = json!(0);
+    req["baseline"] = baseline;
+    let response: Value = a
+        .post("/api/scenarios", req.clone())
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let m = response["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["key"] == "volatility_pct")
+        .unwrap();
+    assert_eq!(response["sensitivity"]["values"][2][2], m["value"]);
+    assert_eq!(m["delta_unit"], "个百分点");
+    assert!(m["delta"].as_str().unwrap().starts_with('-'));
+    req["correlation"] = json!(1.001);
+    assert_eq!(a.post("/api/scenarios", req).await?.status(), 400);
+    assert!(a.mock.requests().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_shows_one_qualified_answer_and_live_retry_without_leaking_deltas() -> Result<()> {
+    let long_body = format!(
+        "**观察：**客户状态仍待确认。结论是**客户**会按期付款。公司已收齐尾款。\n\n{}",
+        "应按合同核对账龄、催收记录和回款安排。\n\n".repeat(24)
+    );
+    let a = Server::start(vec![
+        Script::text(&long_body),
+        Script::text(&json!({"pass":false,"issues":[format!(
+            "“客户会按期付款”缺少到账凭据，合同仅列明支付日期。{}“公司已收齐尾款”也缺少银行流水。<img src=x>",
+            "支付日期不能证明收款。".repeat(12)
+        )]}).to_string()),
+        Script::text("此前断言不应显示。√0.0075=10%。"),
+        Script::text("仍需检查实际还款日期。"),
+        Script::disconnected(),
+        Script::cut(),
+        Script::text(APPROVE),
+        Script::text("停止后不应显示。"),
+        Script::disconnected(),
+        Script::raw(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"),
+        Script::text("旧的判断没有出现在最终正文。√0.0075=10%。"),
+        Script::text(APPROVE),
+        Script::text("需要取得客户最新的验收单。"),
+        Script::text("旧稿的交付结论。"),
+        Script::text(r#"{"pass":false,"issues":["缺少签收凭据"]}"#),
+        Script::text("已发货，是否签收仍需客户确认。"),
+        Script::checked("是否签收仍需客户确认"),
+        Script::text("未给用户看的判断。"),
+        Script::text(r#"{"pass":false,"issues":["没有注明期间","缺乏签收的证明"]}"#),
+        Script::text("上月已发货。客户已经签收。"),
+        Script::text(r#"{"checks":[{"id":2,"state":"open","quote":"客户已经签收","reason":"发货记录不能证明收货。"},{"id":1,"state":"fixed","quote":"上月","reason":"已注明期间。"}]}"#),
+        Script::text("无法确认的原稿。"),
+        Script::text(REJECT),
+        Script::text("需查应收余额与库龄。"),
+        Script::text(r#"{"checks":[]}"#),
+    ]).await?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/review.mjs");
+    let mut child = tokio::process::Command::new("node")
+        .arg(script)
+        .arg(&a.base)
+        .kill_on_drop(true)
+        .spawn()?;
+    let exit = timeout(Duration::from_secs(50), child.wait()).await??;
+    anyhow::ensure!(exit.success(), "核对提示与自动重试浏览器测试退出 {exit}");
+    assert_eq!(a.mock.requests().len(), 25);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unapproved_report_stays_in_chat_without_publishing_or_informing_followups() -> Result<()> {
+    let body = "无法证实的回款承诺。";
+    let a = Server::start(vec![
+        Script::calls(
+            vec![(
+                "report_save",
+                json!({"name":"回款.md","text":"未显示的第一版。"}),
+            )],
+            "保存",
+        ),
+        Script::text(REJECT),
+        Script::text(body),
+        Script::text(REJECT),
+        Script::text("请核对银行流水。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let s = a.session().await?;
+    let mut e = a.events(Some(&s)).await?;
+    a.send(&s, "保存回款风险研究报告。").await?;
+    let r = e.until("turn.delivered").await?["record"].clone();
+    assert_eq!(r["text"], body);
+    assert_eq!(r["status"], "partial");
+    assert!(r["reviewNotice"].is_object());
+    assert!(r["reviewNotice"].to_string().contains("未保存为正式报告"));
+    assert!(r["report"].is_null());
+    assert!(std::fs::read_dir(a.root().join("exports"))?
+        .next()
+        .is_none());
+    assert_eq!(a.get("/api/materials").await?, json!([]));
+    assert!(!r.to_string().contains("未显示的第一版"));
+    a.send(&s, "接下来应查什么？").await?;
+    assert_eq!(
+        e.until("turn.delivered").await?["record"]["status"],
+        "completed"
+    );
+    for req in a.mock.requests().iter().skip(4) {
+        assert!(!req.to_string().contains(body));
+        assert!(!req.to_string().contains("遗漏应收和存货"));
+    }
     Ok(())
 }
