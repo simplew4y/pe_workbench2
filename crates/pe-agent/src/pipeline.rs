@@ -265,6 +265,7 @@ pub(crate) async fn run(
         model_http_status: None,
         delivery_guard: None,
         withheld_workbook: None,
+        discarded_workbook_revisions: Vec::new(),
         model: rt.config.model.clone(),
         status: Status::Failed,
         timing: Default::default(),

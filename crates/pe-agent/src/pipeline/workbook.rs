@@ -143,13 +143,71 @@ impl Turn {
         bail!("修订查询已达上限")
     }
 
+    // A local checker can identify a particular equation or cell citation.
+    // Drop entire affected rows, never edit individual numbers in place.
+    // This is still a draft and must pass both checks, including whether
+    // the remaining prose depends on a removed calculation.
+    fn omit_disputed_lines(
+        &mut self,
+        text: &str,
+        check: &VerifyReport,
+    ) -> Result<(String, VerifyReport)> {
+        let issues = &check.blocking_issues;
+        ensure!(
+            issues.iter().all(|f| matches!(
+                f.code,
+                Code::ArithmeticMismatch
+                    | Code::EvidenceMismatch
+                    | Code::UnknownCell
+                    | Code::ColumnMismatch
+                    | Code::MagnitudeMismatch
+            ) && !f.claim.trim().is_empty()),
+            "存在无法安全分离的核验问题"
+        );
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for line in text.lines() {
+            let doc = pe_verify::markdown::parse(line);
+            if issues
+                .iter()
+                .any(|f| doc.blocks.iter().any(|b| b.text.contains(f.claim.trim())))
+            {
+                ensure!(
+                    !line.trim_start().starts_with('#'),
+                    "无法单独移除标题中的问题"
+                );
+                removed += 1;
+            } else {
+                kept.push(line);
+            }
+        }
+        ensure!(removed > 0, "未能准确定位问题行");
+        let mut body = kept.join("\n");
+        ensure!(
+            body.chars().any(|c| c.is_ascii_digit()) && body.len() >= text.len() / 2,
+            "剩余内容不足以回答原问题"
+        );
+        body.push_str("\n\n部分数值或公式未能核实，已省略相关内容。");
+        let verified = self.check_text(&body);
+        ensure!(
+            verified.blocking_issues.is_empty()
+                && (verified
+                    .content_anchors
+                    .iter()
+                    .any(|a| a.starts_with("cell:"))
+                    || !verified.verified_facts.is_empty()),
+            "剩余内容缺少可核实的依据"
+        );
+        Ok((body, verified))
+    }
+
     pub(super) async fn repair_workbook(
         &mut self,
         mut verdict: AuditVerdict,
     ) -> Result<AuditVerdict> {
         let mut discarded = Vec::new();
         let mut previous = self.out.verification.draft_sha256.clone();
-        for _ in 0..WORKBOOK_REVISIONS {
+        for round in 1..=WORKBOOK_REVISIONS {
             let issues = match &verdict {
                 AuditVerdict::Rejected(items) => items.as_slice(),
                 AuditVerdict::Approved => &[],
@@ -160,7 +218,7 @@ impl Turn {
             if self.req.evidence.len() != before {
                 self.refresh_verification();
             }
-            let text = crate::official::cite_copies(&self.req, candidate?);
+            let mut text = crate::official::cite_copies(&self.req, candidate?);
             let mut checked = self.check_text(&text);
             if self.read_missing_cells(&checked.blocking_issues).await? {
                 self.refresh_verification();
@@ -172,17 +230,24 @@ impl Turn {
                         old.ok && old.name == r.name && old.args == r.args && old.result == r.result
                     })
             });
+            if !checked.blocking_issues.is_empty() {
+                // Keep the last reviewed text as the base. Pass concrete new
+                // objections to the next attempt without adopting a bad draft.
+                self.out
+                    .discarded_workbook_revisions
+                    .push((&checked).into());
+                if round < WORKBOOK_REVISIONS && checked.draft_sha256 != previous {
+                    previous = checked.draft_sha256;
+                    discarded = checked.blocking_issues;
+                    continue;
+                }
+                (text, checked) = self.omit_disputed_lines(&text, &checked)?;
+            }
             ensure!(
                 (checked.draft_sha256 != previous && text != self.out.text) || added_proof,
                 "修订未提供新的正文或依据"
             );
             previous.clone_from(&checked.draft_sha256);
-            if !checked.blocking_issues.is_empty() {
-                // Keep the last reviewed text as the base. Pass concrete new
-                // objections to the next attempt without adopting a bad draft.
-                discarded = checked.blocking_issues;
-                continue;
-            }
             if text != self.out.text {
                 self.adopt_revision(text, checked)?;
             } else {
@@ -220,10 +285,7 @@ impl Turn {
         {
             return;
         }
-        self.out.withheld_workbook = Some(crate::WithheldWorkbook {
-            draft_sha256: self.out.verification.draft_sha256.clone(),
-            blockers: self.out.verification.blocking_issues.clone(),
-        });
+        self.out.withheld_workbook = Some((&self.out.verification).into());
         self.prepared.take();
         self.set_text(crate::delivery::WORKBOOK_HOLD.into());
     }

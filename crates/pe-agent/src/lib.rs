@@ -330,6 +330,15 @@ pub struct WithheldWorkbook {
     pub blockers: Vec<pe_verify::Finding>,
 }
 
+impl From<&VerifyReport> for WithheldWorkbook {
+    fn from(check: &VerifyReport) -> Self {
+        Self {
+            draft_sha256: check.draft_sha256.clone(),
+            blockers: check.blocking_issues.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub id: String,
@@ -345,6 +354,8 @@ pub struct TurnOutcome {
     pub delivery_guard: Option<DeliveryGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_workbook: Option<WithheldWorkbook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discarded_workbook_revisions: Vec<WithheldWorkbook>,
     pub model: String,
     pub timing: TurnTiming,
     pub prompt_cache_hit_tokens: u64,

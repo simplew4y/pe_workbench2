@@ -348,6 +348,30 @@ async fn workbook_repair_caps_tool_rounds_and_rechecks_the_exact_answer() -> Res
 }
 
 #[tokio::test]
+async fn workbook_isolates_a_bad_row_only_if_the_remainder_is_reviewed() -> Result<()> {
+    for approved in [true, false] {
+        let a = Server::start(vec![
+            Script::text("收入翻倍，见 IS!B2:C2。"),Script::text(REJECT),
+            Script::text("数值 IS!B2=999。"),
+            Script::text("营业收入见 IS!B2:C2，表内两期口径需要结合会计政策核对。\n\n| 项目 | 原表依据 |\n|---|---|\n| 营业收入 | IS!B2=100 |\n| 错算 | **IS!B2**=999 |"),
+            Script::text(if approved { APPROVE } else { REJECT }),
+        ]).await?;
+        let row = workbook_turn(&a, &a.session().await?).await?;
+        let req = a.mock.requests();
+        assert_eq!(req.len(), 5, "{}", row["reason"]);
+        let last: Value = serde_json::from_str(req[4]["messages"][1]["content"].as_str().unwrap())?;
+        let candidate = last["draft"].as_str().unwrap();
+        assert!(candidate.contains("IS!B2=100") && candidate.contains("已省略"));
+        assert!(!candidate.contains("999") && !candidate.contains("错算"));
+        assert_eq!(row["timing"]["audit_calls"], 2);
+        assert_eq!(row["status"] == "completed", approved);
+        assert_eq!(row["text"] == candidate, approved);
+        assert!(!row["text"].as_str().unwrap().contains("999"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn workbook_failed_reaudit_cannot_inherit_the_first_verdict() -> Result<()> {
     let a = Server::start(vec![
         Script::text("原表显示 IS!B2=999。"),
