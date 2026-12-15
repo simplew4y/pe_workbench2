@@ -71,6 +71,11 @@ async fn model_and_thinking_are_per_session_and_use_the_correct_wire_format() ->
         if i % 2 == 0 {
             assert_eq!(r["max_tokens"], 65536);
         }
+        if i == 1 {
+            assert_eq!(r["thinking_token_budget"], 8192);
+        } else {
+            assert!(r.get("thinking_token_budget").is_none());
+        }
     }
     assert!(a.mock.requests().is_empty());
     let other = a.session().await?;
@@ -80,6 +85,113 @@ async fn model_and_thinking_are_per_session_and_use_the_correct_wire_format() ->
         .await?
         .error_for_status()?;
     assert_eq!(a.state(&s).await?["model"], "deepseek-flash");
+    Ok(())
+}
+
+#[tokio::test]
+async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once() -> Result<()> {
+    let body = "2024年营业收入100亿元，见 IS!B2。";
+    let mut scripts: Vec<_> = (0..12)
+        .map(|_| {
+            Script::calls(
+                vec![(
+                    "workbook_query",
+                    json!({"file":"uploads/book.xlsx","mode":"range","address":"IS!B2"}),
+                )],
+                "private-thought",
+            )
+        })
+        .collect();
+    scripts.extend([Script::text(""), Script::text(body), Script::text(APPROVE)]);
+    let mock = Mock::new(scripts).await;
+    let a = Server::configured(vec![], |c| c.qwen4 = Some(local(&mock).unwrap())).await?;
+    a.upload("book.xlsx", std::fs::read(support::book())?)
+        .await?;
+    let s: Value = a
+        .post(
+            "/api/sessions",
+            json!({"model":LocalQwen4::MODEL, "thinkingLevel":"high"}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = s["id"].as_str().unwrap();
+    let mut stream = a.events(Some(id)).await?;
+    let question = "2024年营业收入是多少？";
+    a.post(
+        &format!("/api/sessions/{id}/messages"),
+        json!({"text":question,"attachments":["uploads/book.xlsx"]}),
+    )
+    .await?
+    .error_for_status()?;
+    let done = stream.until("turn.delivered").await?;
+    let row = &done["record"];
+    assert_eq!(row["text"], body);
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["timing"]["primary_calls"], 14);
+    assert_eq!(row["timing"]["tool_calls"], 12);
+    let requests = mock.requests();
+    assert!(requests[11]["tools"].is_array());
+    assert!(requests[0]["messages"]
+        .to_string()
+        .contains("uploads/book.xlsx"));
+    for (i, req) in requests[12..14].iter().enumerate() {
+        assert!(req.get("tools").is_none());
+        assert_eq!(req["chat_template_kwargs"]["enable_thinking"], i == 0);
+        if i == 0 {
+            assert_eq!(req["thinking_token_budget"], 16384);
+            assert_eq!(req["max_tokens"], 65536);
+        } else {
+            assert!(req.get("thinking_token_budget").is_none());
+        }
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], question);
+        assert!(messages
+            .iter()
+            .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()));
+        let text = req["messages"].to_string();
+        assert!(text.contains("IS!B2") && text.contains("100"));
+        assert!(!text.contains("private-thought"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_tool_markup_never_executes_or_reaches_the_user() -> Result<()> {
+    let body = "还需要核对客户回款和账龄。";
+    let a = Server::start(vec![
+        Script::text("<tool_call><function=report_save></function></tool_call>"),
+        Script::text(body),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let id = a.session().await?;
+    let mut stream = a.events(Some(&id)).await?;
+    a.send(&id, "概括回款风险。").await?;
+    let row = stream.until("turn.delivered").await?;
+    assert_eq!(row["record"]["text"], body);
+    assert_eq!(row["record"]["timing"]["tool_calls"], 0);
+    assert_eq!(row["record"]["timing"]["audit_calls"], 1);
+    assert!(row["record"]["report"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_empty_stop_does_not_loop_or_claim_success() -> Result<()> {
+    let a = Server::start(vec![Script::text(""), Script::text("  ")]).await?;
+    let id = a.session().await?;
+    let mut stream = a.events(Some(&id)).await?;
+    a.send(&id, "你好").await?;
+    let done = stream.until("turn.delivered").await?;
+    let row = &done["record"];
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["text"], "");
+    assert!(row["reason"].as_str().unwrap().contains("未返回正文"));
+    let requests = a.mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].get("tools").is_none());
+    assert_eq!(a.state(&id).await?["messages"][1]["reason"], row["reason"]);
     Ok(())
 }
 

@@ -42,7 +42,10 @@
   }
 
   function pending() {
-    return Array.isArray(state.pending) ? state.pending : [];
+    // Dragged files only acquire a project path when the user presses Send.
+    return (Array.isArray(state.pending) ? state.pending : []).map(item => (
+      item.relPath ? item : { ...item, relPath: item.uploadedPath || item.name }
+    ));
   }
 
   function previewText(f) {

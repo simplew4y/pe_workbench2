@@ -89,6 +89,14 @@ pub(crate) struct Reply {
     pub finish: String,
 }
 impl Reply {
+    pub fn has_answer(&self) -> bool {
+        let text = self.content.trim();
+        self.calls.is_empty()
+            && !text.is_empty()
+            && !text.starts_with("<tool_call>")
+            && !text.starts_with("<think>")
+    }
+
     pub fn history(&self, style: crate::ApiStyle) -> Value {
         let mut m = json!({"role":"assistant","content":self.content});
         if !self.calls.is_empty() {
@@ -403,6 +411,17 @@ impl Runtime {
                 result = local.slots.acquire() => result?,
             };
             local.fit(&self.client, &mut body, state).await?;
+            // vLLM counts reasoning and visible text against the same maximum.
+            // Reserve space for the actual answer or verdict after context fitting.
+            if thinking && req.tools.is_empty() && matches!(phase, Phase::Primary | Phase::Audit) {
+                let available = body["max_tokens"]
+                    .as_u64()
+                    .expect("numeric generation limit");
+                let budget = (available / 2).min(16_384);
+                if budget > 0 {
+                    body["thinking_token_budget"] = json!(budget);
+                }
+            }
             Some(slot)
         } else {
             None

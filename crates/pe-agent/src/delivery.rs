@@ -69,6 +69,9 @@ pub fn model_failure_message(out: &Value) -> Option<String> {
 
 fn failure_detail(out: &Value) -> Option<&'static str> {
     let has_body = out["text"].as_str().is_some_and(|s| !s.trim().is_empty());
+    if !has_body && out["reason"] == "模型未返回正文" {
+        return Some("模型已结束生成，但未返回正文。请重新发送问题或切换模型。");
+    }
     if !has_body && out["delivery_guard"]["recovered"] == false {
         if out["delivery_guard"]["triggers"]
             .as_array()

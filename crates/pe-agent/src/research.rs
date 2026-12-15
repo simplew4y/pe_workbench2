@@ -332,6 +332,7 @@ pub(crate) fn plan(scope: &Scope, q: &str, previous: &[Receipt]) -> Vec<Call> {
             }
             "xlsm" | "xlsx"
                 if filing
+                    || q.to_ascii_lowercase().contains("dcf")
                     || contains_any(
                         q,
                         &[

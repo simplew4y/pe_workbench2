@@ -14,6 +14,10 @@ try {
     {name:'甲公司经营简表.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(book)},
     {name:'来源.txt',mimeType:'text/plain',buffer:Buffer.from('公告链接 '+official+'\r\n先扣除预付款。\r\n按客户列示 <b>不含税</b>。\r\n审计待办')}
   ]);
+  await page.locator('#nextActions [data-next-action]').filter({hasText:'形成投资框架'}).click();
+  const prompt = await page.locator('#input').inputValue();
+  assert.match(prompt, /请解读估值模型 `甲公司经营简表\.xlsx`/);
+  assert.doesNotMatch(prompt, /undefined/);
   await page.locator('#input').fill('请分析应收风险，引用附件物理页。');await page.locator('#sendBtn').click();
   const working=async()=>{
     await page.locator('#liveStatus').filter({hasText:'正在核对数据与出处'}).waitFor();

@@ -331,7 +331,7 @@ pub(crate) async fn run(
 }
 impl Turn {
     fn messages(&mut self) -> Vec<Value> {
-        let mut system = prompts::SYSTEM.to_owned();
+        let mut system = format!("{}{}", prompts::SYSTEM, prompts::RESEARCH);
         let web_tools = self
             .scope
             .schemas
@@ -392,10 +392,17 @@ impl Turn {
                 self.scope
                     .assets
                     .values()
-                    .map(|a| if a.name == a.display_name {
-                        a.name.clone()
-                    } else {
-                        format!("{}（工具 file 参数使用 {}）", a.display_name, a.name)
+                    .map(|a| {
+                        if a.name == a.display_name && matches!(a.kind.as_str(), "xlsx" | "xlsm") {
+                            format!(
+                                "uploads/{}（版本 {}，工具 file 参数使用 {}）",
+                                a.name, a.material.version, a.name
+                            )
+                        } else if a.name == a.display_name {
+                            a.name.clone()
+                        } else {
+                            format!("{}（工具 file 参数使用 {}）", a.display_name, a.name)
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("，"),
@@ -403,6 +410,17 @@ impl Turn {
                 prompts::budget(self.req.limit)
             ),
         ));
+        for r in &self.req.evidence {
+            if r.ok && r.name == "workbook_query" && r.result["sheets"].is_array() {
+                m.push(message(
+                    "user",
+                    format!(
+                        "工作簿目录，仅用于定位，结论须核对原表单元格。\n{}",
+                        r.result
+                    ),
+                ));
+            }
+        }
         if !self.req.prior_views.is_empty() {
             m.push(message(
                 "user",
@@ -507,7 +525,15 @@ impl Turn {
                     });
                     let args = serde_json::from_str::<Value>(&call.function.arguments);
                     let (args, result) = match args {
-                        Ok(a) => {
+                        Ok(mut a) => {
+                            // Use the same bound material ID for execution and verification.
+                            if let Some(id) = a["file"]
+                                .as_str()
+                                .and_then(|s| s.strip_prefix("uploads/"))
+                                .filter(|id| scope.assets.contains_key(*id))
+                            {
+                                a["file"] = json!(id);
+                            }
                             let r = rt.tool(&name, a.clone(), scope).await;
                             (a, r)
                         }
@@ -802,14 +828,14 @@ impl Turn {
         Ok(())
     }
     async fn generate(&mut self) -> Result<String> {
+        const TOOL_ROUNDS: usize = 12;
         let mut msgs = self.messages();
+        let base = msgs.len();
+        let mut records = String::new();
         let rt = self.rt.clone();
-        for step in 0..=12 {
-            let schemas = if step < 12 {
-                self.scope.schemas.as_slice()
-            } else {
-                &[]
-            };
+        let mut retry = false;
+        for step in 0..TOOL_ROUNDS {
+            let schemas = self.scope.schemas.as_slice();
             let level = if step == 0 && !schemas.is_empty() && !self.scope.assets.is_empty() {
                 rt.config.tool_thinking
             } else {
@@ -826,9 +852,12 @@ impl Turn {
                     &mut self.stream,
                 )
                 .await?;
-            if reply.calls.is_empty() {
-                ensure!(!reply.content.trim().is_empty(), "模型未返回正文");
+            if reply.has_answer() {
                 return Ok(reply.content);
+            }
+            if reply.calls.is_empty() {
+                retry = true;
+                break;
             }
             ensure!(!schemas.is_empty(), "工具循环超出上限");
             msgs.push(reply.history(rt.config.wire_style()));
@@ -841,6 +870,9 @@ impl Turn {
                     formal = Some(tools::field(&r.args, "text")?.to_owned());
                 }
                 let result = serde_json::to_string(&r.result)?;
+                records.push_str(&format!("{} {}\n", r.name, r.args));
+                records.push_str(&result);
+                records.push('\n');
                 msgs.push(json!({"role":"tool","tool_call_id":r.id,"content":result}));
                 if r.name == "history_search" && r.ok {
                     research::journal::record_search(&mut self.req, &r.result);
@@ -854,7 +886,52 @@ impl Turn {
                 return Ok(body);
             }
         }
-        bail!("工具循环没有取得答文")
+        // Removing schemas alone leaves the model in a tool-call conversation.
+        // Keep the original context and results, never replay calls or reasoning.
+        msgs.truncate(base);
+        self.answer_only(msgs, records, retry).await
+    }
+
+    async fn answer_only(
+        &mut self,
+        mut msgs: Vec<Value>,
+        records: String,
+        retry: bool,
+    ) -> Result<String> {
+        msgs[0] = message("system", format!("{}{}", prompts::SYSTEM, prompts::ANSWER));
+        if !records.is_empty() {
+            msgs.insert(
+                msgs.len() - 1,
+                message("user", format!("本轮查询和测算记录（只读）\n{records}")),
+            );
+        }
+        // An empty stop before the tool budget is spent already counts as
+        // the first attempt. Only the recovery request disables thinking.
+        for attempt in usize::from(retry)..=1 {
+            if attempt == 1 {
+                msgs.insert(msgs.len() - 1, message("system", "上次没有取得正文。请直接写出简明答复，即使资料不足也要具体说明能核实的内容和缺口。"));
+            }
+            let reply = self
+                .rt
+                .request(
+                    Request {
+                        phase: Phase::Primary,
+                        level: if attempt == 1 {
+                            crate::ThinkingLevel::Off
+                        } else {
+                            self.rt.config.primary_thinking
+                        },
+                        messages: &msgs,
+                        tools: &[],
+                    },
+                    &mut self.stream,
+                )
+                .await?;
+            if reply.has_answer() {
+                return Ok(reply.content);
+            }
+        }
+        bail!("模型未返回正文")
     }
     fn check_text(&mut self, body: &str) -> VerifyReport {
         let started = Instant::now();
