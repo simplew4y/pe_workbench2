@@ -158,6 +158,43 @@ async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once()
 }
 
 #[tokio::test]
+async fn local_repair_can_return_a_full_length_answer() -> Result<()> {
+    let corrected = "应分别核对应收和存货的剩余金额。";
+    let mock = Mock::new(vec![
+        Script::text("应核查回款。"),
+        Script::text(REJECT),
+        Script::text(corrected),
+        Script::checked(corrected),
+    ])
+    .await;
+    let a = Server::configured(vec![], |c| c.qwen4 = Some(local(&mock).unwrap())).await?;
+    let s: Value = a
+        .post(
+            "/api/sessions",
+            json!({"model":LocalQwen4::MODEL,"thinkingLevel":"high"}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = s["id"].as_str().unwrap();
+    let mut stream = a.events(Some(id)).await?;
+    a.send(id, "分析风险").await?;
+    let row = stream.until("turn.delivered").await?;
+    assert_eq!(row["record"]["text"], corrected);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2]["max_tokens"], 65536);
+    assert_eq!(
+        requests[2]["chat_template_kwargs"]["enable_thinking"],
+        false
+    );
+    assert!(requests[2].get("thinking_token_budget").is_none());
+    assert_eq!(requests[3]["max_tokens"], 1536);
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_tool_markup_never_executes_or_reaches_the_user() -> Result<()> {
     let body = "还需要核对客户回款和账龄。";
     let a = Server::start(vec![

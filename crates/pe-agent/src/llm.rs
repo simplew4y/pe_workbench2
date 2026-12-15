@@ -358,7 +358,10 @@ impl Runtime {
         }
         let thinking = req.level != ThinkingLevel::Off;
         let max_tokens = match req.level {
-            _ if phase == Phase::Primary && self.config.local_qwen4.is_some() => {
+            // A repair returns the entire answer, not just the edited paragraphs.
+            _ if matches!(phase, Phase::Primary | Phase::Repair)
+                && self.config.local_qwen4.is_some() =>
+            {
                 crate::LocalQwen4::OUTPUT
             }
             _ if matches!(phase, Phase::Inputs | Phase::AuditFormat) => 800,
@@ -413,7 +416,10 @@ impl Runtime {
             local.fit(&self.client, &mut body, state).await?;
             // vLLM counts reasoning and visible text against the same maximum.
             // Reserve space for the actual answer or verdict after context fitting.
-            if thinking && req.tools.is_empty() && matches!(phase, Phase::Primary | Phase::Audit) {
+            if thinking
+                && req.tools.is_empty()
+                && matches!(phase, Phase::Primary | Phase::Audit | Phase::Repair)
+            {
                 let available = body["max_tokens"]
                     .as_u64()
                     .expect("numeric generation limit");
