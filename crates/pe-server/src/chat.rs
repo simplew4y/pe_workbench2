@@ -1,6 +1,8 @@
 use crate::{bad, conflict, materials, store, App, LiveMap};
 use anyhow::{Context, Result};
-use pe_agent::{AgentConfig, CancellationToken, ResearchAgent, StreamEvent, TurnRequest};
+use pe_agent::{
+    AgentConfig, CancellationToken, LocalQwen4, ResearchAgent, StreamEvent, TurnRequest,
+};
 use pe_core::{ProjectId, SessionId, TurnId};
 use pe_store::Store;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,6 +14,52 @@ use std::{
 };
 
 pub(super) const DEFAULT_THINKING_LEVEL: &str = "high";
+
+pub(super) fn levels(model: &str) -> &'static [&'static str] {
+    if model == LocalQwen4::MODEL {
+        &["off", "high"]
+    } else {
+        &["off", "low", "high"]
+    }
+}
+
+// The client chooses an ID only. Endpoints and credentials belong to the server.
+fn selected<'a>(a: &'a App, model: &str) -> Result<Option<&'a LocalQwen4>> {
+    if model == a.config.model {
+        Ok(None)
+    } else if model == LocalQwen4::MODEL {
+        a.config
+            .qwen4
+            .as_ref()
+            .map(Some)
+            .ok_or_else(|| bad("本机 Qwen4 未启用，请切换会话模型"))
+    } else {
+        Err(bad("未知模型，请重新选择"))
+    }
+}
+
+fn settings<'a>(a: &'a App, v: &'a Value, old: &'a Value) -> Result<(&'a str, &'a str)> {
+    let model = v
+        .get("model")
+        .or_else(|| old.get("model"))
+        .map(|id| id.as_str().ok_or_else(|| bad("模型 ID 须为文本")))
+        .transpose()?
+        .unwrap_or(&a.config.model);
+    selected(a, model)?;
+    let explicit = v.get("thinkingLevel").or_else(|| v.get("thinkingMode"));
+    let level = explicit
+        .or_else(|| old.get("thinkingLevel"))
+        .map(thinking)
+        .transpose()?
+        .unwrap_or(DEFAULT_THINKING_LEVEL);
+    if levels(model).contains(&level) {
+        Ok((model, level))
+    } else if explicit.is_none() {
+        Ok((model, DEFAULT_THINKING_LEVEL))
+    } else {
+        Err(bad("当前模型不支持此思考档位"))
+    }
+}
 
 pub struct Live {
     id: String,
@@ -38,9 +86,10 @@ pub fn create(a: &App, p: &str, root: &Path, v: &Value) -> Result<Value> {
         .transpose()?
         .unwrap_or("新会话");
     let at = store::now(&c)?;
+    let (model, level) = settings(a, v, &Value::Null)?;
     c.execute(
         "INSERT INTO web_sessions VALUES(?,?,?,?,?,?)",
-        params![id, title, a.config.model, DEFAULT_THINKING_LEVEL, at, at],
+        params![id, title, model, level, at, at],
     )?;
     let row = store::session(&c, &id)?;
     notify_session(a, p, &id, &row);
@@ -61,18 +110,10 @@ pub fn model(a: &App, p: &str, id: &str, root: &Path, v: &Value) -> Result<Value
     if a.live.lock().unwrap().contains_key(&(p.into(), id.into())) {
         return Err(conflict("会话正在执行"));
     }
-    let m = v.get("model").unwrap_or(&old["model"]);
-    if m != &a.config.model {
-        return Err(bad("未知模型"));
-    }
-    let level = thinking(
-        v.get("thinkingLevel")
-            .or(v.get("thinkingMode"))
-            .unwrap_or(&old["thinkingLevel"]),
-    )?;
+    let (model, level) = settings(a, v, &old)?;
     c.execute(
         "UPDATE web_sessions SET model=?,thinking=?,updated=? WHERE id=?",
-        params![a.config.model, level, store::now(&c)?, id],
+        params![model, level, store::now(&c)?, id],
     )?;
     let row = store::session(&c, id)?;
     notify_session(a, p, id, &row);
@@ -359,11 +400,13 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
             "structured"
         });
     }
-    row["reason"] = json!(if approved {
-        ""
+    row["reason"] = if approved {
+        json!("")
+    } else if let Some(reason) = pe_agent::model_failure_message(out) {
+        json!(reason)
     } else {
-        failure_message(out, unavailable)
-    });
+        json!(failure_message(out, unavailable))
+    };
     let mut timing = out["timing"].clone();
     let calls: u64 = [
         "primary_calls",
@@ -449,9 +492,6 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
     }
 }
 fn failure_message(out: &Value, unavailable: bool) -> &'static str {
-    if let Some(message) = pe_agent::model_failure_message(out) {
-        return message;
-    }
     if unavailable
         || out["reason"]
             .as_str()
@@ -713,6 +753,8 @@ fn submit_inner(
     a.project(p)?;
     let mut c = store::db(root)?;
     let session = store::session(&c, s)?;
+    let model = session["model"].as_str().context("会话缺少模型 ID")?;
+    let local = selected(a, model)?;
     let manual = finished.is_none();
     let inherited;
     let requested = match v.get("attachments") {
@@ -754,7 +796,22 @@ fn submit_inner(
         }
         question = "看一下这几个文件。";
     }
-    let level = thinking(v.get("thinkingMode").unwrap_or(&session["thinkingLevel"]))?.parse()?;
+    let thinking_level = thinking(v.get("thinkingMode").unwrap_or(&session["thinkingLevel"]))?;
+    if !levels(model).contains(&thinking_level) {
+        return Err(bad("当前模型不支持此思考档位"));
+    }
+    let level = thinking_level.parse()?;
+    let mut config = AgentConfig::new(root, p, s);
+    if let Some(qwen) = local {
+        qwen.configure(&mut config)?;
+        config.audit_thinking = level;
+        config.report_repair_thinking = level;
+    } else {
+        config.endpoint = a.config.endpoint.clone();
+        config.model = a.config.model.clone();
+        config.api_style = a.config.api_style;
+        config.api_key = a.config.api_key.clone();
+    }
     let mut all = a.live.lock().unwrap();
     let key = (p.into(), s.into());
     if all.contains_key(&key) {
@@ -762,7 +819,9 @@ fn submit_inner(
     }
     let id = pe_agent::turn_id();
     let at = store::now(&c)?;
-    let tx = c.transaction()?;
+    // Another session may commit its delivery between this read and the insert.
+    // Reserve the writer first so SQLite can wait instead of upgrading a stale snapshot.
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let first: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM web_turns WHERE session=?)",
         [s],
@@ -807,11 +866,6 @@ fn submit_inner(
     run.send(json!({"type":"turn.started","question":question,"startedAt":at,"sessionAttachments":attachments}));
     notify_session(a, p, s, &store::session(&c, s)?);
     drop(all);
-    let mut config = AgentConfig::new(root, p, s);
-    config.endpoint = a.config.endpoint.clone();
-    config.model = a.config.model.clone();
-    config.api_style = a.config.api_style;
-    config.api_key = a.config.api_key.clone();
     config.enable_web = a.config.enable_web;
     config.public_dns_fallback = a.config.public_dns_fallback;
     // The worker below already runs in the background. It owns the session

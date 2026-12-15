@@ -177,8 +177,9 @@ pub fn now(c: &Connection) -> Result<String> {
     )
 }
 fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let model: String = r.get(2)?;
     Ok(
-        json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"thinkingLevel":r.get::<_,String>(3)?,"createdAt":r.get::<_,String>(4)?,"updatedAt":r.get::<_,String>(5)?,"thinkingLevels":["off","low","high"]}),
+        json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"model":model,"thinkingLevel":r.get::<_,String>(3)?,"createdAt":r.get::<_,String>(4)?,"updatedAt":r.get::<_,String>(5)?,"thinkingLevels":crate::chat::levels(&model)}),
     )
 }
 pub fn sessions(root: &Path) -> Result<Value> {

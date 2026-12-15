@@ -1,4 +1,9 @@
 target/
+# Local data and dependencies retained when switching from the Node.js workbench.
+/data/
+/projects/
+/.pi-agent/
+/node_modules/
 data_rs/
 *.sqlite*
 *.lock

@@ -50,6 +50,7 @@ pub(crate) struct TurnStream {
     pub events: EventSink,
     pub cancel: CancellationToken,
     pub model_failure: Option<ModelFailure>,
+    pub model_http_status: Option<u16>,
     pub stopped_body: Option<String>,
 }
 impl TurnStream {
@@ -126,11 +127,12 @@ impl Decoder<'_> {
             return Ok(());
         }
         let v: Value = serde_json::from_str(data).context("无效的 SSE JSON")?;
-        if let Some(e) = v.get("error") {
-            bail!(
-                "模型流错误：{}",
-                e["message"].as_str().unwrap_or("未知错误")
-            );
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            // An HTTP 200 stream can still carry an error event. Its code
+            // need not be an HTTP status. Never echo untrusted event text.
+            self.state.model_failure =
+                Some(classify_detail(e).unwrap_or(ModelFailure::InvalidResponse));
+            bail!("模型服务返回流错误");
         }
         if let Some(u) = v["usage"].as_object() {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -154,7 +156,11 @@ impl Decoder<'_> {
             .filter(|c| c["index"].as_u64().unwrap_or(0) == 0)
         {
             let d = &choice["delta"];
-            if let Some(s) = d["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(s) = d["reasoning_content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| d["reasoning"].as_str().filter(|s| !s.is_empty()))
+            {
                 self.reply.reasoning.push_str(s);
                 (self.state.events)(StreamEvent::ThinkingDelta {
                     phase: self.phase.name(),
@@ -197,6 +203,60 @@ impl std::fmt::Display for MissingDone {
 }
 impl std::error::Error for MissingDone {}
 
+// Never store or echo arbitrary upstream text (it can include keys, document
+// contents or prompt fragments). Only retain the status and a known category.
+fn http_failure(status: u16, bytes: &[u8]) -> ModelFailure {
+    match status {
+        401 | 403 => ModelFailure::AccessDenied,
+        402 => ModelFailure::InsufficientBalance,
+        429 => ModelFailure::RateLimited,
+        408 | 500 | 502 | 503 | 504 => ModelFailure::Interrupted,
+        _ => {
+            let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+            let error = body.get("error").unwrap_or(&body);
+            classify_detail(error).unwrap_or(ModelFailure::InvalidRequest)
+        }
+    }
+}
+
+fn classify_detail(error: &Value) -> Option<ModelFailure> {
+    let code = error["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let msg = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if code == "context_length_exceeded"
+        || msg.contains("context length")
+        || msg.contains("maximum context")
+        || msg.contains("max_model_len")
+    {
+        Some(ModelFailure::ContextLength)
+    } else if code == "insufficient_balance" || msg.contains("insufficient balance") {
+        Some(ModelFailure::InsufficientBalance)
+    } else if code == "model_not_found" || msg.contains("model does not exist") {
+        Some(ModelFailure::ModelNotFound)
+    } else {
+        None
+    }
+}
+
+async fn read_error(response: &mut reqwest::Response) -> ModelFailure {
+    let mut prefix = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if prefix.len() + chunk.len() > 8192 {
+                break;
+            }
+            prefix.extend_from_slice(&chunk);
+        }
+    })
+    .await;
+    http_failure(response.status().as_u16(), &prefix)
+}
+
 fn failure(error: &anyhow::Error) -> ModelFailure {
     if error.is::<MissingDone>() {
         return ModelFailure::Interrupted;
@@ -205,10 +265,7 @@ fn failure(error: &anyhow::Error) -> ModelFailure {
         return ModelFailure::InvalidResponse;
     };
     match http.status().map(|s| s.as_u16()) {
-        Some(401 | 403) => ModelFailure::AccessDenied,
-        Some(429) => ModelFailure::RateLimited,
-        Some(408 | 500 | 502 | 503 | 504) => ModelFailure::Interrupted,
-        Some(_) => ModelFailure::InvalidRequest,
+        Some(status) => http_failure(status, &[]),
         // This client reads raw bytes. Invalid JSON and incomplete tool calls
         // are parsed separately and must never trigger a transport retry.
         None if http.is_timeout()
@@ -293,6 +350,9 @@ impl Runtime {
         }
         let thinking = req.level != ThinkingLevel::Off;
         let max_tokens = match req.level {
+            _ if phase == Phase::Primary && self.config.local_qwen4.is_some() => {
+                crate::LocalQwen4::OUTPUT
+            }
             _ if matches!(phase, Phase::Inputs | Phase::AuditFormat) => 800,
             _ if phase == Phase::Reconcile => 1536,
             ThinkingLevel::Off if phase == Phase::Audit => 8192,
@@ -314,6 +374,9 @@ impl Runtime {
                     body["reasoning_effort"] = json!(req.level);
                 }
             }
+            crate::ApiStyle::Qwen if self.config.local_qwen4.is_some() => {
+                body["chat_template_kwargs"] = json!({"enable_thinking":thinking});
+            }
             crate::ApiStyle::Qwen => body["enable_thinking"] = json!(thinking),
             _ => {}
         }
@@ -332,7 +395,18 @@ impl Runtime {
         // Retry just this immutable model request. A fresh decoder discards
         // interrupted text and tool fragments; only complete replies execute.
         state.model_failure = None;
+        state.model_http_status = None;
         state.stopped_body = None;
+        let _slot = if let Some(local) = &self.config.local_qwen4 {
+            let slot = tokio::select! {
+                _ = state.cancel.cancelled() => bail!("轮次已取消"),
+                result = local.slots.acquire() => result?,
+            };
+            local.fit(&self.client, &mut body, state).await?;
+            Some(slot)
+        } else {
+            None
+        };
         let mut delays = [1, 3].into_iter();
         let mut retries = 0;
         // The answer is already usable. Bound the whole follow-up check,
@@ -344,7 +418,7 @@ impl Runtime {
             let result = self.request_once(&body, phase, state, deadline).await;
             state.check()?;
             if let Err(e) = &result {
-                let kind = failure(e);
+                let kind = state.model_failure.take().unwrap_or_else(|| failure(e));
                 // The optional JSON type repair is a single physical request.
                 // A dropped format reply leaves this verdict unavailable.
                 if kind == ModelFailure::Interrupted && phase != Phase::AuditFormat {
@@ -366,6 +440,10 @@ impl Runtime {
                     }
                 }
                 state.model_failure = Some(kind);
+                state.model_http_status = e
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|err| err.status())
+                    .map(|s| s.as_u16());
             }
             if retries > 0 {
                 (state.events)(StreamEvent::ModelRetry { attempt: None });
@@ -405,7 +483,11 @@ impl Runtime {
             done: false,
         };
         let read = async {
-            let response = http.send().await?.error_for_status()?;
+            let mut response = http.send().await.map_err(reqwest::Error::without_url)?;
+            if let Err(err) = response.error_for_status_ref() {
+                d.state.model_failure = Some(read_error(&mut response).await);
+                return Err(err.without_url().into());
+            }
             let mut stream = response.bytes_stream();
             // Split bytes before UTF-8 decoding. An HTTP chunk can end inside a Chinese character.
             let mut pending = Vec::new();

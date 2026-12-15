@@ -17,6 +17,8 @@ use tokio::{net::TcpListener, sync::Notify, time::timeout};
 
 #[path = "cases/business.rs"]
 mod business_cases;
+#[path = "cases/models.rs"]
+mod model_cases;
 #[path = "cases/tracking.rs"]
 mod tracking_cases;
 struct Server {

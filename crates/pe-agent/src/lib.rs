@@ -6,6 +6,8 @@ mod official;
 mod pdf;
 mod pipeline;
 mod prompts;
+mod qwen4;
+pub use qwen4::LocalQwen4;
 mod research;
 mod revision;
 pub use revision::RevisionCheck;
@@ -83,6 +85,7 @@ pub struct AgentConfig {
     pub model: String,
     pub api_style: ApiStyle,
     pub api_key: Option<String>,
+    pub(crate) local_qwen4: Option<LocalQwen4>,
     pub tool_thinking: ThinkingLevel,
     pub primary_thinking: ThinkingLevel,
     pub audit_thinking: ThinkingLevel,
@@ -168,6 +171,7 @@ impl AgentConfig {
             model: "deepseek-flash".into(),
             api_style: ApiStyle::Auto,
             api_key: None,
+            local_qwen4: None,
             tool_thinking: ThinkingLevel::Off,
             primary_thinking: ThinkingLevel::Off,
             audit_thinking: ThinkingLevel::Low,
@@ -292,6 +296,9 @@ pub enum ModelFailure {
     Interrupted,
     AccessDenied,
     RateLimited,
+    InsufficientBalance,
+    ContextLength,
+    ModelNotFound,
     InvalidRequest,
     InvalidResponse,
 }
@@ -321,6 +328,8 @@ pub struct TurnOutcome {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_failure: Option<ModelFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_guard: Option<DeliveryGuard>,
     pub model: String,
@@ -447,10 +456,13 @@ impl ResearchAgent {
         std::fs::create_dir_all(&config.root)?;
         config.root = config.root.canonicalize()?;
         let tools = Arc::new(tools::Tools::open(&config)?);
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.timeout)
-            .build()?;
+            .timeout(config.timeout);
+        if config.local_qwen4.is_some() {
+            client = client.no_proxy();
+        }
+        let client = client.build()?;
         pe_verify::initialize();
         Ok(Self {
             runtime: Runtime {

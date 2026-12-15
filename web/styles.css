@@ -156,7 +156,7 @@ svg{display:block}
 .model-chip svg{color:var(--faint)}
 .model-effort{border-left:1px solid var(--line);padding-left:6px;white-space:nowrap}
 .dot{width:5px;height:5px;border-radius:50%;background:#5E8C61;flex:none}
-.model-menu{right:0;top:calc(100% + 6px);width:220px;max-width:calc(100vw - 24px)}
+.model-menu{right:0;top:calc(100% + 6px);width:252px;max-width:calc(100vw - 24px)}
 .model-menu-label{padding:6px 8px 3px;font-size:11px;color:var(--muted)}
 .model-menu .menu-item:disabled{opacity:.55;cursor:not-allowed}
 .model-menu .menu-note{margin-left:auto}

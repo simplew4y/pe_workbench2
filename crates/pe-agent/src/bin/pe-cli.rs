@@ -179,9 +179,9 @@ async fn main() -> Result<()> {
                 delivery["reviewNotice"] = json!(notice);
             }
         } else if out.status == pe_agent::Status::Failed {
-            delivery["reason"] = json!(
-                pe_agent::model_failure_message(&receipt).unwrap_or("未取得可交付的研究正文。")
-            );
+            delivery["reason"] = json!(pe_agent::model_failure_message(&receipt)
+                .as_deref()
+                .unwrap_or("未取得可交付的研究正文。"));
         }
         println!("{delivery}");
         println!(

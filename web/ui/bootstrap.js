@@ -64,7 +64,8 @@ function renderModelSettings() {
   const model = session?.model || state.modelId;
   const level = session?.thinkingLevel || state.defaultThinkingLevel;
   const models = state.models;
-  const levels = session?.thinkingLevels || models.find(item => item.id === model)?.thinkingLevels || [];
+  const selected = models.find(item => item.id === model);
+  const levels = session?.thinkingLevels || selected?.thinkingLevels || [];
   const disabled = !session || state.streaming || modelUpdates.has(session.id) ? ' disabled' : '';
   const quickMode = $('#thinkingMode');
   quickMode.hidden = !levels.includes('off') || levels.length < 2;
@@ -75,14 +76,19 @@ function renderModelSettings() {
   deep.checked = level !== 'off';
   normal.dataset.thinkingLevel = 'off';
   deep.dataset.thinkingLevel = levels.includes('high') ? 'high' : levels.at(-1);
-  $('#modelName').textContent = model;
+  const name = selected?.name || model;
+  $('#modelName').textContent = name;
   $('#modelEffort').textContent = effortLabels[level] || level;
-  $('#modelBtn').title = `${model} · 推理：${effortLabels[level] || level}`;
+  const limits = selected?.local
+    ? ` · 本机 · ${selected.contextWindow / 1024}K 上下文 · 最多输出 ${selected.maxTokens / 1024}K · ${selected.maxConcurrent} 并发`
+    : '';
+  $('#modelBtn').title = `${name} · 推理${effortLabels[level] || level}${limits}`;
   const choice = (kind, value, label, selected, note = '') =>
     `<button type="button" class="menu-item${selected ? ' is-on' : ''}" role="menuitemradio" aria-checked="${selected}" data-${kind}="${esc(value)}"${disabled}>${esc(label)}${note ? `<span class="menu-note">${esc(note)}</span>` : ''}</button>`;
   const menu = $('#modelMenu');
   const markup = `<div role="group" aria-label="模型"><div class="model-menu-label" aria-hidden="true">模型</div>${
-    models.map(item => choice('model',item.id,item.id,item.id === model,item.name === item.id ? '' : item.name)).join('')
+    models.map(item => choice('model',item.id,item.name || item.id,item.id === model,
+      item.local ? '本机' : item.id === state.modelId ? '默认' : '')).join('')
   }</div><div role="group" aria-label="推理档位"><div class="model-menu-label" aria-hidden="true">推理档位</div>${
     levels.map(item => choice('thinking-level',item,effortLabels[item] || item,item === level,item)).join('')
   }</div>`;

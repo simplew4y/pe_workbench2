@@ -20,7 +20,7 @@ use hyper::{
     body::Incoming, server::conn::http1, service::service_fn, Method, Request, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use pe_agent::CancellationToken;
+use pe_agent::{CancellationToken, LocalQwen4};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -66,6 +66,7 @@ pub struct Config {
     pub api_style: pe_agent::ApiStyle,
     pub endpoint: String,
     pub api_key: Option<String>,
+    pub qwen4: Option<LocalQwen4>,
     pub enable_web: bool,
     pub public_dns_fallback: bool,
     pub scheduler_interval_ms: u64,
@@ -85,6 +86,7 @@ impl Default for Config {
             api_style: pe_agent::ApiStyle::Auto,
             endpoint: "https://api.deepseek.com/chat/completions".into(),
             api_key: None,
+            qwen4: None,
             public_dns_fallback: true,
             enable_web: true,
             scheduler_interval_ms: 30000,
@@ -103,7 +105,13 @@ impl Config {
         args: impl IntoIterator<Item = String>,
         get_env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        let mut c = Self::default();
+        let mut c = Self {
+            qwen4: get_env("PE_QWEN4_BASE_URL")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| LocalQwen4::new(s.trim()))
+                .transpose()?,
+            ..Self::default()
+        };
         let mut v = HashMap::new();
         for k in [
             "HOST",
@@ -196,6 +204,20 @@ impl Config {
         });
         Ok(c)
     }
+
+    fn models(&self) -> Vec<Value> {
+        let mut models = vec![json!({"id":self.model,"name":self.model,
+            "thinkingLevels":chat::levels(&self.model)})];
+        if self.qwen4.is_some() {
+            models.push(json!({
+                "id":LocalQwen4::MODEL,"name":"Qwen4 35B A3B FP8","local":true,
+                "thinkingLevels":chat::levels(LocalQwen4::MODEL),
+                "contextWindow":LocalQwen4::CONTEXT,"maxTokens":LocalQwen4::OUTPUT,
+                "maxConcurrent":LocalQwen4::CONCURRENCY
+            }));
+        }
+        models
+    }
 }
 
 #[derive(Clone)]
@@ -218,6 +240,10 @@ pub struct App {
 }
 impl App {
     pub fn open(mut c: Config) -> Result<Self> {
+        anyhow::ensure!(
+            c.qwen4.is_none() || c.model != LocalQwen4::MODEL,
+            "本地 Qwen4 与默认模型 ID 重复"
+        );
         anyhow::ensure!(c.scheduler_interval_ms > 0, "调度间隔必须为正数");
         if c.asr_enabled {
             asr::endpoint(&c)?;
@@ -368,7 +394,7 @@ impl App {
                 ok(result)
             }
             ["api", "health"] if get => ok(
-                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.model,"model":self.config.model,"defaultThinkingLevel":chat::DEFAULT_THINKING_LEVEL,"models":[{"id":self.config.model,"name":self.config.model,"thinkingLevels":["off","low","high"]}],"copilotkitEnabled":false,"asyncChatAudit":false,"finalOnly":true}),
+                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.model,"model":self.config.model,"defaultThinkingLevel":chat::DEFAULT_THINKING_LEVEL,"models":self.config.models(),"copilotkitEnabled":false,"asyncChatAudit":false,"finalOnly":true}),
             ),
             ["api", "projects"] if get => ok(store::projects(self)?),
             ["api", "projects"] if post => ok(store::create(self, &payload(body).await?)?),

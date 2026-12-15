@@ -48,6 +48,7 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 | `PE_DATA_DIR` | `data_rs/` | 项目数据、SQLite、材料与导出 |
 | `PE_WEB_DIR` | `web/` | 静态前端目录 |
 | `PE_MODEL` | `deepseek-flash` | 上游接受的模型 ID |
+| `PE_QWEN4_BASE_URL` | 未设置 | 可选本机 vLLM 服务，如 `http://127.0.0.1:8008/v1`。仅允许 HTTP 回环地址。 |
 | `PE_API_STYLE` | `auto` | 根据模型 ID 的末段判断请求格式，以 `deepseek`、`qwen` 开头时使用相应格式，其他名称采用通用格式。也可指定 `deepseek`、`qwen` 或 `openai`。 |
 | `PE_ENDPOINT` | `https://api.deepseek.com/chat/completions` | OpenAI 兼容聊天接口的完整 URL，包括路径 |
 | `PE_API_KEY` | 空 | 显式提供给所选模型端点的 Bearer 密钥，优先于官方密钥 |
@@ -65,6 +66,14 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 更换模型前先核对端点、模型和密钥。自定义别名可显式指定请求格式。`qwen` 按[百炼兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)传递 `enable_thinking`，开启思考时在本机解析审校结果。`openai` 省略供应商思考参数。仅 `deepseek` 格式启用 DeepSeek 专用搜索、读取工具，其他格式仍可使用通用联网工具和公告目录。具体模型须支持工具调用和所选格式，适配请求格式无法保证回答质量。
 
 模型连接中断、超时或遇到临时服务错误时，程序会等待 1 秒和 3 秒，最多自动重试两次当前请求。页面显示重试进度，随时可以停止。服务方可能对中断前的生成和重试分别计费。详见[核查边界](docs/research.md#核查边界)。
+
+### 按会话使用本地 Qwen4
+
+配置 `PE_QWEN4_BASE_URL` 并重启服务后，点击工作台右上角的模型名即可切换。新会话仍使用 `PE_MODEL`，切换只影响当前会话后续轮次。主回答、工具调用和审校共用所选服务。若关闭本机服务，请把使用该模型的会话手动切换回默认模型。
+
+本机配置对应 `qwen4-35b-a3b-fp8`，使用 vLLM 的 `chat_template_kwargs.enable_thinking`，支持关闭和高两档。总上下文为 524,288 token，主回答最多生成 65,536 token，包含思考。较大的请求会先用同一实例的 `/tokenize` 计算输入，按剩余空间减少生成上限，输入占满窗口时提示用户缩短输入。辅助步骤保留各自的输出限制。单个工作台实例同时最多向该模型发出两次生成请求。默认服务的 API 密钥不会转发给本地模型。
+
+模型接口报错时，会话显示 HTTP 状态和分类后的原因。服务只对部分常见错误做识别，不向页面转发上游原始响应体。
 
 ## 构建与测试
 

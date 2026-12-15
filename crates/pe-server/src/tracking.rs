@@ -233,7 +233,8 @@ fn create(a: &App, p: &str, c: &mut Connection, v: &Value) -> Result<b::Response
     if is_xlsx {
         pe_excel::Workbook::open(target_file).map_err(|e| bad(&e.to_string()))?;
     }
-    let tx = c.transaction()?;
+    // Workbook warmup may write to this same database during the duplicate check.
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM trackings WHERE target_id=?)",
         [target],

@@ -258,6 +258,7 @@ pub(crate) async fn run(
         text: String::new(),
         reason: String::new(),
         model_failure: None,
+        model_http_status: None,
         delivery_guard: None,
         model: rt.config.model.clone(),
         status: Status::Failed,
@@ -285,6 +286,7 @@ pub(crate) async fn run(
             cancel,
             events,
             model_failure: None,
+            model_http_status: None,
             stopped_body: None,
         },
         scope: Arc::new(Scope::new(
@@ -1419,6 +1421,7 @@ impl Turn {
 
     fn persist(&mut self) -> Result<()> {
         self.out.model_failure = self.stream.model_failure;
+        self.out.model_http_status = self.stream.model_http_status;
         self.guard_delivery();
         self.out.sources.clone_from(&self.req.evidence);
         self.out.citation_versions = self

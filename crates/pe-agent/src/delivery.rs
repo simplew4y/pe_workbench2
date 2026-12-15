@@ -23,7 +23,51 @@ pub struct ReviewItem {
     pub explanation: Option<String>,
 }
 
-pub fn model_failure_message(out: &Value) -> Option<&'static str> {
+// Read older receipts without exposing the URL and other raw error details.
+fn http_status(out: &Value) -> Option<u16> {
+    if let Some(code) = out["model_http_status"].as_u64() {
+        return u16::try_from(code).ok().filter(|n| (400..600).contains(n));
+    }
+    out["model_failure"].as_str()?;
+    let reason = out["reason"].as_str()?;
+    let rest = reason
+        .strip_prefix("HTTP status client error (")
+        .or_else(|| reason.strip_prefix("HTTP status server error ("))?;
+    let code = rest.split_once(' ')?.0.parse::<u16>().ok()?;
+    (400..600).contains(&code).then_some(code)
+}
+
+pub fn model_failure_message(out: &Value) -> Option<String> {
+    let status = http_status(out);
+    let kind = out["model_failure"].as_str();
+    let message = match (status, kind) {
+        (Some(402), _) | (_, Some("insufficient_balance")) => {
+            "账户余额不足（Insufficient Balance），请充值后重试。"
+        }
+        (_, Some("context_length")) => {
+            "输入与预留输出超过上下文上限，请缩短问题、减少附件或新建会话。"
+        }
+        (_, Some("model_not_found")) => "模型不存在或未加载，请检查模型名称或切换模型。",
+        (Some(401), _) => "身份验证失败，请检查 API 密钥。",
+        (Some(403), _) => "访问被拒绝，请检查模型权限。",
+        (Some(404), _) => "未找到模型或接口，请检查服务地址和模型名称。",
+        (Some(413), _) => "请求体过大，请减少附件或缩短输入。",
+        (Some(422), _) => "模型参数无效，请检查请求格式及参数范围。",
+        (Some(429), _) => "请求过于频繁或额度已用尽，请稍后重试或检查限额。",
+        _ => failure_detail(out)?,
+    };
+    let Some(code) = status else {
+        return Some(message.to_owned());
+    };
+    let provider = match out["model"].as_str() {
+        Some(crate::LocalQwen4::MODEL) => "本机 Qwen4",
+        Some(id) if id.starts_with("deepseek") => "DeepSeek API",
+        _ => "模型 API",
+    };
+    Some(format!("{provider} 请求失败（HTTP {code}），{message}"))
+}
+
+fn failure_detail(out: &Value) -> Option<&'static str> {
     let has_body = out["text"].as_str().is_some_and(|s| !s.trim().is_empty());
     if !has_body && out["delivery_guard"]["recovered"] == false {
         if out["delivery_guard"]["triggers"]
@@ -181,8 +225,9 @@ fn revision_notice(out: &Value, body: &str, prose: &str) -> ReviewNotice {
     };
     let checks = match &check.result {
         Assessment::Unavailable { cause } => {
+            let message = model_failure_message(out);
             let reason = match cause {
-                Failure::Request => model_failure_message(out).unwrap_or("未收到逐项复核结果。"),
+                Failure::Request => message.as_deref().unwrap_or("未收到逐项复核结果。"),
                 Failure::Truncated => "逐项复核达到长度上限，未取得完整结果。",
                 Failure::Invalid => "未收到完整、可逐项对应的判定，不能确认原有疑点是否已解决。",
             };
@@ -380,7 +425,8 @@ pub fn qualified_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
             None => "这份回答尚未完成核对",
         }
     };
-    let message = model_failure_message(out).or_else(|| {
+    let model_message = model_failure_message(out);
+    let message = model_message.as_deref().or_else(|| {
         if !items.is_empty() {
             return None;
         }
