@@ -828,7 +828,7 @@ impl Turn {
         Ok(())
     }
     async fn generate(&mut self) -> Result<String> {
-        const TOOL_ROUNDS: usize = 12;
+        const TOOL_ROUNDS: usize = 200;
         let mut msgs = self.messages();
         let base = msgs.len();
         let mut records = String::new();

@@ -90,16 +90,22 @@ async fn model_and_thinking_are_per_session_and_use_the_correct_wire_format() ->
 
 #[tokio::test]
 async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once() -> Result<()> {
+    const ROUNDS: usize = 200;
     let body = "2024年营业收入100亿元，见 IS!B2。";
-    let mut scripts: Vec<_> = (0..12)
-        .map(|_| {
-            Script::calls(
-                vec![(
-                    "workbook_query",
-                    json!({"file":"uploads/book.xlsx","mode":"range","address":"IS!B2"}),
-                )],
-                "private-thought",
-            )
+    let read = |address: &str| {
+        (
+            "workbook_query",
+            json!({"file":"uploads/book.xlsx","mode":"range","address":address}),
+        )
+    };
+    let mut scripts: Vec<_> = (0..ROUNDS)
+        .map(|step| {
+            let mut calls = vec![read("IS!B2")];
+            if step + 1 == ROUNDS {
+                // The whole last batch must run and reach the answer-only prompt.
+                calls.push(read("IS!C2"));
+            }
+            Script::calls(calls, "private-thought")
         })
         .collect();
     scripts.extend([Script::text(""), Script::text(body), Script::text(APPROVE)]);
@@ -129,14 +135,14 @@ async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once()
     let row = &done["record"];
     assert_eq!(row["text"], body);
     assert_eq!(row["status"], "completed");
-    assert_eq!(row["timing"]["primary_calls"], 14);
-    assert_eq!(row["timing"]["tool_calls"], 12);
+    assert_eq!(row["timing"]["primary_calls"], ROUNDS + 2);
+    assert_eq!(row["timing"]["tool_calls"], ROUNDS + 1);
     let requests = mock.requests();
-    assert!(requests[11]["tools"].is_array());
+    assert!(requests[..ROUNDS].iter().all(|req| req["tools"].is_array()));
     assert!(requests[0]["messages"]
         .to_string()
         .contains("uploads/book.xlsx"));
-    for (i, req) in requests[12..14].iter().enumerate() {
+    for (i, req) in requests[ROUNDS..ROUNDS + 2].iter().enumerate() {
         assert!(req.get("tools").is_none());
         assert_eq!(req["chat_template_kwargs"]["enable_thinking"], i == 0);
         if i == 0 {
@@ -152,6 +158,7 @@ async fn qwen_tool_limit_switches_to_evidence_only_and_retries_empty_stop_once()
             .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()));
         let text = req["messages"].to_string();
         assert!(text.contains("IS!B2") && text.contains("100"));
+        assert!(text.contains("IS!C2") && text.contains("120"));
         assert!(!text.contains("private-thought"));
     }
     Ok(())
