@@ -37,10 +37,15 @@ fn area(root: &Path, dir: &str) -> Result<PathBuf> {
     }
     Ok(p)
 }
+fn approved_export(c: &rusqlite::Connection, name: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE kind='workbook_copy' AND status='approved' AND json_extract(execution_json,'$.applied')=1 AND json_extract(execution_json,'$.target')=?)",[name],|r|r.get(0))?)
+}
 fn output(root: &Path, id: &str) -> Result<(String, PathBuf)> {
     let rel = id.strip_prefix("report:").ok_or_else(not_found)?;
     let rel = String::from_utf8(decode_hex(rel)?).map_err(|_| bad("报告标识无效"))?;
-    if Path::new(&rel).extension().is_none_or(|x| x != "md") {
+    if !rel.ends_with(".md")
+        && !(rel.ends_with(".xlsx") && approved_export(&store::db(root)?, &rel)?)
+    {
         return Err(not_found());
     }
     Ok((
@@ -154,13 +159,22 @@ fn material(root: &Path, project: &str, id: &str) -> Result<Value> {
         json!({"id":id,"name":name,"relPath":rel,"kind":kind,"status":"ready","source":source,"updatedAt":updated,"version":latest,"asr":crate::asr::summary(&c,id,latest,false)?,"versions":versions,"size":versions[0]["size"],"rustPreview":true}),
     )
 }
-fn report_tree(base: &Path, dir: &Path, ids: &mut Vec<String>) -> Result<()> {
+fn report_tree(c: &rusqlite::Connection, base: &Path, dir: &Path, ids: &mut Vec<String>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let e = entry?;
         let ty = e.file_type()?;
         if ty.is_dir() {
-            report_tree(base, &e.path(), ids)?;
-        } else if ty.is_file() && e.path().extension().is_some_and(|x| x == "md") {
+            report_tree(c, base, &e.path(), ids)?;
+        } else if ty.is_file()
+            && e.path()
+                .extension()
+                .is_some_and(|x| x == "md" || x == "xlsx")
+        {
+            if e.path().extension().is_some_and(|x| x == "xlsx")
+                && (dir != base || !approved_export(c, &e.file_name().to_string_lossy())?)
+            {
+                continue;
+            }
             ids.push(output_id(
                 e.path()
                     .strip_prefix(base)?
@@ -178,7 +192,7 @@ pub fn list(root: &Path, project: &str) -> Result<Value> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     let exp = area(root, "exports")?;
-    report_tree(&exp, &exp, &mut ids)?;
+    report_tree(&c, &exp, &exp, &mut ids)?;
     Ok(json!(ids
         .into_iter()
         .map(|id| record(root, project, &id))

@@ -846,3 +846,76 @@ async fn tracking_does_not_promote_a_rejected_conclusion_or_propose_a_write() ->
     assert_eq!(std::fs::read(a.root().join("uploads/book.xlsx"))?, original);
     Ok(())
 }
+
+#[tokio::test]
+async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() -> Result<()> {
+    let mut scripts = vec![];
+    for target in ["model-v2.xlsx", "restored.xlsx"] {
+        scripts.push(Script::calls(
+            vec![(
+                "workbook_copy",
+                json!({"file":"model.xlsx","target":target}),
+            )],
+            "交付副本",
+        ));
+        scripts.push(Script::text("请核对文件中的经营假设。"));
+        scripts.push(Script::text(APPROVE));
+    }
+    let a = Server::start(scripts).await?;
+    let source = fixture()?;
+    let file = a.upload("model.xlsx", source.clone()).await?;
+    let s = a.session().await?;
+    let other = a.session().await?;
+    let mut stream = a.events(Some(&s)).await?;
+    let mut prev = Value::Null;
+    for (index, target) in ["model-v2.xlsx", "restored.xlsx"].iter().enumerate() {
+        let mut pay = json!({"baseSha256":sha(&source),"target":target,"edits":[{"sheet":"经营模型","cell":"C6","value":1250}]});
+        if index > 0 {
+            pay["restoreOf"] = prev["id"].clone();
+            pay["expectedEditedSha256"] = prev["execution"]["sha256"].clone();
+            pay["edits"] = json!([]);
+        }
+        let row=post(&a,"/api/approvals",json!({"title":"授权副本","kind":"workbook_copy","materialId":"model.xlsx","threadId":s,"payload":pay}),201).await?;
+        let id = row["id"].as_str().unwrap();
+        let req = json!({"text":"把授权的变更另存一份","workbookApprovalId":id,"attachments":[file["relPath"]]});
+        let ask = format!("/api/sessions/{s}/messages");
+        assert!(a.post(&ask, req.clone()).await?.status().is_client_error());
+        a.post(&format!("/api/approvals/{id}/approve"), json!({}))
+            .await?
+            .error_for_status()?;
+        assert!(a
+            .post(&format!("/api/sessions/{other}/messages"), req.clone())
+            .await?
+            .status()
+            .is_client_error());
+        if index > 0 {
+            let v = a.root().join("exports/model-v2.xlsx");
+            let original = std::fs::read(&v)?;
+            std::fs::write(&v, b"changed")?;
+            assert!(a.post(&ask, req.clone()).await?.status().is_client_error());
+            std::fs::write(&v, original)?;
+        }
+        post(&a, &ask, req.clone(), 202).await?;
+        stream.until("turn.delivered").await?;
+        prev = a.get(&format!("/api/approvals/{id}")).await?;
+        let snapshot = a.state(&s).await?;
+        assert_eq!(
+            snapshot["messages"][index * 2 + 1]["workbookCopy"]["target"],
+            *target
+        );
+        assert_eq!(prev["execution"]["applied"], true, "{}", prev["execution"]);
+        let bytes = std::fs::read(a.root().join("exports").join(target))?;
+        assert_eq!(sha(&bytes), prev["execution"]["sha256"]);
+        assert_eq!(bytes == source, index > 0);
+        assert_eq!(std::fs::read(a.root().join("uploads/model.xlsx"))?, source);
+        assert!(a.post(&ask, req).await?.status().is_client_error());
+        assert!(a
+            .get("/api/materials")
+            .await?
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == *target));
+    }
+    Ok(())
+}

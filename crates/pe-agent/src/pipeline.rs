@@ -80,8 +80,9 @@ pub(crate) async fn run(
         history.clear();
     }
     let all = rt.tools.materials(files)?;
-    let report =
-        !turn.read_only && (turn.task == Task::Report || prompts::wants_report(&turn.question));
+    let report = !turn.read_only
+        && rt.config.workbook_copy.is_none()
+        && (turn.task == Task::Report || prompts::wants_report(&turn.question));
     let offset = completed_turns - history.len();
     let mut dialogue = Vec::new();
     // Apply the same binding to model context, history_search and audit.
@@ -324,6 +325,7 @@ pub(crate) async fn run(
             online,
             report,
             rt.config.wire_style(),
+            rt.config.workbook_copy.as_ref().filter(|_| !turn.read_only),
         )),
         req,
         out,

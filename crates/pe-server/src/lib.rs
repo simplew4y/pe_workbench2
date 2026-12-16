@@ -15,6 +15,7 @@ mod tracking_model;
 mod tracking_monitor;
 mod transport;
 mod watch;
+mod workbook_copy;
 use anyhow::{Context, Result};
 use hyper::{
     body::Incoming, server::conn::http1, service::service_fn, Method, Request, StatusCode,

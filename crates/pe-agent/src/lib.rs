@@ -75,10 +75,23 @@ impl std::str::FromStr for ApiStyle {
     }
 }
 
+/// A per-request capability minted by the host from independent approval.
+/// Names and checksums come from the authenticated binding, never tool input.
+#[derive(Clone)]
+pub struct WorkbookCopy {
+    pub source: String,
+    pub source_hash: String,
+    pub target: String,
+    pub changes: serde_json::Value,
+    pub restore: bool,
+    pub publish: Arc<dyn Fn() -> Result<serde_json::Value> + Send + Sync>,
+}
+
 #[derive(Clone)]
 pub struct AgentConfig {
     pub root: PathBuf,
     pub project: String,
+    pub workbook_copy: Option<WorkbookCopy>,
     pub session: String,
     /// Full chat/completions endpoint. Only this endpoint receives the model key.
     pub endpoint: String,
@@ -169,6 +182,7 @@ impl AgentConfig {
         Self {
             root: root.into(),
             project: project.into(),
+            workbook_copy: None,
             session: session.into(),
             endpoint: "https://api.deepseek.com/chat/completions".into(),
             model: "deepseek-flash".into(),

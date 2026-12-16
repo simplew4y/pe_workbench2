@@ -1,0 +1,205 @@
+//! Single-use, session-bound authorization for an Excel export.
+//! A review decision alone never grants a write. The host must bind the
+//! approved operation to a new turn and the agent must request that copy.
+use crate::{approvals, bad, business::required, conflict, store, transport};
+use anyhow::{ensure, Context, Result};
+use pe_core::{CellRef, Decimal};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+fn digest(path: &Path) -> Result<String> {
+    ensure!(path.symlink_metadata()?.is_file(), "不可操作链接或目录");
+    Ok(pe_store::hash_stream(File::open(path)?, std::io::sink())?.0)
+}
+
+struct Plan {
+    root: PathBuf,
+    source: String,
+    hash: String,
+    target: String,
+    edits: BTreeMap<CellRef, Decimal>,
+    restore: Option<(String, String)>,
+    approval: String,
+    turn: String,
+    version: u64,
+}
+
+pub fn bind(
+    c: &Connection,
+    root: &Path,
+    session: &str,
+    turn: &str,
+    id: &str,
+    attachments: &[Value],
+) -> Result<pe_agent::WorkbookCopy> {
+    let grant = approvals::get(c, id)?;
+    if grant["kind"] != "workbook_copy"
+        || grant["threadId"] != session
+        || grant["status"] != "approved"
+        || grant["execution"]["applied"] != false
+        || !grant["turnId"].is_null()
+    {
+        return Err(conflict("需要本会话未使用的工作簿副本授权"));
+    }
+    let payload = &grant["payload"];
+    let target = transport::name(required(payload, "target")?)?;
+    let source = transport::name(required(&grant, "materialId")?)?;
+    let hash = required(payload, "baseSha256")?;
+    let version = grant["baseVersion"]
+        .as_u64()
+        .ok_or_else(|| bad("审批须绑定原件版本"))?;
+    if source.eq_ignore_ascii_case(target)
+        || !target.ends_with(".xlsx")
+        || !source.to_lowercase().ends_with(".xlsx")
+        || !attachments
+            .iter()
+            .any(|f| f["id"] == source && f["version"] == version)
+    {
+        return Err(conflict("副本名称或绑定的工作簿版本无效"));
+    }
+    let mut edits = BTreeMap::new();
+    let changes = payload["edits"]
+        .as_array()
+        .ok_or_else(|| bad("需要审批变更清单"))?;
+    if changes.len() > 128 {
+        return Err(bad("单笔操作变更过多"));
+    }
+    for edit in changes {
+        let cell = CellRef {
+            sheet: required(edit, "sheet")?.to_owned(),
+            coord: required(edit, "cell")?
+                .parse()
+                .map_err(|_| bad("无效格址"))?,
+        };
+        if !edit["value"].is_number() {
+            return Err(bad("仅可批准数值输入"));
+        }
+        let value = edit["value"]
+            .to_string()
+            .parse::<Decimal>()
+            .map_err(|_| bad("数值超出范围"))?;
+        if edits.insert(cell, value).is_some() {
+            return Err(bad("重复变更"));
+        }
+    }
+    let restore = if let Some(prior) = payload.get("restoreOf") {
+        if !edits.is_empty() {
+            return Err(bad("恢复原件不得同时变更输入"));
+        }
+        let old = approvals::get(c, prior.as_str().ok_or_else(|| bad("无效原审批"))?)?;
+        let receipt = &old["execution"];
+        if old["kind"] != "workbook_copy"
+            || old["status"] != "approved"
+            || old["threadId"] != session
+            || old["materialId"] != source
+            || old["baseVersion"] != version
+            || old["payload"]["baseSha256"] != hash
+            || receipt["applied"] != true
+            || receipt["restored"] != false
+            || receipt["sha256"] != payload["expectedEditedSha256"]
+        {
+            return Err(conflict("恢复所需的已交付副本回执不一致"));
+        }
+        Some((
+            transport::name(required(receipt, "target")?)?.to_owned(),
+            required(receipt, "sha256")?.to_owned(),
+        ))
+    } else {
+        if edits.is_empty() {
+            return Err(bad("授权变更不能为空"));
+        }
+        None
+    };
+    let plan = Plan {
+        root: root.into(),
+        source: source.into(),
+        hash: hash.into(),
+        target: target.into(),
+        edits,
+        restore,
+        approval: id.into(),
+        turn: turn.into(),
+        version,
+    };
+    plan.check(c)?;
+    if c.execute(
+        "UPDATE approvals SET turn_id=? WHERE id=? AND turn_id IS NULL AND status='approved'",
+        params![turn, id],
+    )? != 1
+    {
+        return Err(conflict("授权已绑定"));
+    }
+    Ok(pe_agent::WorkbookCopy {
+        source: source.into(),
+        source_hash: hash.into(),
+        target: target.into(),
+        changes: json!(changes),
+        restore: plan.restore.is_some(),
+        publish: Arc::new(move || plan.publish()),
+    })
+}
+
+impl Plan {
+    fn check(&self, c: &Connection) -> Result<()> {
+        let active:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM materials m JOIN web_materials w ON m.id=w.id JOIN material_versions v ON m.id=v.material_id AND m.latest_version=v.version WHERE m.id=? AND w.visible=1 AND v.version=? AND v.blob_sha256=?)",params![self.source,self.version,self.hash],|r|r.get(0))?;
+        let exports = self.root.join("exports");
+        if !active
+            || !exports.symlink_metadata()?.is_dir()
+            || !self.root.join("uploads").symlink_metadata()?.is_dir()
+            || digest(&self.root.join("uploads").join(&self.source))? != self.hash
+        {
+            return Err(conflict("原件或版本已变化，须重新审批"));
+        }
+        if exports.join(&self.target).try_exists()? {
+            return Err(conflict("副本已存在，不能覆盖"));
+        }
+        if let Some((name, expected)) = &self.restore {
+            if digest(&exports.join(name))? != *expected {
+                return Err(conflict("已交付版本发生变化，不能恢复"));
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&self) -> Result<Value> {
+        let mut c = store::db(&self.root)?;
+        self.check(&c)?;
+        let exports = self.root.join("exports");
+        let source = self.root.join("uploads").join(&self.source);
+        let tmp = tempfile::NamedTempFile::new_in(&exports)?;
+        if self.restore.is_some() {
+            fs::copy(&source, tmp.path())?;
+            ensure!(digest(tmp.path())? == self.hash, "恢复副本哈希不一致");
+        } else {
+            let outputs = self.edits.keys().cloned().collect::<Vec<_>>();
+            let checked =
+                pe_excel::write_verified_inputs(&source, tmp.path(), &self.edits, &outputs)?;
+            ensure!(checked == self.edits, "重开后的输入值与审批不一致");
+        }
+        tmp.as_file().sync_all()?;
+        let hash = digest(tmp.path())?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.check(&tx)?;
+        let target = exports.join(&self.target);
+        let result = json!({"status":"applied","applied":true,"message":"工作簿副本已独立保存并核验","approvalId":self.approval,
+            "file":self.source,"version":self.version,"baseSha256":self.hash,"target":self.target,
+            "path":format!("exports/{}",self.target),"sha256":hash,"restored":self.restore.is_some(),
+            "edits":approvals::get(&tx,&self.approval)?["payload"]["edits"]});
+        ensure!(tx.execute("UPDATE approvals SET execution_json=? WHERE id=? AND turn_id=? AND status='approved' AND kind='workbook_copy' AND json_extract(execution_json,'$.applied')=0 AND EXISTS(SELECT 1 FROM web_turns WHERE id=? AND status='running')",params![result.to_string(),self.approval,self.turn,self.turn])?==1,"授权已使用或本轮已结束");
+        tmp.persist_noclobber(&target)
+            .context("该副本已存在或不可写")?;
+        if let Err(error) = tx.commit() {
+            if digest(&target).is_ok_and(|h| h == hash) {
+                let _ = fs::remove_file(target);
+            }
+            return Err(error.into());
+        }
+        Ok(result)
+    }
+}

@@ -551,6 +551,13 @@ fn assistant(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     )
 }
 const META: &str = "SELECT id,question,started,finished,status,reason,tools FROM web_turns";
+fn export_receipt(c: &Connection, id: &str, row: &mut Value) -> Result<()> {
+    let grant:Option<String>=c.query_row("SELECT execution_json FROM approvals WHERE turn_id=? AND kind='workbook_copy' AND status='approved' AND json_extract(execution_json,'$.applied')=1",[id],|r|r.get(0)).optional()?;
+    if let Some(text) = grant {
+        row["workbookCopy"] = serde_json::from_str(&text)?;
+    }
+    Ok(())
+}
 fn session_files(c: &Connection, session: &str) -> Result<Vec<Value>> {
     let raw: Option<String> = c
         .query_row(
@@ -603,6 +610,7 @@ pub fn snapshot_locked(a: &App, p: &str, s: &str, live: &LiveMap) -> Result<Valu
         } else if let Some(out) = hist.get(&id) {
             delivery(&mut row, out);
         }
+        export_receipt(&c, &id, &mut row)?;
         messages.push(row);
     }
     body["sessionId"] = json!(s);
@@ -650,6 +658,7 @@ impl Run {
         )? {
             delivery(&mut row, &out);
         }
+        export_receipt(c, &self.id, &mut row)?;
         Ok(row)
     }
     fn event(&self, event: StreamEvent) -> Result<()> {
@@ -707,7 +716,10 @@ impl Run {
                     .emit(&self.project, None, json!({"type":"trace.updated"}));
                 all.remove(&key);
                 self.send(json!({"type":"turn.delivered","verificationStatus":record["verificationStatus"],"record":record}));
-                if let Some(path) = record["report"]["path"].as_str() {
+                if let Some(path) = record["report"]["path"]
+                    .as_str()
+                    .or_else(|| record["workbookCopy"]["path"].as_str())
+                {
                     if let Some(material) = materials::list(&self.root, &self.project)?
                         .as_array()
                         .and_then(|rows| rows.iter().find(|r| r["relPath"] == path))
@@ -872,6 +884,20 @@ fn submit_inner(
     )?;
     // A session default changes on the next send. Preserve the material versions
     // actually accepted for this question, including an explicitly empty list.
+    if let Some(grant) = v.get("workbookApprovalId") {
+        if !manual || v["readOnly"] == true {
+            return Err(bad("只读或后台会话不能使用工作簿副本审批"));
+        }
+        let approval = grant.as_str().ok_or_else(|| bad("审批编号无效"))?;
+        config.workbook_copy = Some(crate::workbook_copy::bind(
+            &tx,
+            root,
+            s,
+            &id,
+            approval,
+            &attachments,
+        )?);
+    }
     let inherited_files = inherit && !attachments.is_empty();
     tx.execute(
         "INSERT INTO web_turn_files(turn_id,attachments,inherited) VALUES(?,?,?)",

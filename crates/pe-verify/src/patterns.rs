@@ -51,7 +51,7 @@ patterns! {
     realized_pair => r"(?i)(?:^|[^a-z0-9])A\s*(?:(?:年|实际|实现|单期|当期|本期)?收益率?)?\s*(?:为|是|[=＝:：])?\s*(跌|涨|下降|上涨)?\s*([+＋\-−－]?\d+(?:\.\d+)?)\s*[%％]\s*[、,，和与]\s*(?:资产)?B\s*(?:(?:年|实际|实现|单期|当期|本期)?收益率?)?\s*(?:为|是|[=＝:：])?\s*(跌|涨|下降|上涨)?\s*([+＋\-−－]?\d+(?:\.\d+)?)\s*[%％]",
     realized_total => r"(?:组合(?:实际|实现|当期|单期)?|实际|实现)收益率?\s*(?:为|是|约为|约|[=＝:：≈])\s*",
     original_case => r"原(?:始)?(?:情景|场景|组合)|(?:初始|最初|首轮)(?:的)?(?:情景|场景|组合|基准|测算)",
-    internal_tool => r"(?i-u:\b(?:pdf_read|web_search|web_fetch|deepseek_search|deepseek_fetch|anysearch_search|workbook_query|workbook_trace|model_whatif|text_read|transcript_search|history_search|report_save|unit_convert|calc|scenario_calc|fact_query|read-[0-9]{10,}-[0-9]+-[0-9]+|spreadsheet_[a-z0-9_]*)\b)",
+    internal_tool => r"(?i-u:\b(?:pdf_read|web_search|web_fetch|deepseek_search|deepseek_fetch|anysearch_search|workbook_query|workbook_trace|workbook_copy|model_whatif|text_read|transcript_search|history_search|report_save|unit_convert|calc|scenario_calc|fact_query|read-[0-9]{10,}-[0-9]+-[0-9]+|spreadsheet_[a-z0-9_]*)\b)",
     material_tool_use => r"(?i)(?:调用|运行|使用)\s*materials\b|(?-u:\bmaterials)\s*(?:工具|回执|调用记录)|(?-u:\bmaterials)\(\)",
     internal_template => r"(?m)^[ \t]*\*{0,2}(?:(核验结论|核查结论|改写|审校稿)\*{0,2}\s*[:：]|(自查覆盖情况)|(台账)[中里]?有\s*[0-9]+\s*条|(本轮(?:为聊天回答[，,]?)?未生成文档))",
     capacity_delta => r"产能\s*(?:同比)?\s*(增长|上升|增加|下降|减少|提升|增|降|[+＋\-−])\s*([0-9]+(?:\.[0-9]+)?)\s*[%％]",

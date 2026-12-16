@@ -266,9 +266,10 @@ impl Scope {
         online: bool,
         save: bool,
         style: crate::ApiStyle,
+        copy: Option<&crate::WorkbookCopy>,
     ) -> Self {
         let has = |k: &str| assets.values().any(|a| a.kind == k);
-        let schemas = SCHEMAS
+        let mut schemas: Vec<_> = SCHEMAS
             .iter()
             .filter(|t| match t["function"]["name"].as_str().unwrap() {
                 "fact_query" => has("pdf") || has("xlsx") || has("xlsm"),
@@ -286,6 +287,25 @@ impl Scope {
             })
             .cloned()
             .collect();
+        if let Some(copy) = copy.filter(|grant| {
+            assets
+                .get(&grant.source)
+                .is_some_and(|asset| asset.material.sha256 == grant.source_hash)
+        }) {
+            let action = if copy.restore {
+                "从已核实的原件恢复至独立副本，保留调整版"
+            } else {
+                "按审批的数值修改输入并重算，另存独立副本"
+            };
+            schemas.push(json!({"type":"function","function":{
+                "name":"workbook_copy",
+                "description":format!("{action}。仅在用户要求交付文件且授权匹配时调用，不得覆盖原件。仅允许该次操作，超出范围的修改未授权。由服务端核对、写入并返回回执。授权来源及目标 {} → {}，本次写入格 {}。",copy.source,copy.target,copy.changes),
+                "parameters":{"type":"object","additionalProperties":false,"properties":{
+                    "file":{"type":"string","enum":[copy.source]},
+                    "target":{"type":"string","enum":[copy.target]}
+                },"required":["file","target"]}
+            }}));
+        }
         Self {
             assets,
             history,
@@ -333,6 +353,20 @@ impl crate::Runtime {
             "web_fetch" | "deepseek_fetch" | "deepseek_search" | "anysearch_search"
         ) {
             return web::execute(self, name, &a).await;
+        }
+        if name == "workbook_copy" {
+            let grant = self
+                .config
+                .workbook_copy
+                .clone()
+                .context("缺少工作簿副本授权")?;
+            ensure!(
+                a.as_object().is_some_and(|m| m.len() == 2)
+                    && a["file"] == grant.source
+                    && a["target"] == grant.target,
+                "仅允许指定的源和副本，禁止附加修改"
+            );
+            return tokio::task::spawn_blocking(move || (grant.publish)()).await?;
         }
         let tools = self.tools.clone();
         let name = name.to_owned();
