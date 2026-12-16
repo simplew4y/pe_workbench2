@@ -621,6 +621,7 @@ struct Review {
     #[serde(default)]
     issues: Vec<serde_json::Value>,
     views: Option<serde_json::Value>,
+    confirmed_paragraph: Option<serde_json::Value>,
 }
 
 fn audit_object(raw: &str, finish: Option<&str>) -> Option<Review> {
@@ -661,6 +662,35 @@ fn audit_object(raw: &str, finish: Option<&str>) -> Option<Review> {
         fixed.push(c);
     }
     serde_json::from_str(&fixed).ok()
+}
+
+/// Partial delivery requires affirmative, independent confirmation of one
+/// self-contained paragraph. A rejection alone never authorizes any text.
+/// Return a slice of the draft, not reviewer-authored prose.
+pub fn confirmed_paragraph<'a>(raw: &str, finish: &str, draft: &'a str) -> Option<&'a str> {
+    let review = audit_object(raw, Some(finish))?;
+    if review.pass != false {
+        return None;
+    }
+    let AuditVerdict::Rejected(issues) = decision(false, &review.issues) else {
+        return None;
+    };
+    let field = review.confirmed_paragraph?;
+    let quoted = field.as_str()?;
+    if quoted == draft.trim()
+        || quoted.chars().count() > 1000
+        || !public_note(quoted)
+        || quoted.contains(['\n', '\r', '|', '<', '>'])
+        || quoted.starts_with(['#', '-', '*', '`'])
+        || issues
+            .iter()
+            .any(|issue| issue.contains(quoted) || quoted.contains(issue))
+    {
+        return None;
+    }
+    let mut matches = draft.split("\n\n").map(str::trim).filter(|&p| p == quoted);
+    let paragraph = matches.next()?;
+    matches.next().is_none().then_some(paragraph)
 }
 
 /// Only a recognizable literal with an incorrect JSON type is eligible.
@@ -736,5 +766,39 @@ fn decision(pass: bool, values: &[serde_json::Value]) -> AuditVerdict {
         AuditVerdict::Approved
     } else {
         AuditVerdict::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod paragraph_tests {
+    use super::confirmed_paragraph;
+    use serde_json::json;
+
+    #[test]
+    fn workbook_confirmation_is_an_exact_paragraph_in_a_single_finished_rejection() {
+        let yes = "原件中的单元格为 Sheet!A1。";
+        let draft = format!("{yes}\n\n其他假设仍需核实。");
+        let reply = json!({"pass":false,"issues":["其他假设未经确认"],"confirmed_paragraph":yes});
+        assert_eq!(
+            confirmed_paragraph(&reply.to_string(), "stop", &draft),
+            Some(yes)
+        );
+        assert!(confirmed_paragraph(&reply.to_string(), "length", &draft).is_none());
+        assert!(confirmed_paragraph(&reply.to_string(), "stop", yes).is_none());
+        assert!(
+            confirmed_paragraph(&reply.to_string(), "stop", &format!("{yes}\n\n{yes}")).is_none()
+        );
+        for (field, value) in [
+            ("pass", json!(true)),
+            ("issues", json!([])),
+            ("issues", json!([yes])),
+            ("confirmed_paragraph", json!("Sheet!A1。")),
+            ("confirmed_paragraph", json!("外部引入的新正文")),
+            ("confirmed_paragraph", json!(draft)),
+        ] {
+            let mut bad = reply.clone();
+            bad[field] = value;
+            assert!(confirmed_paragraph(&bad.to_string(), "stop", &draft).is_none());
+        }
     }
 }

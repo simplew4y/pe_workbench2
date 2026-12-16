@@ -326,6 +326,12 @@ pub struct DeliveryGuard {
 /// Retain the identity and local findings of a withheld answer, never its prose.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WithheldWorkbook {
+    /// Only source coordinates, never the original draft or the reviewer's claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cell_anchors: Vec<String>,
+    /// Set only on an exact, independently confirmed and locally rechecked excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_sha256: Option<String>,
     pub draft_sha256: String,
     pub blockers: Vec<pe_verify::Finding>,
 }
@@ -333,6 +339,8 @@ pub struct WithheldWorkbook {
 impl From<&VerifyReport> for WithheldWorkbook {
     fn from(check: &VerifyReport) -> Self {
         Self {
+            cell_anchors: Vec::new(),
+            confirmed_sha256: None,
             draft_sha256: check.draft_sha256.clone(),
             blockers: check.blocking_issues.clone(),
         }

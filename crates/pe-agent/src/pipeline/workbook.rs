@@ -41,7 +41,17 @@ fn gap_ranges(missing: impl Iterator<Item = CellRange>) -> Vec<CellRange> {
 fn repair_tool(name: &str) -> bool {
     matches!(
         name,
-        "workbook_query" | "workbook_trace" | "calc" | "unit_convert" | "scenario_calc"
+        // The actual tools are also intersected with this turn's schemas.
+        // Re-reading a referenced PDF or re-running a read-only what-if must
+        // not abort an otherwise repairable mixed-material workbook turn.
+        "workbook_query"
+            | "workbook_trace"
+            | "calc"
+            | "unit_convert"
+            | "scenario_calc"
+            | "pdf_read"
+            | "text_read"
+            | "model_whatif"
     )
 }
 
@@ -116,6 +126,10 @@ impl Turn {
             serde_json::to_value(repair_packet(&self.req, None, &self.findings(), issues))?;
         if !discarded.is_empty() {
             packet["discarded_findings"] = json!(discarded);
+        } else if self.out.audit.len() > 1 && !issues.is_empty() {
+            // An independently rejected revision also needs the existing
+            // evidence-only retry, even when the local validator passed it.
+            packet["discarded_findings"] = std::mem::replace(&mut packet["issues"], json!([]));
         }
         let mut system = format!(
             "{}{}{}",
@@ -265,6 +279,9 @@ impl Turn {
             let issues = match &verdict {
                 AuditVerdict::Rejected(items) => items.as_slice(),
                 AuditVerdict::Approved => &[],
+                AuditVerdict::Unavailable if !self.out.verification.blocking_issues.is_empty() => {
+                    &[]
+                }
                 AuditVerdict::Unavailable => bail!("独立审校未完成。{}", self.out.reason),
             };
             let before = self.req.evidence.len();
@@ -339,9 +356,47 @@ impl Turn {
         {
             return;
         }
-        self.out.withheld_workbook = Some((&self.out.verification).into());
+        // Keep the actual source locations so the UI can show an independently
+        // constructed excerpt even after the disputed analysis is discarded.
+        let mut withheld = crate::WithheldWorkbook::from(&self.out.verification);
+        withheld.cell_anchors = self
+            .out
+            .verification
+            .content_anchors
+            .iter()
+            .filter(|a| a.starts_with("cell:"))
+            .take(128)
+            .cloned()
+            .collect();
         self.prepared.take();
-        self.set_text(crate::delivery::WORKBOOK_HOLD.into());
+        if self.out.reviewed_sha256.as_ref() == Some(&withheld.draft_sha256)
+            && matches!(self.out.audit.last(), Some(AuditVerdict::Rejected(_)))
+        {
+            if let Some((_, body)) = self
+                .confirmed_paragraph
+                .take()
+                .filter(|(reads, _)| *reads == self.req.evidence.len())
+            {
+                // A paragraph must still stand up without surrounding headers,
+                // omitted qualifiers or evidence belonging to a different draft.
+                let checked = self.check_text(&body);
+                if checked.blocking_issues.is_empty()
+                    && checked.warnings.is_empty()
+                    && checked
+                        .content_anchors
+                        .iter()
+                        .any(|a| a.starts_with("cell:"))
+                    && checked.draft_sha256 != withheld.draft_sha256
+                {
+                    withheld.confirmed_sha256 = Some(checked.draft_sha256.clone());
+                    self.accept_text(body, checked);
+                }
+            }
+        }
+        if withheld.confirmed_sha256.is_none() {
+            self.set_text(crate::delivery::WORKBOOK_HOLD.into());
+        }
+        self.out.withheld_workbook = Some(withheld);
     }
 }
 

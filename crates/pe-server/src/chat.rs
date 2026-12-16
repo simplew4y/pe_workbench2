@@ -457,6 +457,13 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
     }
     if !approved {
         if let Some((body, notice)) = pe_agent::workbench_answer(out) {
+            if out["withheld_workbook"].is_object() {
+                if out["text"] != body {
+                    row["verificationMethod"] = json!("workbook_evidence");
+                } else if out["withheld_workbook"]["confirmed_sha256"].is_string() {
+                    row["verificationMethod"] = json!("workbook_excerpt");
+                }
+            }
             row["text"] = json!(body);
             row["citations"] = json!(citations(out));
             row["reason"] = json!(notice.title);

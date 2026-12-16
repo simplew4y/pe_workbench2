@@ -660,3 +660,116 @@ async fn autodl_default_and_deepseek_switch_keep_separate_requests() -> Result<(
         .all(|r| r["model"] == "deepseek-flash" && r.get("chat_template_kwargs").is_none()));
     Ok(())
 }
+
+#[tokio::test]
+async fn workbook_independent_confirmation_keeps_only_the_intact_supported_paragraph() -> Result<()>
+{
+    let safe = "原表的营业收入见 IS!B2:C2。";
+    let last = format!("{safe}\n\n预测订单翻倍，尚未落实。");
+    let verdict = json!({"pass":false,"issues":["预测订单翻倍缺乏依据"],
+        "confirmed_paragraph":safe,"views":[{"quote":"不得发布的判断"}]});
+    let a = Server::start(vec![
+        Script::text("初步收入判断，见 IS!B2:C2。"),
+        Script::text(REJECT),
+        Script::text("修订后收入判断，见 IS!B2:C2。"),
+        Script::text(REJECT),
+        Script::text(&last),
+        Script::text(&verdict.to_string()),
+        Script::text("还要核对应收账款。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let id = a.session().await?;
+    let row = workbook_turn(&a, &id).await?;
+    assert_eq!(row["status"], "partial");
+    assert_eq!(row["verificationStatus"], "needs_review");
+    assert_eq!(row["text"], safe, "{}", row["reviewNotice"]);
+    assert_eq!(row["verificationMethod"], "workbook_excerpt");
+    assert!(row["researchViews"].is_null() && row["report"].is_null());
+    assert!(!row.to_string().contains("翻倍"));
+    let req = a.mock.requests();
+    let retry: Value = serde_json::from_str(req[4]["messages"][1]["content"].as_str().unwrap())?;
+    assert!(retry["discarded_findings"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty()));
+    let mut stream = a.events(Some(&id)).await?;
+    a.send(&id, "请继续核对。").await?;
+    stream.until("turn.delivered").await?;
+    let next = a.mock.requests()[6].to_string();
+    assert!(next.contains(safe) && !next.contains("翻倍"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_unavailable_review_with_local_error_gets_a_fresh_audit() -> Result<()> {
+    let correct = "核对原表后的取值 IS!B2=100。";
+    let a = Server::start(vec![
+        Script::text("原表显示 IS!B2=999。"),
+        Script::text("格式错误"),
+        Script::text(correct),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["text"], correct);
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["timing"]["audit_calls"], 2);
+    assert!(!row.to_string().contains("999。"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_rejection_uses_actual_range_not_the_bad_claim() -> Result<()> {
+    let a = Server::start(vec![
+        Script::calls(
+            vec![(
+                "workbook_query",
+                json!({"file":"book.xlsx","mode":"range","address":"IS!B2:C2"}),
+            )],
+            "",
+        ),
+        Script::text("增长很高，见 IS!B2:C2。"),
+        Script::text(REJECT),
+        Script::text("收入仍可能翻倍，见 IS!B2:C2。"),
+        Script::text(REJECT),
+        Script::text("预计翻倍，见 IS!B2:C2。"),
+        Script::text(REJECT),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "partial");
+    assert_eq!(
+        row["verificationMethod"], "workbook_evidence",
+        "{}",
+        row["text"]
+    );
+    let text = row["text"].as_str().unwrap();
+    assert!(
+        text.contains("IS!B2")
+            && text.contains("100")
+            && text.contains("IS!C2")
+            && text.contains("120")
+    );
+    assert!(!text.contains("翻倍") && !text.contains("遗漏应收"));
+    assert!(row["report"].is_null() && row["researchViews"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_confirmation_cannot_bypass_cell_verification() -> Result<()> {
+    let disputed = "原表的金额为 IS!B2=999。";
+    let draft = format!("{disputed}\n\n另有未披露的假设。");
+    let review = json!({"pass":false,"issues":["假设未披露"],"confirmed_paragraph":disputed});
+    let a = Server::start(vec![
+        Script::text(&draft),
+        Script::text(&review.to_string()),
+        Script::text("仍显示 IS!B2=999。"),
+        Script::text("仍显示 IS!B2=999。"),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "partial");
+    assert_ne!(row["verificationMethod"], "workbook_excerpt");
+    assert!(!row["text"].as_str().unwrap().contains("999"));
+    Ok(())
+}

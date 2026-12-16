@@ -33,6 +33,8 @@ struct Turn {
     completed_turns: usize,
     context_rows: Vec<usize>,
     prepared: std::sync::OnceLock<PreparedVerification>,
+    // A later read changes the evidence set even if the text is unchanged.
+    confirmed_paragraph: Option<(usize, String)>,
 }
 pub(crate) async fn run(
     rt: &Runtime,
@@ -331,6 +333,7 @@ pub(crate) async fn run(
         completed_turns,
         context_rows,
         prepared: Default::default(),
+        confirmed_paragraph: None,
     };
     if let Err(e) = t.prepare(!turn.read_only).await {
         t.stream.check()?;
@@ -1210,9 +1213,18 @@ impl Turn {
     async fn review(&mut self) -> Result<AuditVerdict> {
         self.out.reason.clear();
         let findings = self.findings();
+        self.confirmed_paragraph = None;
         let packet = audit_packet(&self.req, self.report_draft(), &findings);
+        let mut instruction = prompts::AUDIT.to_owned();
+        if self.stream.workbook_chat {
+            instruction.push_str(concat!(
+                "若退修，且原稿中有一段能独立回答部分问题、逐项核实无误且不依赖争议内容的正文，",
+                "可在同一 JSON 里用 confirmed_paragraph 返回这一整段原文，必须逐字一致、含原表坐标。",
+                "不摘取部分句子，不重写，不摘录表格，不确定就省略此字段。仍须给出完整退修理由。"
+            ));
+        }
         let msgs = [
-            message("system", prompts::AUDIT),
+            message("system", instruction),
             message("user", serde_json::to_string(&packet)?),
         ];
         (self.stream.events)(StreamEvent::AuditStarted);
@@ -1234,6 +1246,14 @@ impl Turn {
             Ok(reply) => {
                 let (decision, suggestions) = parse_review(&reply.content, Some(&reply.finish));
                 verdict = decision;
+                if self.stream.workbook_chat && matches!(verdict, AuditVerdict::Rejected(_)) {
+                    self.confirmed_paragraph = pe_verify::review_packet::confirmed_paragraph(
+                        &reply.content,
+                        &reply.finish,
+                        &self.out.text,
+                    )
+                    .map(|body| (self.req.evidence.len(), body.to_owned()));
+                }
                 if let Some(items) = suggestions {
                     (self.out.views, self.out.skipped_views) = pe_verify::views::bind(
                         &items,
@@ -1428,10 +1448,12 @@ impl Turn {
         if let Some(error) = compression_failure {
             self.out.reason = format!("压缩未采纳。{error}。{}", self.out.reason);
         }
-        if verdict == AuditVerdict::Unavailable {
+        let hard = !self.out.verification.blocking_issues.is_empty();
+        // A missing verdict is not approval. Concrete local objections are
+        // still actionable; a corrected workbook answer gets its own audit.
+        if verdict == AuditVerdict::Unavailable && !(self.stream.workbook_chat && hard) {
             bail!("独立审校未完成。{}", self.out.reason);
         }
-        let hard = !self.out.verification.blocking_issues.is_empty();
         if self.stream.workbook_chat && (hard || matches!(verdict, AuditVerdict::Rejected(_))) {
             verdict = self.repair_workbook(verdict).await?;
         } else if hard || matches!(verdict, AuditVerdict::Rejected(_)) {
