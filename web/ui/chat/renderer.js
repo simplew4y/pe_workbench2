@@ -407,6 +407,22 @@ function qualifiedBody(html, items, citations) {
   return template.innerHTML;
 }
 
+function questionFiles(m) {
+  if (!Array.isArray(m.attachments) || !m.attachments.length) return '';
+  const label = {history:'历史读取', inherited:'追问沿用'}[m.attachmentSource] || '引用资料';
+  const files = m.attachments.map(f => {
+    const version = Number(f.version);
+    const name = String(f.name || f.id);
+    return `<button class="question-file" type="button" data-question-file="${esc(f.id)}"
+      data-version="${version}" title="${esc(name)}">${icon(kindOf(name).icon,14)}<span>${esc(name)}</span>
+      ${version > 0 ? '<small>v'+version+'</small>' : ''}</button>`;
+  }).join('');
+  const latestQuestion = state.messages.findLast(q => q.role === 'user') === m;
+  const toggle = latestQuestion && state.agentTransport === 'legacy' && state.sessionAttachments?.length
+    ? `<button type="button" class="follow-up-files" data-follow-files aria-pressed="${state.followUpFiles !== false}" title="仅影响未另选资料的下一次提问">${state.followUpFiles !== false ? '追问沿用最新版本 · 关闭' : '追问不沿用 · 开启'}</button>` : '';
+  return `<div class="question-files"><span>${label}</span>${files}${toggle}</div>`;
+}
+
 function messageHTML(m, { openGroups } = {}) {
   const highlightBudget = { remaining: 4 };
   const isUser = m.role === 'user';
@@ -468,6 +484,7 @@ function messageHTML(m, { openGroups } = {}) {
         ${targeted ? '<small class="answer-local" role="note" title="AI 只复核了原审校意见，未重新审校整篇回答。">'+esc(m.reason)+'</small>' : ''}
         ${warned ? reviewNoticeHTML(m.reviewNotice) : ''}
         <div class="msg-body${isUser ? '' : ' md-preview'}">${body}</div>
+        ${isUser ? questionFiles(m) : ''}
         ${unreadable}
         ${listed}
         ${sources}

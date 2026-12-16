@@ -450,7 +450,9 @@ function openSession(id, historyMode = 'push') {
     win.classList.remove('side-open');
     return;
   }
+  if (state.activeSession) state.pending = [];
   state.activeSession = id;
+  state.followUpFiles = true;
   state.sessionAttachments = null;
   renderAttachments();
   state.messages = [];
@@ -775,6 +777,22 @@ async function init() {
     if (f) referenceMaterials([f], { closeDialog: true });
   });
   threadEl.addEventListener('click', e => {
+    const attachment = e.target.closest('[data-question-file]');
+    if (attachment) {
+      const id = attachment.dataset.questionFile;
+      const version = Number(attachment.dataset.version);
+      if (!fileById(id)?.versions.some(v => v.v === version)) {
+        toast('引用时的文件版本已不可用');
+        return;
+      }
+      openFile(id, version);
+      return;
+    }
+    if (e.target.closest('[data-follow-files]')) {
+      state.followUpFiles = state.followUpFiles === false;
+      renderThread();
+      return;
+    }
     const cellCite = e.target.closest('[data-cell-cite]');
     if (cellCite) {
       const version = Number(cellCite.dataset.version);
@@ -860,11 +878,7 @@ async function init() {
     const btn = e.target.closest('[data-remove]');
     if (!btn || state.uploading) return;
     const id = btn.dataset.remove;
-    if (btn.dataset.inherited) {
-      state.sessionAttachments = state.sessionAttachments.filter(f => f.id !== id);
-    } else {
-      state.pending = state.pending.filter(f => f.id !== id);
-    }
+    state.pending = state.pending.filter(f => f.id !== id);
     renderAttachments();
     syncComposer();
     refreshFileCards();

@@ -1185,7 +1185,23 @@ async fn followups_inherit_only_current_session_files_and_can_clear_them() -> Re
             assert_eq!(delivered["record"]["timing"]["audit_calls"], 0);
             assert_eq!(delivered["record"]["status"], "completed");
         }
-        let scope = a.state(&session).await?["sessionAttachments"].clone();
+        let snapshot = a.state(&session).await?;
+        for prior in 0..=i {
+            let q = &snapshot["messages"][2 * prior];
+            assert_eq!(
+                q["attachmentSource"],
+                if prior == 1 { "inherited" } else { "explicit" }
+            );
+            assert_eq!(
+                q["attachments"].as_array().unwrap().len(),
+                usize::from(prior < 2)
+            );
+            if prior < 2 {
+                assert_eq!(q["attachments"][0]["id"], "book.xlsx");
+                assert_eq!(q["attachments"][0]["version"], 1);
+            }
+        }
+        let scope = snapshot["sessionAttachments"].clone();
         assert_eq!(scope.as_array().unwrap().len(), usize::from(i < 2));
         assert_eq!(a.state(&other).await?["sessionAttachments"], json!([]));
     }

@@ -573,10 +573,29 @@ pub fn snapshot_locked(a: &App, p: &str, s: &str, live: &LiveMap) -> Result<Valu
     let mut stmt = c.prepare(&format!("{META} WHERE session=? ORDER BY rowid"))?;
     let mut rows = stmt.query([s])?;
     let mut messages = vec![];
+    let mut files =
+        c.prepare_cached("SELECT attachments,inherited FROM web_turn_files WHERE turn_id=?")?;
     while let Some(r) = rows.next()? {
         let mut row = assistant(r)?;
         let id = r.get::<_, String>(0)?;
-        messages.push(json!({"role":"user","text":r.get::<_,String>(1)?,"turnId":id,"turnStartedAt":row["turnStartedAt"]}));
+        let mut question = json!({"role":"user","text":r.get::<_,String>(1)?,"turnId":id,"turnStartedAt":row["turnStartedAt"]});
+        let binding: Option<(String, bool)> = files
+            .query_row([&id], |item| Ok((item.get(0)?, item.get(1)?)))
+            .optional()?;
+        if let Some((raw, inherited)) = binding {
+            question["attachments"] = serde_json::from_str(&raw)?;
+            question["attachmentSource"] = json!(if inherited { "inherited" } else { "explicit" });
+        } else if let Some(out) = hist.get(&id) {
+            // Older turns have no submission receipt. Show historical reads
+            // separately, never guess user selections from the current session.
+            let reads: Vec<_> = pe_agent::source_versions(out)
+                .into_iter()
+                .map(|(name, version)| json!({"id":name, "name":name, "version":version}))
+                .collect();
+            question["attachments"] = json!(reads);
+            question["attachmentSource"] = json!("history");
+        }
+        messages.push(question);
         if let Some(l) = active.filter(|l| l.id == id) {
             row["tools"] = json!(l.tools);
             row["verifying"] = json!(l.verifying);
@@ -771,7 +790,8 @@ fn submit_inner(
             .as_slice(),
         None => &[],
     };
-    let paths: Vec<_> = if manual && requested.is_empty() && v["inheritAttachments"] != false {
+    let inherit = manual && requested.is_empty() && v["inheritAttachments"] != false;
+    let paths: Vec<_> = if inherit {
         inherited = session_files(&c, s)?;
         inherited.iter().map(|item| &item["relPath"]).collect()
     } else {
@@ -850,6 +870,13 @@ fn submit_inner(
         "UPDATE web_sessions SET title=?,updated=? WHERE id=?",
         params![title, at, s],
     )?;
+    // A session default changes on the next send. Preserve the material versions
+    // actually accepted for this question, including an explicitly empty list.
+    let inherited_files = inherit && !attachments.is_empty();
+    tx.execute(
+        "INSERT INTO web_turn_files(turn_id,attachments,inherited) VALUES(?,?,?)",
+        params![id, serde_json::to_string(&attachments)?, inherited_files],
+    )?;
     if manual {
         tx.execute("INSERT INTO web_session_files(session,attachments) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET attachments=excluded.attachments",params![s,serde_json::to_string(&attachments)?])?;
     }
@@ -873,7 +900,7 @@ fn submit_inner(
         session: s.into(),
         id: id.clone(),
     };
-    run.send(json!({"type":"turn.started","question":question,"startedAt":at,"sessionAttachments":attachments}));
+    run.send(json!({"type":"turn.started","question":question,"startedAt":at,"sessionAttachments":attachments,"inheritedAttachments":inherited_files}));
     notify_session(a, p, s, &store::session(&c, s)?);
     drop(all);
     config.enable_web = a.config.enable_web;
@@ -929,7 +956,7 @@ fn submit_inner(
         }
     });
     Ok(
-        json!({"accepted":true,"sessionId":s,"turnId":id,"title":title,"sessionAttachments":attachments}),
+        json!({"accepted":true,"sessionId":s,"turnId":id,"title":title,"sessionAttachments":attachments,"inheritedAttachments":inherited_files}),
     )
 }
 

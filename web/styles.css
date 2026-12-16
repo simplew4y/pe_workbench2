@@ -1013,3 +1013,12 @@ body.is-col-resizing{cursor:col-resize;user-select:none}
 .answer-sources a,.answer-sources button{display:inline-flex;align-items:center;border:1px solid var(--line,#d9dfe3);border-radius:1em;padding:.15em .65em;font-size:11px;line-height:1.55}
 .answer-sources{display:flex;flex-wrap:wrap;gap:.35em;margin-top:.65em}.answer-sources a,.answer-sources button,.msg-body sup button{color:#315d79;text-decoration:none}.answer-sources a:hover,.answer-sources button:hover{text-decoration:underline}
 .rust-grid{overflow:auto}.rust-grid table{border-collapse:collapse}.rust-grid th,.rust-grid td{padding:.3em .6em;border:1px solid var(--line,#ddd);white-space:nowrap}.rust-grid .cited-cell{outline:2px solid #49799d;outline-offset:-2px}.rust-pdf{width:100%;height:65vh;border:0}
+
+.question-files {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 2px;font-size:12px;color:#78736b}
+.question-file {display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,340px);padding:5px 9px;border:1px solid #e3dfd8;border-radius:7px;background:#faf9f7;color:#393732;font:inherit;cursor:pointer}
+.question-file span {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.question-file svg,.question-file small {flex:none}
+.question-file small {color:#746f67}
+.question-file:hover,.question-file:focus-visible {background:#eeece7}
+.follow-up-files {background:none;border:0;color:inherit;font:inherit;cursor:pointer}
+.follow-up-files:hover {text-decoration:underline}

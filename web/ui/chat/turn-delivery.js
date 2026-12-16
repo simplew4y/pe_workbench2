@@ -6,16 +6,21 @@ export function wasDelivered(messages, turnId) {
     message.role === 'assistant' && message.turnId === turnId && terminal.has(message.status)));
 }
 
-export function startTurn(state, { turnId, question, startedAt }) {
+export function startTurn(state, { turnId, question, startedAt, sessionAttachments, inheritedAttachments }) {
   if (!turnId || state.live.turnId === turnId || wasDelivered(state.messages, turnId)) return false;
   const publicQuestion = question?.replace(/\n\n\[已上传资料\][\s\S]*$/, '');
   const existing = state.messages.find(message => message.role === 'user' && message.turnId === turnId);
   const user = existing ?? state.messages.find(message => message.role === 'user' && message.pendingDelivery && !message.turnId && message.text === publicQuestion);
   state.messages = state.messages.filter(item => !(item.role === 'assistant' && item.status === 'pending' && item.turnId === turnId));
-  if (user) user.turnId = turnId;
-  else if (publicQuestion) {
-    state.messages.push({ role: 'user', turnId, text: publicQuestion });
+  const row = user || { role: 'user', text: publicQuestion };
+  row.turnId = turnId;
+  if (Array.isArray(sessionAttachments)) {
+    row.attachments = sessionAttachments;
+    row.attachmentSource = inheritedAttachments ? 'inherited' : 'explicit';
+    state.sessionAttachments = sessionAttachments;
+    state.followUpFiles = true;
   }
+  if (!user && publicQuestion) state.messages.push(row);
   state.live = { turnId, text: '', tools: [], startedAt: Date.parse(startedAt) || Date.now() };
   state.streaming = true;
   return true;

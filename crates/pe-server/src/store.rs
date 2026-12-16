@@ -40,6 +40,7 @@ fn provision(a: &App, id: &str, name: &str) -> Result<PathBuf> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS web_sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,model TEXT NOT NULL,thinking TEXT NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS web_session_files(session TEXT PRIMARY KEY REFERENCES web_sessions(id), attachments TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS web_turns(id TEXT PRIMARY KEY,session TEXT NOT NULL REFERENCES web_sessions(id),question TEXT NOT NULL,started TEXT NOT NULL,finished TEXT,status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',tools TEXT NOT NULL DEFAULT '[]',revised INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS web_turn_files(turn_id TEXT PRIMARY KEY REFERENCES web_turns(id) ON DELETE CASCADE, attachments TEXT NOT NULL, inherited INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS web_materials(id TEXT PRIMARY KEY, visible INTEGER NOT NULL DEFAULT 1);")?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS web_settings(key TEXT PRIMARY KEY,value NOT NULL)",

@@ -20,6 +20,9 @@ try {
   assert.doesNotMatch(prompt, /undefined/);
   await page.locator('#input').fill('请分析应收风险，引用附件物理页。');await page.locator('#sendBtn').click();
   const working=async()=>{
+    await page.locator('.msg.user [data-question-file]').first().waitFor();
+    assert.equal(await page.locator('.msg.user [data-question-file]').count(),3);
+    assert.equal(await page.locator('[data-chip-id]').count(),0);
     await page.locator('#liveStatus').filter({hasText:'正在核对数据与出处'}).waitFor();
     assert.equal(await page.locator('.msg.assistant .msg-body').count(),0);
     assert.doesNotMatch(await page.locator('.msg.assistant').last().textContent(), /客户回款|首稿|审校|存货库龄/);
@@ -116,11 +119,16 @@ try {
   await page.locator('#scenarioInsert').click();
   assert.match(await page.locator('#input').inputValue(),/已有追问[\s\S]*现金流折现[\s\S]*折现率 WACC10%/);
   assert.equal(await page.locator('.msg.assistant').count(),1);
-  const inherited=page.locator('[data-inherited]');
-  await inherited.first().waitFor();
-  assert.equal(await inherited.count(),3);
-  await inherited.first().click();
-  assert.equal(await inherited.count(),2);
+  const files = page.locator('.msg.user [data-question-file]');
+  assert.equal(await files.count(),3);
+  assert.match(await files.nth(1).innerText(),/甲公司经营简表.xlsx/);
+  await files.nth(1).click();
+  await page.locator('#dialog').waitFor();
+  await page.keyboard.press('Escape');
+  const follow = page.locator('[data-follow-files]');
+  await follow.click();
+  assert.equal(await follow.getAttribute('aria-pressed'),'false');
+  assert.equal(await page.locator('[data-chip-id]').count(),0);
   await page.locator('#input').fill('追问尚未读取的单元格');
   assert.equal(await page.locator('#sendBtn').isEnabled(),true);
   assert.deepEqual({errors,requests,outside},{errors:[],requests:[],outside:[]});

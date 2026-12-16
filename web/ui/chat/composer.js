@@ -23,6 +23,8 @@ async function send() {
   if (state.uploading) return;
   const text = inputEl.value.trim();
   const attached = state.pending.slice();
+  const project = state.project.id;
+  const originalSession = state.activeSession;
   if (!text && !attached.length) return;
   if (state.agentTransport === 'copilotkit' && !runtime.pilot) {
     toast('CopilotKit 试点未就绪，请检查构建或关闭试点参数');
@@ -42,6 +44,7 @@ async function send() {
     }
   }
 
+  if (project !== state.project.id || originalSession !== state.activeSession) return;
   if (!state.activeSession) {
     try {
       await createSession();
@@ -52,9 +55,16 @@ async function send() {
   }
   const sessionId = state.activeSession;
 
-  const selected = attached.length ? attached : state.sessionAttachments || [];
-  const paths = [...new Set(selected.map(f => f.uploadedPath || f.relPath).filter(Boolean))];
-  const outgoing = { role: 'user', pendingDelivery: true, text: text || '看一下这几个文件。', time: nowHM() };
+  if (project !== state.project.id || !sessionId) return;
+  const inherit = !attached.length && state.agentTransport === 'legacy' && state.followUpFiles !== false;
+  if (attached.some(f => !f.uploadedPath && !f.relPath)) {
+    toast('引用资料路径不可用，请重新选择');
+    return;
+  }
+  const paths = [...new Set(attached.map(f => f.uploadedPath || f.relPath))];
+  const outgoing = { role: 'user', pendingDelivery: true,
+    attachments: (inherit ? state.sessionAttachments || [] : attached).map(({id,name,version}) => ({id,name,version})),
+    attachmentSource: inherit ? 'inherited' : 'explicit', text: text || '看一下这几个文件。', time: nowHM() };
   state.messages.push(outgoing);
   state.pending = [];
   inputEl.value = '';
@@ -94,15 +104,21 @@ async function send() {
   try {
     const accepted = await api(`/api/sessions/${sessionId}/messages`, {
       method: 'POST',
-      body: { text, attachments: paths, inheritAttachments: state.sessionAttachments === null },
+      body: { text, attachments: paths, inheritAttachments: inherit },
     });
     if (state.activeSession === sessionId && Array.isArray(accepted.sessionAttachments)) {
+      if (!outgoing.turnId) outgoing.turnId = accepted.turnId;
+      outgoing.attachments = accepted.sessionAttachments;
+      outgoing.attachmentSource = accepted.inheritedAttachments ? 'inherited' : 'explicit';
       state.sessionAttachments = accepted.sessionAttachments;
+      state.followUpFiles = true;
+      renderThread('follow');
       renderAttachments();
     }
   } catch (error) {
     if (state.activeSession !== sessionId) return;
-    state.messages = state.messages.filter(m => m !== outgoing || m.turnId);
+    if (outgoing.turnId) return; // A start event has already acknowledged this send.
+    state.messages = state.messages.filter(m => m !== outgoing);
     if (!inputEl.value) inputEl.value = text;
     if (!state.pending.length) state.pending = attached;
     renderAttachments();
@@ -212,8 +228,7 @@ function autosize() {
 }
 
 function renderAttachments() {
-  const keep = state.pending.length === 0 && state.agentTransport === 'legacy';
-  const list = keep ? (state.sessionAttachments || []) : state.pending;
+  const list = state.pending;
   const has = list.length > 0;
   attachmentsEl.hidden = !has;
   if (!has) {
@@ -224,7 +239,7 @@ function renderAttachments() {
   }
   const stagedCount = state.pending.filter(f => f.staged).length;
   const uploadedCount = state.pending.filter(f => f.uploadedPath && !f.staged).length;
-  const label = keep ? '追问沿用最新资料' : state.uploading
+  const label = state.uploading
     ? `上传队列 ${Math.max(state.uploadIndex, 1)}/${state.uploadTotal}`
     : stagedCount
       ? '附件（发送后上传）'
@@ -245,7 +260,7 @@ function renderAttachments() {
       ${icon(kindOf(f.name).icon, 13)}
       <span class="chip-name">${esc(f.name)}</span>
       ${status}
-      ${state.uploading ? '' : `<button type="button" class="chip-x" data-remove="${esc(f.id)}" ${keep ? 'data-inherited="true"' : ''} aria-label="移除 ${esc(f.name)}">${icon('x', 13)}</button>`}
+      ${state.uploading ? '' : `<button type="button" class="chip-x" data-remove="${esc(f.id)}" aria-label="移除 ${esc(f.name)}">${icon('x', 13)}</button>`}
       <span class="chip-bar" style="width:${f.status === 'uploading' ? pct : 0}%"></span>
     </span>`;
   }).join('');
