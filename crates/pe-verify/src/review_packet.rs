@@ -423,7 +423,15 @@ struct DraftContext<'a> {
     draft: &'a str,
     local_findings: &'a [Finding],
     #[serde(skip_serializing_if = "Option::is_none")]
+    source_adjacent_ids: Option<AdjacentIds<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     input_check: Option<InputCheck>,
+}
+
+#[derive(Serialize)]
+struct AdjacentIds<'a> {
+    rule: &'static str,
+    values: std::collections::BTreeMap<&'a str, &'a str>,
 }
 
 fn packet_parts<'a>(
@@ -432,6 +440,7 @@ fn packet_parts<'a>(
     findings: &'a [Finding],
 ) -> (PacketEvidence<'a>, DraftContext<'a>) {
     let ledger = crate::evidence::Ledger::new(r);
+    let ids = crate::adjacent_ids::index(r);
     let context = DraftContext {
         question: &r.question,
         prior_questions: &r.prior_questions,
@@ -443,6 +452,10 @@ fn packet_parts<'a>(
         report_draft: formal,
         draft: &r.draft,
         local_findings: findings,
+        source_adjacent_ids: (!ids.is_empty()).then_some(AdjacentIds {
+            rule: "按用户原文位置提取，逐项核对并保留前导零。与审校意见冲突时以此为准。",
+            values: ids,
+        }),
         input_check: input_check(r, formal, &ledger),
     };
     (packet_evidence(r, ledger), context)

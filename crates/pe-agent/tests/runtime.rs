@@ -2232,3 +2232,252 @@ mod m611;
 
 #[path = "cases/revision.rs"]
 mod revision;
+
+#[tokio::test]
+async fn review_cannot_swap_verified_identifiers() {
+    let source = "原始记录如下\n555 0092\n【收款】账户：柳岸，余额 7 元。\n123 6713\n【收款】账户：青桥，余额 3 元。";
+    let summary = "两笔记录均已收到。";
+    let question = "按柳岸、青桥的顺序，写出各自紧邻的前一个四位编号。";
+    let correct = "柳岸：0092。\n青桥：6713。";
+    let swapped = "柳岸：6713。\n青桥：0092。";
+    let reject = r#"{"pass":false,"issues":["两个编号反了，请调换。"]}"#;
+    let expected = json!({"柳岸":"0092","青桥":"6713"});
+    for background in [false, true] {
+        let dir = root();
+        let mock = Mock::new(vec![
+            Script::text(summary),
+            Script::text(APPROVE),
+            Script::text(correct),
+            Script::text(reject),
+            Script::text(swapped),
+            Script::text(APPROVE),
+        ])
+        .await;
+        let mut cfg = mock.config(dir.path());
+        cfg.async_chat_audit = background;
+        let mut agent = ResearchAgent::open(cfg).unwrap();
+        for (id, q) in [("source", source), ("lookup", question)] {
+            agent
+                .turn(
+                    TurnRequest::new(id, q),
+                    CancellationToken::new(),
+                    events().0,
+                )
+                .await
+                .unwrap();
+            agent.finish_background().await.unwrap();
+        }
+        let result = &agent.history().unwrap()[1];
+        assert_eq!(result["text"], correct);
+        assert_eq!(
+            result["status"],
+            json!(Status::Completed),
+            "{}",
+            result["reason"]
+        );
+        assert_eq!(result["timing"]["repair_calls"], 1);
+        assert_eq!(result["timing"]["audit_calls"], 2);
+        let calls = mock.requests();
+        assert_eq!(calls.len(), 6);
+        for request in &calls[3..] {
+            let packet: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(packet["source_adjacent_ids"]["values"], expected);
+            assert_eq!(packet["draft"], correct);
+        }
+    }
+}
+
+#[tokio::test]
+async fn incorrect_identifier_is_repaired_and_reviewed_again() {
+    let good = "长川：0008。";
+    let mock = Mock::new(vec![
+        Script::text("长川：8。"),
+        Script::text(APPROVE),
+        Script::text(good),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let dir = root();
+    let mut agent = mock.agent(dir.path());
+    let out = agent
+        .turn(
+            TurnRequest::new(
+                "id",
+                "列出长川左侧的单号。\n0022 0008\n【成交】客户：长川。",
+            ),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.text, good);
+    assert_eq!(out.timing.audit_calls, 2);
+    assert_eq!(out.timing.repair_calls, 1);
+    let requests = mock.requests();
+    assert!(requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("AdjacentIdMismatch"));
+    assert!(audit(&requests[3]));
+}
+
+fn tokenize(n: u64) -> Script {
+    Script::endpoint("/llm/tokenize", json!({"count":n,"max_model_len":524288}))
+}
+
+fn qwen_agent(mock: &Mock, directory: &Path) -> ResearchAgent {
+    let mut config = mock.config(directory);
+    let base = format!(
+        "{}/llm/v1",
+        mock.endpoint.trim_end_matches("/chat/completions")
+    );
+    pe_agent::LocalQwen4::autodl(&base, Some("autodl-test-key".into()))
+        .unwrap()
+        .configure(&mut config)
+        .unwrap();
+    config.repair_thinking = pe_agent::ThinkingLevel::High;
+    config.primary_thinking = pe_agent::ThinkingLevel::High;
+    ResearchAgent::open(config).unwrap()
+}
+
+#[tokio::test]
+async fn qwen_limit_rejects_before_generation_and_allows_shorter_retry() {
+    let mock = Mock::new(vec![
+        tokenize(491521),
+        tokenize(491520),
+        Script::text("应核对回款。"),
+        tokenize(1630),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let dir = root();
+    let mut agent = qwen_agent(&mock, dir.path());
+    let failed = agent
+        .turn(
+            TurnRequest::new("large", "超长原题"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert!(failed.reason.contains("491521") && failed.reason.contains("491520"));
+    assert_eq!(failed.timing.primary_calls, 0);
+    assert_eq!(mock.requests().len(), 1);
+    let next = agent
+        .turn(
+            TurnRequest::new("retry", "分析客户回款风险"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.status, Status::Completed, "{}", next.reason);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[1..]
+        .iter()
+        .any(|r| r.to_string().contains("超长原题")));
+    assert_eq!(agent.history().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn qwen_recounts_tool_round_then_audits_repairs_and_reaudits() {
+    let mock = Mock::new(vec![
+        tokenize(1200),
+        Script::calls(vec![("materials", json!({}))], "先列材料"),
+        tokenize(503000),
+        tokenize(491520),
+        Script::text("应核查回款。"),
+        tokenize(4200),
+        Script::text(REJECT),
+        tokenize(4300),
+        Script::text("应核查回款和存货库龄。"),
+        tokenize(4500),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let dir = root();
+    let mut agent = qwen_agent(&mock, dir.path());
+    let out = agent
+        .turn(
+            TurnRequest::new("review", "请分析客户回款和存货风险"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.text, "应核查回款和存货库龄。");
+    assert_eq!(out.timing.audit_calls, 2);
+    assert_eq!(out.timing.repair_calls, 1);
+    let r = mock.requests();
+    assert_eq!(r.len(), 11);
+    let mut before = r[2].clone();
+    let turns = before["messages"].as_array_mut().unwrap();
+    let call = turns.iter_mut().find(|v| v["role"] == "assistant").unwrap();
+    assert!(call.as_object_mut().unwrap().remove("reasoning").is_some());
+    assert_eq!(before, r[3]);
+    assert_eq!(r[3]["messages"], r[4]["messages"]);
+    assert_eq!(r[4]["max_tokens"], 32768);
+    assert_eq!(r[8]["max_tokens"], 32768);
+    assert_eq!(r[4]["thinking_token_budget"], 24576);
+    assert_eq!(r[8]["thinking_token_budget"], 24576);
+    // Thinking Qwen uses a prompt-level JSON protocol without response_format.
+    for (request, expected) in [(&r[6], "应核查回款。"), (&r[10], out.text.as_str())] {
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(request.get("response_format").is_none());
+        let packet: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert!(packet["protocol"].is_string());
+        assert_eq!(packet["draft"], expected);
+    }
+}
+
+#[tokio::test]
+async fn qwen_rejects_unmeasurable_inputs_and_over_budget_reviews() {
+    for script in [
+        Script::endpoint("/llm/tokenize", json!({})),
+        Script::endpoint(
+            "/llm/tokenize",
+            json!({"count":491520,"max_model_len":524287}),
+        ),
+    ] {
+        let mock = Mock::new(vec![script]).await;
+        let dir = root();
+        let mut agent = qwen_agent(&mock, dir.path());
+        let out = agent
+            .turn(
+                TurnRequest::new("invalid", "分析回款"),
+                CancellationToken::new(),
+                events().0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Failed);
+        assert_eq!(out.timing.primary_calls, 0);
+        assert_eq!(mock.requests().len(), 1);
+    }
+    let mock = Mock::new(vec![
+        tokenize(491000),
+        Script::text("应核对回款。"),
+        tokenize(491521),
+    ])
+    .await;
+    let dir = root();
+    let mut agent = qwen_agent(&mock, dir.path());
+    let out = agent
+        .turn(
+            TurnRequest::new("limit", "分析客户回款风险"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(out.audit.last(), Some(&AuditVerdict::Unavailable));
+    assert!(out.reason.contains("491521"), "{}", out.reason);
+    assert_eq!(mock.requests().len(), 3);
+}

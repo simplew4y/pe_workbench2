@@ -14,6 +14,10 @@ mod valuation;
 pub use publish::publish_report;
 pub use review_packet::{AuditPacket, AuditVerdict};
 pub use valuation::{explicit_capacity, explicit_margin};
+mod adjacent_ids;
+pub fn has_adjacent_ids(req: &VerifyRequest) -> bool {
+    !adjacent_ids::index(req).is_empty()
+}
 mod numbers;
 pub mod review_packet;
 pub mod views;
@@ -119,6 +123,7 @@ pub enum Code {
     UnverifiedUrl,
     StaleVersion,
     EvidenceMismatch,
+    AdjacentIdMismatch,
     InventedPremiseOrUnit,
     InventoryDenominator,
     TaxCashTiming,
@@ -300,6 +305,8 @@ fn evaluate(req: &VerifyRequest, mut ledger: evidence::Ledger) -> VerifyReport {
             "请返回面向用户的完整研究正文。",
         );
     }
+    let ids = adjacent_ids::index(req);
+    adjacent_ids::check(&req.draft, &ids, &mut report);
     accounting::coverage_ranking(&doc, &mut report);
     segment::check(&doc, req, &ledger.segment_margins, &mut report);
     valuation::check(&doc, &req.question, &mut report);
@@ -340,7 +347,8 @@ fn evaluate(req: &VerifyRequest, mut ledger: evidence::Ledger) -> VerifyReport {
         .used_facts()
         .into_iter()
         .partition(|f| f.kind == FactKind::SourceAnchor);
-    report.can_skip_llm_audit = closed
+    report.can_skip_llm_audit = ids.is_empty()
+        && closed
         && !req.report
         && all_bound
         && report.matched_anchors.is_empty()

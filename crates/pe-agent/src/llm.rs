@@ -50,6 +50,7 @@ pub(crate) struct TurnStream {
     pub start: Instant,
     pub report: bool,
     pub workbook_chat: bool,
+    pub full_revision_review: bool,
     pub timing: TurnTiming,
     pub events: EventSink,
     pub cancel: CancellationToken,
@@ -101,7 +102,7 @@ impl Reply {
             && !text.starts_with("<think>")
     }
 
-    pub fn history(&self, style: crate::ApiStyle) -> Value {
+    pub fn history(&self, config: &crate::AgentConfig) -> Value {
         let mut m = json!({"role":"assistant","content":self.content});
         if !self.calls.is_empty() {
             m["tool_calls"] = json!(self
@@ -110,8 +111,10 @@ impl Reply {
                 .map(|c| json!({"type":"function","id":c.id,"function":c.function}))
                 .collect::<Vec<_>>());
             // DeepSeek needs this field verbatim even across several rounds of tools.
-            if style == crate::ApiStyle::DeepSeek {
+            if config.wire_style() == crate::ApiStyle::DeepSeek {
                 m["reasoning_content"] = json!(self.reasoning);
+            } else if config.local_qwen4.as_ref().is_some_and(|q| q.is_autodl()) {
+                m["reasoning"] = json!(self.reasoning);
             }
         }
         m
@@ -317,7 +320,7 @@ impl Runtime {
                 let t = &state.timing;
                 let limit = if state.workbook_chat {
                     1 + t.revision_rounds.min(WORKBOOK_REVISIONS)
-                } else if state.report {
+                } else if state.report || (state.full_revision_review && t.revision_rounds == 1) {
                     2
                 } else {
                     1
@@ -384,7 +387,11 @@ impl Runtime {
             _ if matches!(phase, Phase::Primary | Phase::Repair(_))
                 && self.config.local_qwen4.is_some() =>
             {
-                crate::LocalQwen4::OUTPUT
+                self.config
+                    .local_qwen4
+                    .as_ref()
+                    .expect("configured Qwen4")
+                    .output_limit()
             }
             _ if matches!(phase, Phase::Inputs | Phase::AuditFormat) => 800,
             _ if phase == Phase::Reconcile => 1536,
@@ -438,7 +445,9 @@ impl Runtime {
             local.fit(&self.client, &mut body, state).await?;
             // vLLM counts reasoning and visible text against the same maximum.
             // Reserve space for the actual answer or verdict after context fitting.
-            if thinking
+            if local.is_autodl() && thinking && matches!(phase, Phase::Primary | Phase::Repair(_)) {
+                body["thinking_token_budget"] = json!(crate::LocalQwen4::AUTODL_THINKING);
+            } else if thinking
                 && (matches!(phase, Phase::Repair(_))
                     || req.tools.is_empty() && matches!(phase, Phase::Primary | Phase::Audit))
             {

@@ -67,6 +67,7 @@ pub struct Config {
     pub endpoint: String,
     pub api_key: Option<String>,
     pub qwen4: Option<LocalQwen4>,
+    pub default_model: Option<String>,
     pub enable_web: bool,
     pub public_dns_fallback: bool,
     pub scheduler_interval_ms: u64,
@@ -87,6 +88,7 @@ impl Default for Config {
             endpoint: "https://api.deepseek.com/chat/completions".into(),
             api_key: None,
             qwen4: None,
+            default_model: None,
             public_dns_fallback: true,
             enable_web: true,
             scheduler_interval_ms: 30000,
@@ -202,19 +204,41 @@ impl Config {
                 None
             }
         });
+        if let Some(base) = key("AUTODL_BASE_URL") {
+            anyhow::ensure!(
+                c.qwen4.is_none(),
+                "AUTODL_BASE_URL 与 PE_QWEN4_BASE_URL 只能配置一个"
+            );
+            c.qwen4 = Some(LocalQwen4::autodl(base.trim(), key("AUTODL_API_KEY"))?);
+        }
+        c.default_model = key("PE_DEFAULT_MODEL");
+        anyhow::ensure!(
+            c.default_model() == c.model
+                || (c.qwen4.is_some() && c.default_model() == LocalQwen4::MODEL),
+            "默认模型不可用"
+        );
         Ok(c)
+    }
+
+    fn default_model(&self) -> &str {
+        self.default_model.as_deref().unwrap_or(&self.model)
     }
 
     fn models(&self) -> Vec<Value> {
         let mut models = vec![json!({"id":self.model,"name":self.model,
             "thinkingLevels":chat::levels(&self.model)})];
-        if self.qwen4.is_some() {
-            models.push(json!({
-                "id":LocalQwen4::MODEL,"name":"Qwen4 35B A3B FP8","local":true,
+        if let Some(qwen) = &self.qwen4 {
+            let mut item = json!({
+                "id":LocalQwen4::MODEL,"name":"Qwen4 35B A3B FP8","local":!qwen.is_autodl(),
                 "thinkingLevels":chat::levels(LocalQwen4::MODEL),
-                "contextWindow":LocalQwen4::CONTEXT,"maxTokens":LocalQwen4::OUTPUT,
+                "contextWindow":LocalQwen4::CONTEXT,"maxTokens":qwen.output_limit(),
                 "maxConcurrent":LocalQwen4::CONCURRENCY
-            }));
+            });
+            if qwen.is_autodl() {
+                item["maxInputTokens"] = json!(LocalQwen4::AUTODL_INPUT);
+                item["maxThinkingTokens"] = json!(LocalQwen4::AUTODL_THINKING);
+            }
+            models.push(item);
         }
         models
     }
@@ -394,7 +418,7 @@ impl App {
                 ok(result)
             }
             ["api", "health"] if get => ok(
-                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.model,"model":self.config.model,"defaultThinkingLevel":chat::DEFAULT_THINKING_LEVEL,"models":self.config.models(),"copilotkitEnabled":false,"asyncChatAudit":false,"finalOnly":true}),
+                json!({"ok":true,"backend":"rust-pe-server","modelId":self.config.default_model(),"model":self.config.default_model(),"defaultThinkingLevel":chat::DEFAULT_THINKING_LEVEL,"models":self.config.models(),"copilotkitEnabled":false,"asyncChatAudit":false,"finalOnly":true}),
             ),
             ["api", "projects"] if get => ok(store::projects(self)?),
             ["api", "projects"] if post => ok(store::create(self, &payload(body).await?)?),
@@ -580,6 +604,46 @@ impl App {
 mod endpoint_auth_tests {
     use super::Config;
     use anyhow::Result;
+
+    #[test]
+    fn autodl_config_keeps_the_primary_route_and_separates_keys() -> Result<()> {
+        let env = |k: &str| match k {
+            "AUTODL_BASE_URL" => Some("https://gateway.example/llm/v1/".into()),
+            "AUTODL_API_KEY" => Some("autodl-test-key".into()),
+            "DEEPSEEK_API_KEY" => Some("primary-test-key".into()),
+            "PE_DEFAULT_MODEL" => Some(super::LocalQwen4::MODEL.into()),
+            _ => None,
+        };
+        let cfg = Config::parse([], env)?;
+        assert_eq!(cfg.default_model(), super::LocalQwen4::MODEL);
+        assert_eq!(cfg.api_key.as_deref(), Some("primary-test-key"));
+        let mut agent = pe_agent::AgentConfig::new(&cfg.data_dir, "test", "test");
+        cfg.qwen4.as_ref().unwrap().configure(&mut agent)?;
+        assert_eq!(
+            agent.endpoint,
+            "https://gateway.example/llm/v1/chat/completions"
+        );
+        assert_eq!(agent.api_key.as_deref(), Some("autodl-test-key"));
+        let models = cfg.models();
+        assert_eq!(models[0]["id"], "deepseek-flash");
+        assert_eq!(models[1]["maxInputTokens"], 491520);
+        assert_eq!(models[1]["maxTokens"], 32768);
+        assert!(!serde_json::to_string(&models)?.contains("test-key"));
+        for (name, value) in [
+            ("AUTODL_BASE_URL", "http://example.com/v1"),
+            ("AUTODL_API_KEY", ""),
+            ("PE_QWEN4_BASE_URL", "http://127.0.0.1:8008/v1"),
+            ("PE_DEFAULT_MODEL", "unknown"),
+        ] {
+            assert!(Config::parse([], |k| if k == name {
+                Some(value.into())
+            } else {
+                env(k)
+            })
+            .is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn custom_endpoint_never_inherits_the_official_key() -> Result<()> {

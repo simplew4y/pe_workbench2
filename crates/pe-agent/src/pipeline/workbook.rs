@@ -187,7 +187,7 @@ impl Turn {
                 continue;
             }
             remaining -= reply.calls.len();
-            messages.push(reply.history(self.rt.config.wire_style()));
+            messages.push(reply.history(&self.rt.config));
             let receipts = self.execute(reply.calls.into_values().collect()).await?;
             for r in receipts {
                 messages.push(json!({"role":"tool","tool_call_id":r.id,"content":serde_json::to_string(&r.result)?}));

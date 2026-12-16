@@ -484,7 +484,7 @@ impl ResearchAgent {
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout);
-        if config.local_qwen4.is_some() {
+        if config.local_qwen4.as_ref().is_some_and(|q| !q.is_autodl()) {
             client = client.no_proxy();
         }
         let client = client.build()?;

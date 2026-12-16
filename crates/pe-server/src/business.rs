@@ -57,7 +57,7 @@ pub fn session(c: &Connection, a: &App, title: &str, existing: &Value) -> Result
     let at = store::now(c)?;
     c.execute(
         "INSERT INTO web_sessions VALUES(?,?,?,?,?,?)",
-        params![id, title, a.config.model, "off", at, at],
+        params![id, title, a.config.default_model(), "off", at, at],
     )?;
     Ok(id)
 }

@@ -165,8 +165,23 @@ pub(crate) async fn run(
     // Keep the origin, the latest exchange and the most relevant remaining
     // exchange. No untrusted text is added to prior_answers or prior_views.
     let prior_unverified = research::journal::select_dialogue(dialogue, &turn.question);
-    let context_rows =
+    let mut context_rows =
         research::journal::window(&history, &turn.question, &prior_unverified, offset);
+    // A rejected overlong prompt stays in session history but must not
+    // overflow the next AutoDL request or its independent review.
+    let autodl = rt
+        .config
+        .local_qwen4
+        .as_ref()
+        .is_some_and(|q| q.is_autodl());
+    if autodl {
+        context_rows.retain(|&i| {
+            let h = &history[i];
+            !(h["model"] == crate::LocalQwen4::MODEL
+                && h["status"] == "failed"
+                && h["text"].as_str().is_none_or(str::is_empty))
+        });
+    }
     let context: Vec<_> = context_rows.iter().map(|&i| &history[i]).collect();
     let prior_turn_numbers = if context_rows.len() == completed_turns {
         vec![]
@@ -286,6 +301,7 @@ pub(crate) async fn run(
     let mut t = Turn {
         rt: rt.clone(),
         stream: TurnStream {
+            full_revision_review: autodl || pe_verify::has_adjacent_ids(&req),
             report,
             workbook_chat: rt.config.recheck_workbooks
                 && !report
@@ -871,7 +887,7 @@ impl Turn {
                 break;
             }
             ensure!(!schemas.is_empty(), "工具循环超出上限");
-            msgs.push(reply.history(rt.config.wire_style()));
+            msgs.push(reply.history(&rt.config));
             let receipts = self.execute(reply.calls.into_values().collect()).await?;
             let mut formal = None;
             for r in receipts {
@@ -997,6 +1013,18 @@ impl Turn {
     fn accept_revision(&mut self, body: String) -> Result<()> {
         let text = crate::official::cite_copies(&self.req, body);
         let checked = self.check_text(&text);
+        // An independent reviewer can misattribute a number even when the
+        // source is present. Re-review the original if the edit breaks its IDs.
+        if self.stream.full_revision_review
+            && self.out.verification.blocking_issues.is_empty()
+            && !checked.blocking_issues.is_empty()
+            && checked
+                .blocking_issues
+                .iter()
+                .all(|f| f.code == Code::AdjacentIdMismatch)
+        {
+            return Ok(());
+        }
         self.adopt_revision(text, checked)
     }
     fn adopt_revision(&mut self, text: String, checked: VerifyReport) -> Result<()> {
@@ -1417,7 +1445,7 @@ impl Turn {
                 self.out.verification.blocking_issues.is_empty(),
                 "终稿仍有本地核验疑点"
             );
-            if self.req.report {
+            if self.req.report || self.stream.full_revision_review {
                 verdict = self.review().await?;
             }
         }

@@ -597,3 +597,66 @@ fn local_endpoint_does_not_inherit_the_default_key() -> Result<()> {
     assert!(cfg.api_key.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn autodl_default_and_deepseek_switch_keep_separate_requests() -> Result<()> {
+    let count = || {
+        Script::endpoint(
+            "/llm/tokenize",
+            json!({"count":491520,"max_model_len":524288}),
+        )
+    };
+    let gateway = Mock::new(vec![
+        count(),
+        Script::text("应核对回款。"),
+        count(),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let base = format!(
+        "{}/llm/v1",
+        gateway.endpoint.trim_end_matches("/chat/completions")
+    );
+    let a = Server::configured(
+        vec![Script::text("应核对客户账龄。"), Script::text(APPROVE)],
+        |cfg| {
+            cfg.qwen4 = Some(LocalQwen4::autodl(&base, Some("test-value".into())).unwrap());
+            cfg.default_model = Some(LocalQwen4::MODEL.into());
+        },
+    )
+    .await?;
+    let health = a.get("/api/health").await?;
+    assert_eq!(health["model"], LocalQwen4::MODEL);
+    assert_eq!(health["models"][1]["maxInputTokens"], 491520);
+    assert_eq!(health["models"][1]["local"], false);
+    let id = a.session().await?;
+    let mut stream = a.events(Some(&id)).await?;
+    assert_eq!(a.state(&id).await?["model"], LocalQwen4::MODEL);
+    a.send(&id, "概括回款风险。").await?;
+    assert_eq!(
+        stream.until("turn.delivered").await?["record"]["text"],
+        "应核对回款。"
+    );
+    assert!(a.mock.requests().is_empty());
+    a.post(
+        &format!("/api/sessions/{id}/model"),
+        json!({"model":"deepseek-flash"}),
+    )
+    .await?
+    .error_for_status()?;
+    a.send(&id, "概括账龄风险。").await?;
+    assert_eq!(
+        stream.until("turn.delivered").await?["record"]["text"],
+        "应核对客户账龄。"
+    );
+    let q = gateway.requests();
+    assert_eq!(q.len(), 4);
+    assert_eq!(q[1]["max_tokens"], 32768);
+    assert_eq!(q[1]["thinking_token_budget"], 24576);
+    let d = a.mock.requests();
+    assert_eq!(d.len(), 2);
+    assert!(d
+        .iter()
+        .all(|r| r["model"] == "deepseek-flash" && r.get("chat_template_kwargs").is_none()));
+    Ok(())
+}
