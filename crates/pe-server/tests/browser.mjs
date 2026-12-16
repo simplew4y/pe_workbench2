@@ -7,6 +7,13 @@ const official='https://www1.hkexnews.hk/listedco/listconews/sehk/2025/0408/2025
 const browser=await openChrome();
 try {
   const {page,errors,requests,outside}=await localPage(browser,base);
+  // Keep the optional tracking panel pending until the first real click.
+  let unlock;
+  const pending=new Promise(resolve=>{unlock=resolve;});
+  await page.route(url=>url.pathname==='/api/trackings',async route=>{
+    await pending;
+    await route.fallback();
+  },{times:1});
   const ready=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/sessions' && r.request().method()==='POST');
   await page.goto(base,{waitUntil:'domcontentloaded'});await ready;
   await page.locator('#fileInput').setInputFiles([
@@ -16,6 +23,7 @@ try {
   ]);
   await page.locator('#nextActions [data-next-action]').filter({hasText:'形成投资框架'}).click();
   const prompt = await page.locator('#input').inputValue();
+  unlock();
   assert.match(prompt, /请解读估值模型 `甲公司经营简表\.xlsx`/);
   assert.doesNotMatch(prompt, /undefined/);
   await page.locator('#input').fill('请分析应收风险，引用附件物理页。');await page.locator('#sendBtn').click();

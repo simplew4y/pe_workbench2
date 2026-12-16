@@ -1012,6 +1012,9 @@ async function init() {
     }
   });
 
+  // An attachment can render a suggestion while optional panels are
+  // still loading. Bind its click handler before the first refresh.
+  window.NextActions?.init?.();
   await boot();
   try {
     await window.Tracking?.init?.();
@@ -1023,7 +1026,7 @@ async function init() {
   } catch {
     /* the watch panel reports its own error */
   }
-  window.NextActions?.init?.();
+  window.NextActions?.refresh?.();
 
   // deep links: #file=<id>, #task=<id>
   const heavy = location.hash.match(/^#(file|task)=(.+)$/);
