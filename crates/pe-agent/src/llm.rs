@@ -15,7 +15,7 @@ pub(crate) enum Phase {
     Primary,
     /// Zero starts a revision. Subsequent steps consume read-only tool results.
     Repair(u8),
-    Reconcile,
+    Reconcile(usize),
     Audit,
     AuditFormat,
     Compression,
@@ -35,6 +35,7 @@ fn reconcile_budget(local: bool, limit: u64) -> Duration {
 fn reconciliation_is_bounded_for_every_backend() {
     assert_eq!(reconcile_budget(false, 1536).as_secs(), 12);
     assert_eq!(reconcile_budget(true, 1536).as_secs(), 45);
+    assert_eq!(reconcile_budget(true, 2048).as_secs(), 58);
     assert_eq!(reconcile_budget(true, 65536).as_secs(), 60);
     assert_eq!(reconcile_budget(true, 16).as_secs(), 12);
 }
@@ -44,7 +45,7 @@ impl Phase {
             Self::Inputs => "inputs",
             Self::Primary => "primary",
             Self::Repair(_) => "repair",
-            Self::Reconcile => "reconcile",
+            Self::Reconcile(_) => "reconcile",
             Self::Audit => "audit",
             Self::AuditFormat => "audit_format",
             Self::Compression => "compression",
@@ -55,7 +56,7 @@ impl Phase {
             Self::Inputs => &mut t.intent_calls,
             Self::Primary => &mut t.primary_calls,
             Self::Repair(_) => &mut t.repair_calls,
-            Self::Reconcile => &mut t.reconcile_calls,
+            Self::Reconcile(_) => &mut t.reconcile_calls,
             Self::Audit => &mut t.audit_calls,
             Self::AuditFormat => &mut t.audit_format_calls,
             Self::Compression => &mut t.compression_calls,
@@ -384,7 +385,7 @@ impl Runtime {
                     "审校格式仅允许一次非思考模式修复"
                 );
             }
-            Phase::Reconcile => {
+            Phase::Reconcile(_) => {
                 let t = &state.timing;
                 ensure!(
                     !state.report
@@ -412,7 +413,13 @@ impl Runtime {
                     .output_limit()
             }
             _ if matches!(phase, Phase::Inputs | Phase::AuditFormat) => 800,
-            _ if phase == Phase::Reconcile => 1536,
+            _ if matches!(phase, Phase::Reconcile(_)) => {
+                if self.config.local_qwen4.is_some() {
+                    2048
+                } else {
+                    1536
+                }
+            }
             ThinkingLevel::Off if phase == Phase::Audit => 8192,
             ThinkingLevel::Off => 4096,
             ThinkingLevel::Low | ThinkingLevel::High => 16_384,
@@ -442,10 +449,16 @@ impl Runtime {
         // same strict JSON parser still validates every audit and input result.
         if matches!(
             phase,
-            Phase::Audit | Phase::Inputs | Phase::AuditFormat | Phase::Reconcile
+            Phase::Audit | Phase::Inputs | Phase::AuditFormat | Phase::Reconcile(_)
         ) && !(style == crate::ApiStyle::Qwen && thinking)
         {
             body["response_format"] = json!({"type":"json_object"});
+        }
+        // vLLM supports constrained JSON decoding with thinking off.
+        // Keep provider-specific options out of other backends and phases.
+        if let (Phase::Reconcile(count), Some(_)) = (phase, &self.config.local_qwen4) {
+            body["response_format"] = crate::revision::response_format(count);
+            body["temperature"] = json!(0);
         }
         if !req.tools.is_empty() {
             body["tools"] = json!(req.tools);
@@ -485,7 +498,7 @@ impl Runtime {
         let mut retries = 0;
         // The answer is already usable. Bound the whole follow-up check,
         // including transport retries, instead of timing each attempt afresh.
-        let deadline = (phase == Phase::Reconcile).then(|| {
+        let deadline = matches!(phase, Phase::Reconcile(_)).then(|| {
             Instant::now()
                 + reconcile_budget(
                     self.config.local_qwen4.is_some(),
@@ -597,7 +610,7 @@ impl Runtime {
             // These stages reject unfinished candidates in their own parsers.
             if matches!(
                 phase,
-                Phase::Audit | Phase::AuditFormat | Phase::Compression | Phase::Reconcile
+                Phase::Audit | Phase::AuditFormat | Phase::Compression | Phase::Reconcile(_)
             ) && d.reply.finish != "stop"
             {
                 return Ok(());
@@ -655,7 +668,7 @@ impl Runtime {
             Phase::Audit => (&mut t.stage_tokens.audit, &mut t.audit_ms),
             Phase::AuditFormat => (&mut t.stage_tokens.audit_format, &mut t.audit_format_ms),
             Phase::Repair(_) => (&mut t.stage_tokens.repair, &mut t.repair_ms),
-            Phase::Reconcile => (&mut t.stage_tokens.reconcile, &mut t.reconcile_ms),
+            Phase::Reconcile(_) => (&mut t.stage_tokens.reconcile, &mut t.reconcile_ms),
             Phase::Compression => (&mut t.stage_tokens.compression, &mut t.compression_ms),
         };
         *ms += started.elapsed().as_millis() as u64;

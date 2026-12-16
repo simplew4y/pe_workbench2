@@ -20,6 +20,46 @@ const INSTRUCTION: &str = concat!(
     "reason 用一句简短中文说明依据，未解决要指出具体疑点，不复述旧稿、编号或内部过程。"
 );
 
+// Shape is not approval. parse() still verifies distinct IDs, public
+// reasons, complete quotes and the identity of the revision.
+pub(crate) fn response_format(count: usize) -> Value {
+    // Avoid compiling an unbounded grammar for a malformed review.
+    if !(1..=32).contains(&count) {
+        return json!({"type":"json_object"});
+    }
+    let ids: Vec<usize> = (1..=count).collect();
+    let item = json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "id":{"type":"integer","enum":ids},
+            "state":{"type":"string","enum":["fixed","removed","open","uncertain"]},
+            "quote":{"type":"string","maxLength":100},
+            "reason":{"type":"string","maxLength":160}
+        },
+        "required":["id","state","quote","reason"]
+    });
+    json!({"type":"json_schema","json_schema":{
+        "name":"revision_check","strict":true,"schema":{
+            "type":"object","additionalProperties":false,"required":["checks"],
+            "properties":{"checks":{"type":"array","items":item,"minItems":count,"maxItems":count}}
+        }
+    }})
+}
+
+#[test]
+fn decoder_shape_never_substitutes_for_semantic_validation() {
+    let format = response_format(3);
+    let array = &format["json_schema"]["schema"]["properties"]["checks"];
+    assert_eq!(array["minItems"], 3);
+    assert_eq!(array["maxItems"], 3);
+    assert_eq!(array["items"]["properties"]["id"]["enum"], json!([1, 2, 3]));
+    assert_eq!(response_format(33)["type"], "json_object");
+    let p = json!({"id":1,"state":"fixed","quote":"已经完成","reason":"已说明进度。"});
+    assert!(parse(&json!({"checks":[p,p]}).to_string(), 2, "已经完成。").is_none());
+    let checked = parse(&json!({"checks":[p]}).to_string(), 1, "进度未知。").unwrap();
+    assert_eq!(checked[0].state, State::Uncertain);
+}
+
 fn packet(question: &str, issues: &[String], revision: &str) -> String {
     let issues = issues
         .iter()
@@ -158,7 +198,7 @@ impl Runtime {
         let response = self
             .request(
                 Request {
-                    phase: Phase::Reconcile,
+                    phase: Phase::Reconcile(issues.len()),
                     level: ThinkingLevel::Off,
                     messages: &messages,
                     tools: &[],

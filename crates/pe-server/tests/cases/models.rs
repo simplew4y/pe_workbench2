@@ -455,7 +455,14 @@ async fn local_repair_can_return_a_full_length_answer() -> Result<()> {
         false
     );
     assert!(requests[2].get("thinking_token_budget").is_none());
-    assert_eq!(requests[3]["max_tokens"], 1536);
+    assert_eq!(requests[3]["max_tokens"], 2048);
+    assert_eq!(requests[3]["temperature"], 0);
+    assert_eq!(requests[3]["response_format"]["type"], "json_schema");
+    assert_eq!(
+        requests[3]["response_format"]["json_schema"]["schema"]["properties"]["checks"]["minItems"],
+        1
+    );
+    assert!(requests[2].get("response_format").is_none());
     Ok(())
 }
 
