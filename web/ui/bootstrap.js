@@ -6,6 +6,8 @@ import {
   approvalCardHTML,
   renderToolPresentation,
 } from './tool-renderers/registry.js';
+import { projectSubtitle } from './project-groups.js';
+import { projectMenuHTML, toggleProjectGroup } from './project-menu.js';
 import { initScenarios } from './chat/scenarios.js';
 import { api, uploadFile, withProject } from './api/client.js';
 import {
@@ -123,14 +125,7 @@ function renderSessions() {
 function renderProjectMenu() {
   const list = $('#projectMenuList');
   if (!list) return;
-  list.innerHTML = state.projects.length
-    ? state.projects.map(p => `
-      <button class="menu-item proj-item${p.id === state.project.id ? ' is-on' : ''}" data-project="${esc(p.id)}" data-accent="${esc(p.accent || 'slate')}" role="menuitem">
-        <span class="proj-mark" aria-hidden="true">${esc((p.name || '项').trim().slice(0, 1))}</span>
-        <span class="proj-text"><span class="proj-name">${esc(p.name)}</span><span class="proj-note">${esc(p.note || '项目')}</span></span>
-        <span class="proj-check" aria-hidden="true">${icon('check', 12)}</span>
-      </button>`).join('')
-    : `<div class="sess-empty">还没有项目</div>`;
+  list.innerHTML = projectMenuHTML(state.projects, state.project.id);
 }
 
 function renderAllChrome() {
@@ -139,7 +134,7 @@ function renderAllChrome() {
   $('#docTitle').textContent = title;
   $('#docSpace').textContent = state.project.name;
   $('#wsName').textContent = state.project.name;
-  $('#wsSub').textContent = state.project.note || '项目';
+  $('#wsSub').textContent = projectSubtitle(state.project);
   document.title = `${title} · ${state.project.name} — Workbench`;
   renderProjectMenu();
   renderModelSettings();
@@ -902,6 +897,8 @@ async function init() {
     toggleMenu($('#wsMenu'), $('#workspaceBtn'));
   });
   $('#wsMenu').addEventListener('click', e => {
+    const group = e.target.closest('[data-project-group]');
+    if (group) return toggleProjectGroup(group);
     const item = e.target.closest('[data-project]');
     if (!item) return;
     void switchProject(item.dataset.project).catch(error => toast(error.message || '切换项目失败'));

@@ -120,6 +120,22 @@ svg{display:block}
 .proj-note{font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .proj-check{margin-left:auto;color:var(--ink);flex:none;opacity:0}
 .proj-item.is-on .proj-check{opacity:1}
+.ws-menu:has(.proj-folder){right:auto;width:min(330px,calc(100vw - 24px))}
+.ws-menu-list>*{flex:none}
+.proj-section{margin:4px 4px 0;padding:10px 4px 4px;border-top:1px solid var(--line)}
+.proj-toggle{gap:6px;min-height:34px}
+.proj-toggle .i{width:14px;height:14px;color:var(--muted)}
+.proj-toggle[aria-expanded="true"] .i{transform:rotate(90deg)}
+.proj-count{flex:none;margin-left:auto;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.proj-children{margin-left:14px;padding-left:4px;border-left:1px solid var(--line)}
+.proj-folder:has(.is-on)>.proj-toggle{color:var(--green-fg);font-weight:500}
+.proj-folder:has(.is-on)>.proj-toggle[aria-expanded="false"] .proj-count::before{
+  content:"";display:inline-block;vertical-align:2px;width:5px;height:5px;margin-right:6px;background:var(--green-fg);border-radius:50%
+}
+.proj-task{gap:6px;min-height:32px}
+.proj-task.is-on{background:var(--green-bg)}
+.proj-task.is-on .proj-check{color:var(--green-fg)}
+.proj-code{flex:none;min-width:40px;font-size:11px;font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
 .menu-sep{height:1px;background:var(--line);margin:4px 4px}
 .ws-menu .menu-sep{flex:none}
 .ws-new{flex:none;color:var(--ink-2)}
