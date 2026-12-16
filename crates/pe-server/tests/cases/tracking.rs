@@ -858,7 +858,11 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
             )],
             "交付副本",
         ));
-        scripts.push(Script::text("请核对文件中的经营假设。"));
+        scripts.push(Script::text(if target == "restored.xlsx" {
+            "已另存《restored.xlsx》，调整版《model-v2.xlsx》保留。"
+        } else {
+            "请核对文件中的经营假设。"
+        }));
         scripts.push(Script::text(APPROVE));
     }
     let a = Server::start(scripts).await?;
@@ -912,6 +916,14 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
             assert_eq!(receipt["priorCopy"]["matchesReceipt"], true);
         }
         let snapshot = a.state(&s).await?;
+        if index > 0 {
+            let msg = &snapshot["messages"][index * 2 + 1];
+            assert_eq!(msg["status"], "completed");
+            assert_eq!(
+                msg["text"],
+                "已另存《restored.xlsx》，调整版《model-v2.xlsx》保留。"
+            );
+        }
         assert_eq!(
             snapshot["messages"][index * 2 + 1]["workbookCopy"]["target"],
             *target

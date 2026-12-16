@@ -21,6 +21,17 @@ use std::{
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+fn export_label(v: &Value) -> Option<&str> {
+    let target = field(v, "target");
+    let sha = field(v, "sha256");
+    (target.ends_with(".xlsx")
+        && !target.contains(['/', '\\'])
+        && !field(v, "approvalId").is_empty()
+        && sha.len() == 64
+        && sha.bytes().all(|ch| ch.is_ascii_hexdigit()))
+    .then_some(target)
+}
+
 pub(crate) fn valid_receipt(t: &Receipt) -> bool {
     let v = &t.result;
     t.ok && !t.partial
@@ -696,24 +707,36 @@ impl Ledger {
             return;
         }
         if t.name == "workbook_copy" {
-            let target = field(v, "target");
+            let Some(target) = export_label(v) else {
+                return;
+            };
             if t.args["file"] == file
                 && t.args["target"] == target
                 && file != target
-                && target.ends_with(".xlsx")
-                && !target.contains(['/', '\\'])
                 && v["path"] == format!("exports/{target}")
                 && v["status"] == "applied"
                 && v["applied"] == true
-                && !field(v, "approvalId").is_empty()
-                && field(v, "sha256").len() == 64
-                && field(v, "sha256").bytes().all(|ch| ch.is_ascii_hexdigit())
                 && r.materials.get(file).is_some_and(|m| {
                     v["version"].as_u64() == Some(u64::from(m.version))
                         && v["baseSha256"] == m.sha256
                 })
             {
                 self.exports.insert(target.to_owned());
+                // The host checks the earlier file digest against its original
+                // delivery on restore. Use that receipt for the name only.
+                let prior = &v["priorCopy"];
+                if v["restored"] == true
+                    && v["restoredFromBase"] == true
+                    && v["sha256"] == v["baseSha256"]
+                    && prior["matchesReceipt"] == true
+                    && prior["approvalId"] != v["approvalId"]
+                {
+                    if let Some(name) =
+                        export_label(prior).filter(|name| *name != file && *name != target)
+                    {
+                        self.exports.insert(name.to_owned());
+                    }
+                }
             }
             return;
         }

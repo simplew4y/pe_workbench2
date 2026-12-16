@@ -1161,3 +1161,57 @@ fn targeted_reread_respects_qualified_ranges_and_never_guesses_between_books() {
         );
     }
 }
+
+#[test]
+fn restoring_a_copy_can_refer_to_the_matched_prior_delivery_by_name_only() {
+    let base = "a".repeat(64);
+    let prior = "b".repeat(64);
+    let copy = Receipt {
+        name: "workbook_copy".into(),
+        ok: true,
+        args: json!({"file":"输入.xlsx","target":"恢复.xlsx"}),
+        result: json!({"applied":true,"status":"applied","file":"输入.xlsx","version":2,
+            "approvalId":"undo","baseSha256":base,"sha256":base,"target":"恢复.xlsx",
+            "path":"exports/恢复.xlsx","restored":true,"restoredFromBase":true,
+            "priorCopy":{"approvalId":"edit","target":"变更 v8.xlsx","sha256":prior,"matchesReceipt":true}}),
+        ..Default::default()
+    };
+    let run = |receipt: Receipt, draft: &str| {
+        verify_draft(&VerifyRequest {
+            question: "另存一份，保留对照版。".into(),
+            draft: draft.into(),
+            materials: [(
+                "输入.xlsx".to_owned(),
+                Material {
+                    version: 2,
+                    sha256: base.clone(),
+                },
+            )]
+            .into(),
+            evidence: vec![receipt],
+            ..Default::default()
+        })
+    };
+    let claim = "《恢复.xlsx》已交付，未覆盖《变更 v8.xlsx》。";
+    let valid = run(copy.clone(), claim);
+    assert!(valid.blocking_issues.is_empty(), "{valid:?}");
+    assert!(valid.verified_facts.is_empty());
+    assert!(blocked(
+        &run(copy.clone(), "[变更 v8.xlsx]明细!B2=20。"),
+        Code::UnknownCell
+    ));
+    for (ptr, v) in [
+        ("/restored", json!(false)),
+        ("/restoredFromBase", json!(false)),
+        ("/priorCopy/matchesReceipt", json!(false)),
+        ("/priorCopy/target", json!("错误.xlsx")),
+        ("/priorCopy/sha256", json!("bad")),
+        ("/priorCopy/approvalId", json!("undo")),
+        ("/baseSha256", json!(prior)),
+        ("/sha256", json!(prior)),
+    ] {
+        let mut bad = copy.clone();
+        *bad.result.pointer_mut(ptr).unwrap() = v;
+        assert!(blocked(&run(bad, claim), Code::EvidenceMismatch), "{ptr}");
+    }
+}
