@@ -491,6 +491,8 @@ function messageHTML(m, { openGroups } = {}) {
         ${delivered ? researchTrail(qualified ? {readingNotes:m.readingNotes} : m) : ''}
         ${framework}
         ${reports}
+        ${!isUser && m.workbookCopy?.applied && m.workbookCopy.path ?
+          `<div class="question-files"><span>已核验副本</span><a class="question-file" download href="${esc(withProject('/api/file?path='+encodeURIComponent(m.workbookCopy.path)))}">${icon('download',14)}<span>${esc(m.workbookCopy.target)}</span></a></div>` : ''}
       </div>
     </article>`;
 }
