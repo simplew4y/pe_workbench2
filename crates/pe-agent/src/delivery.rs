@@ -62,7 +62,7 @@ pub fn model_failure_message(out: &Value) -> Option<String> {
         return Some(message.to_owned());
     };
     let provider = match out["model"].as_str() {
-        Some(crate::LocalQwen4::MODEL) => "本机 Qwen4",
+        Some(crate::LocalQwen4::MODEL) => "Qwen4",
         Some(id) if id.starts_with("deepseek") => "DeepSeek API",
         _ => "模型 API",
     };

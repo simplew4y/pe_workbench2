@@ -50,6 +50,9 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 | `PE_DATA_DIR` | `data_rs/` | 项目数据、SQLite、材料与导出 |
 | `PE_WEB_DIR` | `web/` | 静态前端目录 |
 | `PE_MODEL` | `deepseek-flash` | 上游接受的模型 ID |
+| `AUTODL_BASE_URL` | 未设置 | 可选 Qwen4 的 API 基址，例如 `https://your-gateway.example/llm/v1`，服务自动追加 `/chat/completions` |
+| `AUTODL_API_KEY` | 未设置 | 只用于 AutoDL，除本机回环端点外必填 |
+| `PE_DEFAULT_MODEL` | 同 `PE_MODEL` | 新会话的默认模型，可设为已配置的 `qwen4-35b-a3b-fp8` |
 | `PE_QWEN4_BASE_URL` | 未设置 | 可选本机 vLLM 服务，如 `http://127.0.0.1:8008/v1`。仅允许 HTTP 回环地址。 |
 | `PE_API_STYLE` | `auto` | 根据模型 ID 的末段判断请求格式，以 `deepseek`、`qwen` 开头时使用相应格式，其他名称采用通用格式。也可指定 `deepseek`、`qwen` 或 `openai`。 |
 | `PE_ENDPOINT` | `https://api.deepseek.com/chat/completions` | OpenAI 兼容聊天接口的完整 URL，包括路径 |
@@ -71,11 +74,25 @@ python -m pip install --no-index --find-links "$WHEELHOUSE" -r runtime/requireme
 
 ### 按会话使用本地 Qwen4
 
-配置 `PE_QWEN4_BASE_URL` 并重启服务后，点击工作台右上角的模型名即可切换。新会话仍使用 `PE_MODEL`，切换只影响当前会话后续轮次。主回答、工具调用和审校共用所选服务。若关闭本机服务，请把使用该模型的会话手动切换回默认模型。
+配置 `PE_QWEN4_BASE_URL` 并重启服务后，点击工作台右上角的模型名即可切换。未设置 `PE_DEFAULT_MODEL` 时新会话仍使用 `PE_MODEL`，切换只影响当前会话后续轮次。主回答、工具调用和审校共用所选服务。若关闭本机服务，请把使用该模型的会话手动切换回默认模型。
 
 本机配置对应 `qwen4-35b-a3b-fp8`，使用 vLLM 的 `chat_template_kwargs.enable_thinking`，支持关闭和高两档。总上下文为 524,288 token，主回答最多生成 65,536 token，包含思考。较大的请求会先用同一实例的 `/tokenize` 计算输入，按剩余空间减少生成上限，输入占满窗口时提示用户缩短输入。辅助步骤保留各自的输出限制。单个工作台实例同时最多向该模型发出两次生成请求。默认服务的 API 密钥不会转发给本地模型。
 
 模型接口报错时，会话显示 HTTP 状态和分类后的原因。服务只对部分常见错误做识别，不向页面转发上游原始响应体。
+
+### 按会话使用 AutoDL Qwen4
+
+在 `.env.local` 中填写 `AUTODL_BASE_URL` 和 `AUTODL_API_KEY`，保留主端点及 DeepSeek 密钥。AutoDL 和 `PE_QWEN4_BASE_URL` 使用同一模型 ID，请只配置其中一个。可将 `PE_DEFAULT_MODEL` 设为 `qwen4-35b-a3b-fp8`，让新会话默认使用已配置的 Qwen4。切换模型后，历史问答和材料会随请求发给选中的模型。
+
+AutoDL Qwen4 的 512K 窗口按单次模型请求计算。输入最多 480K（491,520 token），主回答和修订为思考与正文合计保留 32K（32,768 token）。开启思考时，主回答和修订使用 vLLM 的 `thinking_token_budget`，思考最多 24K，至少留下 8K 空间给正文。思考少用的部分仍可用于正文。独立审校和压缩沿用各自的生成限制。多次工具调用和审校的累计 token 可以超过单次窗口。`/api/health` 的 Qwen4 条目用 `contextWindow`、`maxInputTokens`、`maxTokens` 分别表示窗口、输入上限和生成上限。
+
+每次生成前，工作台通过同一网关的 vLLM `/tokenize` 接口核对完整请求，包括历史、工具定义、工具结果和聊天模板。例如，基址 `https://your-gateway.example/llm/v1` 对应的分词地址为 `https://your-gateway.example/llm/tokenize`。若服务端窗口更小，输入上限相应降低。工具调用后超限会先移除本轮工具消息附带的旧推理内容再计数，保留原文和工具证据。仍超限时请缩短输入、减少材料或新建会话。分词服务不可用时会提示错误。DeepSeek 保持原有请求方式和预算。
+
+### 审校与原文核对
+
+当问题点名主体并要求查找记录左侧或右侧的数字编号时，工作台会从当前和历史用户原文中核对相邻位置。记录应独占一行，以“字段名：主体名”开头，可带【标签】。左侧取上一非空行末尾的数字串，右侧取下一非空行开头的数字串。编号保留前导零。方向不明或同名记录有冲突时，交由独立审校判断。
+
+初稿、自动修订和压缩均会核对已定位的编号。独立审校和修订都能看到原文提取的对应关系。如果修订使原本正确的编号错位或缺失，工作台保留原稿并再次独立审校，复审未通过时不会标记为已核验。
 
 ## 构建与测试
 

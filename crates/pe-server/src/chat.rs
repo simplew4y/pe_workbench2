@@ -32,7 +32,7 @@ fn selected<'a>(a: &'a App, model: &str) -> Result<Option<&'a LocalQwen4>> {
             .qwen4
             .as_ref()
             .map(Some)
-            .ok_or_else(|| bad("本机 Qwen4 未启用，请切换会话模型"))
+            .ok_or_else(|| bad("Qwen4 未启用，请切换会话模型"))
     } else {
         Err(bad("未知模型，请重新选择"))
     }
@@ -44,7 +44,7 @@ fn settings<'a>(a: &'a App, v: &'a Value, old: &'a Value) -> Result<(&'a str, &'
         .or_else(|| old.get("model"))
         .map(|id| id.as_str().ok_or_else(|| bad("模型 ID 须为文本")))
         .transpose()?
-        .unwrap_or(&a.config.model);
+        .unwrap_or_else(|| a.config.default_model());
     selected(a, model)?;
     let explicit = v.get("thinkingLevel").or_else(|| v.get("thinkingMode"));
     let level = explicit
@@ -806,6 +806,9 @@ fn submit_inner(
         qwen.configure(&mut config)?;
         config.audit_thinking = level;
         config.report_repair_thinking = level;
+        if qwen.is_autodl() {
+            config.repair_thinking = level;
+        }
     } else {
         config.endpoint = a.config.endpoint.clone();
         config.model = a.config.model.clone();
