@@ -196,9 +196,15 @@ fn metric(s: &str) -> &'static str {
     ""
 }
 fn cell_value(f: &Fact, n: &Number) -> bool {
-    // An address with an unqualified equality denotes the raw cell value.
+    // A single explicitly cited cell can be quoted at display precision.
+    // Keep the exact source value in the ledger. A rounded scalar cannot
+    // establish a rate, unit, an integer count or a zero balance.
     if n.unit == Unit::Unknown {
         f.value == n.value
+            || (f.unit == Unit::Unknown
+                && n.places > 0
+                && !n.value.is_zero()
+                && numbers::rounded(f.value, n))
     } else {
         numbers::matches(f.value, f.unit, n)
     }

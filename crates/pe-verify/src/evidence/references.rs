@@ -236,11 +236,16 @@ impl Ledger {
                                     format!("{file} {loc} 缺少可复算的数值。"),
                                 );
                             } else if observed.all(|f| !super::cell_value(f, &n)) {
-                                out.block(
-                                    Code::EvidenceMismatch,
-                                    claim,
-                                    format!("所列值与 {file} {loc} 已读取的原值不符。"),
-                                );
+                                let correction = if let Some(fact) = self.facts.iter().find(|f|
+                                    &f.file == file && f.locator == loc
+                                        && f.unit == pe_core::Unit::Unknown
+                                        && n.unit != pe_core::Unit::Unknown
+                                        && numbers::rounded(f.value, &n)) {
+                                    format!("{file} {loc} 的原始数值为 {}，回执未确认所列单位。请将原表读数和有依据的单位说明分开。",fact.value)
+                                } else {
+                                    format!("所列值与 {file} {loc} 已读取的原值不符。")
+                                };
+                                out.block(Code::EvidenceMismatch,claim,correction);
                             }
                         }
                     }

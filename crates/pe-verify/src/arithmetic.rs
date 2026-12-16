@@ -586,12 +586,8 @@ pub(crate) fn verify(
                 &text[begin..tail + n.end],
                 format!(
                     "复算应为 {}{}（精确值 {}）",
-                    want.round_dp(if show_percent {
-                        n.places.max(2)
-                    } else {
-                        n.places
-                    })
-                    .normalize(),
+                    // Use the same midpoint convention as the comparison.
+                    numbers::display(want, n.places).normalize(),
                     if show_percent { "%" } else { "" },
                     want.normalize()
                 ),

@@ -1090,3 +1090,50 @@ fn only_an_applied_copy_can_be_named_and_it_never_proves_a_cell() {
         );
     }
 }
+
+#[test]
+fn quoted_raw_decimals_use_written_precision_without_inventing_units() {
+    let mut receipt = book("跟踪.xlsx", "数据");
+    receipt.result["cells"][0]["unit"] = json!("Unknown");
+    receipt.result["cells"][0]["value"] = json!("-1045.2450000000001");
+    for s in ["数据!B2=-1,045.25。", "数据!B2=-1045.2。"] {
+        let r = evaluate(vec![receipt.clone()], s);
+        assert!(!blocked(&r, Code::EvidenceMismatch), "{s} {r:?}");
+        assert!(!r.can_skip_llm_audit);
+    }
+    for s in [
+        "数据!B2=-1045.24。",
+        "数据!B2=1045.25。",
+        "数据!B2=-1045.25万元。",
+        "数据!B2=-1045.25%。",
+        "数据!B2=-1045。",
+    ] {
+        let r = evaluate(vec![receipt.clone()], s);
+        assert!(blocked(&r, Code::EvidenceMismatch), "{s} {r:?}");
+    }
+    receipt.result["cells"][0]["value"] = json!("0.94600000000000005");
+    assert!(!blocked(
+        &evaluate(vec![receipt.clone()], "数据!B2=0.946。"),
+        Code::EvidenceMismatch
+    ));
+    receipt.result["cells"][0]["value"] = json!("0.0008");
+    assert!(blocked(
+        &evaluate(vec![receipt], "数据!B2=0.00。"),
+        Code::EvidenceMismatch
+    ));
+}
+
+#[test]
+fn midpoint_corrections_use_the_same_rule_as_the_check() {
+    let r = evaluate(vec![], "金额合计 22.1+26.4≈48。");
+    let mismatch = r
+        .blocking_issues
+        .iter()
+        .find(|f| f.code == Code::ArithmeticMismatch)
+        .unwrap();
+    assert!(mismatch.correction.contains("应为 49"), "{mismatch:?}");
+    assert!(!blocked(
+        &evaluate(vec![], "金额合计 22.1+26.4≈49。"),
+        Code::ArithmeticMismatch
+    ));
+}
