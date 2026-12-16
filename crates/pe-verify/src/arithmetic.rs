@@ -587,7 +587,15 @@ pub(crate) fn verify(
                 format!(
                     "复算应为 {}{}（精确值 {}）",
                     // Use the same midpoint convention as the comparison.
-                    numbers::display(want, n.places).normalize(),
+                    numbers::display(
+                        want,
+                        if show_percent {
+                            n.places.max(2)
+                        } else {
+                            n.places
+                        }
+                    )
+                    .normalize(),
                     if show_percent { "%" } else { "" },
                     want.normalize()
                 ),
