@@ -1137,3 +1137,27 @@ fn midpoint_corrections_use_the_same_rule_as_the_check() {
         Code::ArithmeticMismatch
     ));
 }
+
+#[test]
+fn targeted_reread_respects_qualified_ranges_and_never_guesses_between_books() {
+    let pair = vec![book("前期.xlsx", "数据"), book("本期.xlsx", "数据")];
+    let r = evaluate(pair.clone(), "[本期.xlsx]数据!D2–E6。");
+    assert!(blocked(&r, Code::UnknownCell));
+    assert_eq!(
+        r.missing_cells,
+        vec![("本期.xlsx".into(), "数据!D2:E6".parse().unwrap())]
+    );
+    for s in [
+        "数据!D2–E6。",
+        "[其他.xlsx]数据!D2。",
+        "[本期.xlsx]数据!D2abc。",
+    ] {
+        let report = evaluate(pair.clone(), s);
+        assert!(blocked(&report, Code::UnknownCell));
+        assert!(
+            report.missing_cells.is_empty(),
+            "{s} {:?}",
+            report.missing_cells
+        );
+    }
+}

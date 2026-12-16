@@ -211,6 +211,11 @@ impl Ledger {
                             .iter()
                             .any(|(book, r)| book == file && contains(r, range)))
                 {
+                    // Retain the resolved workbook and parsed range. Reparsing
+                    // the displayed snippet alone would lose that binding.
+                    if out.missing_cells.len() < 128 {
+                        out.missing_cells.push((file.clone(), range.clone()));
+                    }
                     return false;
                 }
                 if size == 1 {

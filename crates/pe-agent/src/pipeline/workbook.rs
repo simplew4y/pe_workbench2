@@ -4,7 +4,10 @@ use crate::llm::{REPAIR_LOOKUPS, WORKBOOK_REVISIONS};
 use pe_core::CellRange;
 
 const MAX_TOOL_CALLS: usize = 12;
-const GAP_READS: usize = 3;
+// Spend at most the previous three full ranges, including when sparse
+// citations span several workbooks. Limit simultaneous small lookups too.
+const GAP_READS: usize = 9;
+const GAP_TOTAL: u64 = 360;
 const GAP_CELLS: u64 = 120;
 
 // A truncated receipt is not proof. Re-read adjacent missing cells together
@@ -56,25 +59,36 @@ fn repair_tool(name: &str) -> bool {
 }
 
 impl Turn {
-    // Fill small gaps, including sparse ranges, using the ordinary scoped reader.
-    // Never choose between two books based solely on an address in model prose.
-    pub(super) async fn read_missing_cells(&mut self, findings: &[Finding]) -> Result<bool> {
-        let mut books = self
+    pub(super) fn gap_reads(&self, report: &VerifyReport) -> Vec<crate::llm::Call> {
+        let books = self
             .scope
             .assets
             .values()
-            .filter(|a| matches!(a.kind.as_str(), "xlsx" | "xlsm"));
-        let Some(book) = books.next() else {
-            return Ok(false);
-        };
-        if books.next().is_some() {
-            return Ok(false);
+            .filter(|a| matches!(a.kind.as_str(), "xlsx" | "xlsm"))
+            .collect::<Vec<_>>();
+        let mut missing = report.missing_cells.clone();
+        // An overview may itself be incomplete. Only a single bound book
+        // allows a fallback to the literal address of a missing sheet.
+        if let [book] = books.as_slice() {
+            for issue in report
+                .blocking_issues
+                .iter()
+                .filter(|f| f.code == Code::UnknownCell)
+                .take(128)
+            {
+                let Some((sheet, coords)) = issue.claim.rsplit_once('!') else {
+                    continue;
+                };
+                let loc = format!("{sheet}!{}", coords.replace(['：', '–', '—'], ":"));
+                if let Ok(range) = loc.parse::<CellRange>() {
+                    missing.push((book.name.clone(), range));
+                }
+            }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        let already_read = |range: &CellRange| {
+        let already_read = |file: &str, range: &CellRange| {
             self.req.evidence.iter().any(|r| {
                 r.name == "workbook_query"
-                    && r.args["file"] == book.name
+                    && r.args["file"] == file
                     && r.args["mode"] == "range"
                     && r.args["address"]
                         .as_str()
@@ -83,26 +97,54 @@ impl Turn {
                         == Some(range)
             })
         };
-        let missing = findings
-            .iter()
-            .filter(|f| f.code == Code::UnknownCell && seen.insert(&f.claim))
-            .filter_map(|f| f.claim.parse::<CellRange>().ok())
-            .filter(|r| book.may_have_sheet(&r.sheet) && !already_read(r));
-        let reads = gap_ranges(missing)
-            .into_iter()
-            .filter(|r| !already_read(r))
-            .map(|r| {
+        let mut reads = Vec::new();
+        let mut remaining = GAP_TOTAL;
+        for book in books {
+            let mut ranges = missing
+                .iter()
+                .filter(|(file, r)| {
+                    file == &book.name && book.may_have_sheet(&r.sheet) && !already_read(file, r)
+                })
+                .map(|(_, r)| r.clone())
+                .collect::<Vec<_>>();
+            ranges.sort_by(|a, b| {
+                (&a.sheet, a.start.row, a.start.col, a.end.row, a.end.col).cmp(&(
+                    &b.sheet,
+                    b.start.row,
+                    b.start.col,
+                    b.end.row,
+                    b.end.col,
+                ))
+            });
+            ranges.dedup();
+            for r in gap_ranges(ranges.into_iter()) {
+                let count =
+                    u64::from(r.end.row - r.start.row + 1) * u64::from(r.end.col - r.start.col + 1);
+                if count > remaining || already_read(&book.name, &r) {
+                    continue;
+                }
+                remaining -= count;
                 let address = if r.start == r.end {
                     format!("{}!{}", pe_core::format_sheet(&r.sheet), r.start)
                 } else {
                     r.to_string()
                 };
-                research::call(
+                reads.push(research::call(
                     "workbook_query",
                     json!({"file":book.name,"mode":"range","address":address}),
-                )
-            })
-            .collect::<Vec<_>>();
+                ));
+                if reads.len() == GAP_READS || remaining == 0 {
+                    return reads;
+                }
+            }
+        }
+        reads
+    }
+
+    pub(super) async fn read_missing_cells(
+        &mut self,
+        reads: Vec<crate::llm::Call>,
+    ) -> Result<bool> {
         if reads.is_empty() {
             return Ok(false);
         }
@@ -291,7 +333,7 @@ impl Turn {
             }
             let mut text = crate::official::cite_copies(&self.req, candidate?);
             let mut checked = self.check_text(&text);
-            if self.read_missing_cells(&checked.blocking_issues).await? {
+            if self.read_missing_cells(self.gap_reads(&checked)).await? {
                 self.refresh_verification();
                 checked = self.check_text(&text);
             }
@@ -413,7 +455,14 @@ mod tests {
         };
         assert_eq!(
             plan(&["X!C1", "Y!C2", "X!C2", "X!C3", "Y!D2", "X!C5", "Z!A1"]),
-            ["X!C1:C3", "Y!C2:D2", "X!C5:C5"]
+            ["X!C1:C3", "Y!C2:D2", "X!C5:C5", "Z!A1:A1"]
+        );
+        assert_eq!(
+            plan(&[
+                "X!A1", "X!A3", "X!A5", "X!A7", "X!A9", "X!A11", "X!A13", "X!A15", "X!A17", "X!A19"
+            ])
+            .len(),
+            GAP_READS
         );
         assert_eq!(
             plan(&["X!A1:B61", "X!A1:A119", "X!A120", "X!A121"]),

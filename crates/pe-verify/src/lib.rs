@@ -199,6 +199,9 @@ pub struct VerifyReport {
     #[serde(default)]
     pub domain_rules: Vec<String>,
     pub content_anchors: std::collections::BTreeSet<String>,
+    /// Unambiguous reread addresses, never evidence in their own right.
+    #[serde(skip)]
+    pub missing_cells: Vec<(String, pe_core::CellRange)>,
     /// Only unambiguously bound local pages are eligible for a follow-up read.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub missing_pages: std::collections::BTreeSet<(String, u64)>,

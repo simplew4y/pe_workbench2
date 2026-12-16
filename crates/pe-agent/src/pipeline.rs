@@ -1229,8 +1229,8 @@ impl Turn {
             self.set_text(self.out.text.clone());
         }
         if self.stream.workbook_chat {
-            let gaps = self.out.verification.blocking_issues.clone();
-            if self.read_missing_cells(&gaps).await? {
+            let gaps = self.gap_reads(&self.out.verification);
+            if self.read_missing_cells(gaps).await? {
                 self.refresh_verification();
             }
         }
