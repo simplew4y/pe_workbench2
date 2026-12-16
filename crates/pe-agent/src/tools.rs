@@ -368,6 +368,33 @@ impl crate::Runtime {
             );
             return tokio::task::spawn_blocking(move || (grant.publish)()).await?;
         }
+        if name == "workbook_query"
+            && scope
+                .schemas
+                .iter()
+                .any(|s| s["function"]["name"] == "workbook_copy")
+        {
+            if let (Some(grant), Some(file)) =
+                (self.config.workbook_copy.clone(), a["file"].as_str())
+            {
+                let target = file.strip_prefix("exports/").unwrap_or(file);
+                if !scope.assets.contains_key(file) && !scope.assets.contains_key(target) {
+                    let target = target.to_owned();
+                    return tokio::task::spawn_blocking(move || {
+                        let (book, hash) = (grant.readback)(&target)?;
+                        let mut data = workbook::run("workbook_query", &a, Some(&book))?;
+                        data["kind"] = json!("export_readback");
+                        data["file"] = json!(target);
+                        data["sha256"] = json!(hash);
+                        data["baseFile"] = json!(grant.source);
+                        data["baseSha256"] = json!(grant.source_hash);
+                        data["scope"] = json!("核对已交付副本，不能替代原始资料");
+                        Ok(data)
+                    })
+                    .await?;
+                }
+            }
+        }
         let tools = self.tools.clone();
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || tools.local_tool(&name, &a, &scope)).await?

@@ -145,6 +145,8 @@ pub fn bind(
     {
         return Err(conflict("授权已绑定"));
     }
+    let plan = Arc::new(plan);
+    let reader = plan.clone();
     Ok(pe_agent::WorkbookCopy {
         source: source.into(),
         source_hash: hash.into(),
@@ -152,6 +154,7 @@ pub fn bind(
         changes: json!(changes),
         restore: plan.restore.is_some(),
         publish: Arc::new(move || plan.publish()),
+        readback: Arc::new(move |name| reader.readback(name)),
     })
 }
 
@@ -175,6 +178,65 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    /// A tool cannot open an arbitrary export. Match this running turn's
+    /// applied receipt before looking at the filesystem, including on undo.
+    fn readback(&self, name: &str) -> Result<(pe_excel::Workbook, String)> {
+        use std::io::Seek;
+        let c = store::db(&self.root)?;
+        let grant = approvals::get(&c, &self.approval)?;
+        let receipt = &grant["execution"];
+        let running: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM web_turns WHERE id=? AND status='running')",
+            [&self.turn],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            running
+                && grant["turnId"] == self.turn
+                && grant["status"] == "approved"
+                && grant["kind"] == "workbook_copy"
+                && receipt["applied"] == true
+                && receipt["approvalId"] == self.approval
+                && receipt["target"] == self.target
+                && receipt["file"] == self.source
+                && receipt["version"] == self.version
+                && receipt["baseSha256"] == self.hash,
+            "本轮副本未交付或授权不匹配"
+        );
+        let expected = if name == self.target {
+            required(receipt, "sha256")?
+        } else {
+            let proof = &receipt["priorCopy"];
+            let prior = self
+                .restore
+                .as_ref()
+                .filter(|p| {
+                    name == p.target
+                        && proof["target"] == p.target
+                        && proof["approvalId"] == p.approval
+                        && proof["matchesReceipt"] == true
+                        && proof["sha256"] == p.hash
+                        && receipt["restoredFromBase"] == true
+                        && receipt["sha256"] == self.hash
+                })
+                .context("仅可回读本轮已核验的副本")?;
+            &prior.hash
+        };
+        let folder = self.root.join("exports");
+        let path = folder.join(name);
+        ensure!(
+            folder.symlink_metadata()?.is_dir() && path.symlink_metadata()?.is_file(),
+            "副本路径已变化"
+        );
+        // Parse exactly the bytes that passed the digest check. Reading the
+        // path again after checking it would allow a replacement in between.
+        let mut snapshot = tempfile::tempfile()?;
+        let (hash, _) = pe_store::hash_stream(File::open(path)?, &mut snapshot)?;
+        ensure!(hash == expected, "副本已变化，不能使用原交付回执");
+        snapshot.rewind()?;
+        Ok((pe_excel::Workbook::read(snapshot)?, hash))
     }
 
     fn publish(&self) -> Result<Value> {

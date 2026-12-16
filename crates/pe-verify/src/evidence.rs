@@ -39,7 +39,9 @@ pub(crate) fn valid_receipt(t: &Receipt) -> bool {
         && v["ok"] != false
         && !v["error"].is_string()
         && !matches!(field(v, "status"), "partial" | "failed")
-        && !matches!(field(v, "kind"), "search_leads" | "SearchLead")
+        // An output check is shown to the current reviewer but cannot
+        // become an original disclosure, cached fact or model input.
+        && !matches!(field(v, "kind"), "search_leads" | "SearchLead" | "export_readback")
 }
 fn norm(s: &str) -> String {
     s.chars()

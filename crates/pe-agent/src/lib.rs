@@ -76,6 +76,7 @@ impl std::str::FromStr for ApiStyle {
 }
 
 /// A per-request capability minted by the host from independent approval.
+pub type CopyReader = dyn Fn(&str) -> Result<(pe_excel::Workbook, String)> + Send + Sync;
 /// Names and checksums come from the authenticated binding, never tool input.
 #[derive(Clone)]
 pub struct WorkbookCopy {
@@ -85,6 +86,7 @@ pub struct WorkbookCopy {
     pub changes: serde_json::Value,
     pub restore: bool,
     pub publish: Arc<dyn Fn() -> Result<serde_json::Value> + Send + Sync>,
+    pub readback: Arc<CopyReader>,
 }
 
 #[derive(Clone)]

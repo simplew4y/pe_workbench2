@@ -858,6 +858,23 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
             )],
             "交付副本",
         ));
+        let mut queries = vec![
+            (
+                "workbook_query",
+                json!({"file":format!("exports/{target}"),"mode":"range","address":"经营模型!C6"}),
+            ),
+            (
+                "workbook_query",
+                json!({"file":"other.xlsx","mode":"range","address":"经营模型!C6"}),
+            ),
+        ];
+        if target == "restored.xlsx" {
+            queries.push((
+                "workbook_query",
+                json!({"file":"model-v2.xlsx","mode":"range","address":"经营模型!C6"}),
+            ));
+        }
+        scripts.push(Script::calls(queries, "回读副本"));
         scripts.push(Script::text(if target == "restored.xlsx" {
             "已另存《restored.xlsx》，调整版《model-v2.xlsx》保留。"
         } else {
@@ -868,6 +885,8 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
     let a = Server::start(scripts).await?;
     let source = fixture()?;
     let file = a.upload("model.xlsx", source.clone()).await?;
+    // Even a valid existing workbook must stay invisible without a receipt.
+    std::fs::write(a.root().join("exports/other.xlsx"), &source)?;
     let s = a.session().await?;
     let other = a.session().await?;
     let mut stream = a.events(Some(&s)).await?;
@@ -916,6 +935,28 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
             assert_eq!(receipt["priorCopy"]["matchesReceipt"], true);
         }
         let snapshot = a.state(&s).await?;
+        let requests = a.mock.requests();
+        let transcript = &requests[index * 4 + 2]["messages"];
+        let tools = transcript
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+            .collect::<Vec<_>>();
+        let read = &tools[1];
+        assert_eq!(read["kind"], "export_readback", "{tools:?}");
+        assert_eq!(read["sha256"], receipt["sha256"]);
+        assert_eq!(read["file"], *target);
+        assert!(read.get("version").is_none());
+        assert!(tools[2]["error"].is_string());
+        if index == 0 {
+            assert_eq!(read["cells"][0]["value"], "1250");
+        } else {
+            assert_ne!(read["cells"][0]["value"], "1250");
+            assert_eq!(tools[3]["cells"][0]["value"], "1250");
+            assert_eq!(tools[3]["sha256"], prior["execution"]["sha256"]);
+        }
         if index > 0 {
             let msg = &snapshot["messages"][index * 2 + 1];
             assert_eq!(msg["status"], "completed");

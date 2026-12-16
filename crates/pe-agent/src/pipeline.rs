@@ -59,6 +59,7 @@ pub(crate) async fn run(
                 let names = row["sources"]
                     .as_array()?
                     .iter()
+                    .filter(|r| r["result"]["kind"] != "export_readback")
                     .filter_map(|r| r["result"]["file"].as_str().map(str::to_owned))
                     .collect::<Vec<_>>();
                 (!names.is_empty()).then_some(names)
@@ -121,6 +122,7 @@ pub(crate) async fn run(
                     }
                 }
                 r["ok"] == true
+                    && v["kind"] != "export_readback"
                     && r["partial"] != true
                     && (!withheld
                         || research::original(r["name"].as_str().unwrap_or(""), &r["result"]))

@@ -1215,3 +1215,15 @@ fn restoring_a_copy_can_refer_to_the_matched_prior_delivery_by_name_only() {
         assert!(blocked(&run(bad, claim), Code::EvidenceMismatch), "{ptr}");
     }
 }
+
+#[test]
+fn output_readback_never_becomes_source_evidence_even_with_source_metadata() {
+    let mut probe = book("交付.xlsx", "结果");
+    assert!(!source_cells(&probe).is_empty());
+    probe.result["kind"] = json!("export_readback");
+    assert!(source_cells(&probe).is_empty());
+    let r = evaluate(vec![probe], "结果!B2=175万元。");
+    assert!(blocked(&r, Code::UnknownCell));
+    assert!(r.verified_facts.is_empty());
+    assert!(!r.can_skip_llm_audit);
+}
