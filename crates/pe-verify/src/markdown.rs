@@ -36,11 +36,32 @@ pub struct Document {
 pub(crate) fn cells(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
     patterns::cell_reference().captures_iter(text)
 }
+// A bare number after a PDF filename or a list separator may be
+// financial data. Explicit page markers are handled by the caller.
+pub(crate) fn date_or_quantity(text: &str, start: usize, end: usize) -> bool {
+    let tail = text[end..].trim_start();
+    tail.starts_with(['年', '月', '日'])
+        || tail.starts_with("财年")
+        || patterns::number_with_unit()
+            .captures(&text[start..])
+            .is_some_and(|n| n.name("u").is_some())
+}
+
 pub(crate) fn pages(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
     patterns::physical_page().captures_iter(text).filter(|c| {
         let s = &c[0];
         let m = c.get(0).unwrap();
         let before = text[..m.start()].trim_end();
+        if let Some(first) = c.name("first") {
+            if c.name("suffix").is_none()
+                && text[m.start()..first.start()]
+                    .trim()
+                    .eq_ignore_ascii_case("pdf")
+                && date_or_quantity(text, first.start(), m.end())
+            {
+                return false;
+            }
+        }
         if before.ends_with("印刷")
             || (c.name("before").is_some()
                 && (before.ends_with(['共', '计'])

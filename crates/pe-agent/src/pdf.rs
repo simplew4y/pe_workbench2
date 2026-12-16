@@ -33,13 +33,23 @@ impl Pdf {
         }
     }
     pub fn read(&mut self, id: &str, version: u32, path: &Path, args: &Value) -> Result<Value> {
-        let key = (
-            id.to_owned(),
-            version,
-            args["page"].as_u64().unwrap_or(1),
-            args["offset"].as_u64().unwrap_or(0),
-        );
-        let cache = args["mode"] == "page";
+        let mode = args["mode"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("PDF 读取缺少 mode 参数，请指定读取方式。")?;
+        // Defaults apply only to omitted fields. A present but invalid value
+        // must not alias another physical page or text offset in the cache.
+        let number = |field: &str, default| match args.get(field) {
+            None => Ok(default),
+            Some(n) => n
+                .as_u64()
+                .with_context(|| format!("PDF 参数 {field} 必须是非负整数。")),
+        };
+        let page = number("page", 1)?;
+        let offset = number("offset", 0)?;
+        ensure!(page > 0, "PDF 物理页码从 1 开始。");
+        let key = (id.to_owned(), version, page, offset);
+        let cache = mode == "page";
         if cache {
             if let Some(pos) = self.pages.iter().position(|(k, _)| k == &key) {
                 let entry = self.pages.remove(pos).unwrap();
@@ -118,6 +128,16 @@ mod tests {
         let first = pdf.read("brief", 1, &a, &req).unwrap();
         assert!(first["text"].as_str().unwrap().contains("Revenue 100"));
         let pid = pdf.process.as_ref().unwrap().child.id();
+        // An invalid argument must never hit page one's warm cache entry.
+        for invalid in [
+            json!({"mode":"page","page":"2"}),
+            json!({"mode":"page","page":-1}),
+            json!({"mode":"page","page":1,"offset":"8"}),
+        ] {
+            assert!(pdf.read("brief", 1, &a, &invalid).is_err(), "{invalid}");
+        }
+        let missing = pdf.read("brief", 1, &a, &json!({"page":1})).unwrap_err();
+        assert!(missing.to_string().contains("缺少") && missing.to_string().contains("mode"));
         assert_eq!(
             pdf.read("brief", 1, &dir.path().join("no-file"), &req)
                 .unwrap(),

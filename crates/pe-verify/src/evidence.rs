@@ -793,6 +793,14 @@ impl Ledger {
                 }
             }
             "workbook_query" | "model_whatif" | "workbook_trace" if !file.is_empty() => {
+                // A current overview can disambiguate a sheet name, never prove a cell.
+                if t.name == "workbook_query" && t.args["mode"] == "overview" {
+                    for sheet in v["sheets"].as_array().into_iter().flatten() {
+                        if let Some(name) = sheet["sheet"].as_str().filter(|s| !s.is_empty()) {
+                            self.sheets.insert((file.to_owned(), name.to_owned()));
+                        }
+                    }
+                }
                 if let Some(rows) = v["cells"].as_array() {
                     for sheet in v["sheet_dimensions"].as_array().into_iter().flatten() {
                         self.sheets
@@ -1270,7 +1278,9 @@ impl Ledger {
                 continue;
             }
             for c in patterns::version_citation().captures_iter(text) {
-                if c[1].parse::<u32>().ok() != Some(version) {
+                if c[1].parse::<u32>().ok() != Some(version)
+                    && !references::coordinate_context(file, text, c.get(0).unwrap())
+                {
                     out.block(
                         Code::StaleVersion,
                         &c[0],
@@ -1337,6 +1347,18 @@ impl Ledger {
             let mut rest = tail;
             while let Some(m) = patterns::following_page().captures(rest) {
                 let next = &rest[m[0].len()..];
+                // A comma can also start a date or a quantity. Preserve these
+                // numbers for financial checks instead of scheduling PDF reads.
+                if m.name("label").is_none()
+                    && !m[0].ends_with(['页', '頁'])
+                    && markdown::date_or_quantity(
+                        rest,
+                        m.name("first").unwrap().start(),
+                        m[0].len(),
+                    )
+                {
+                    break;
+                }
                 if next.starts_with(|c: char| c.is_ascii_digit() || c == '.')
                     || m.name("label").is_none()
                         && !next.is_empty()

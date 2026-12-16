@@ -1,7 +1,42 @@
 use super::*;
 use crate::llm::{REPAIR_LOOKUPS, WORKBOOK_REVISIONS};
 
+use pe_core::CellRange;
+
 const MAX_TOOL_CALLS: usize = 12;
+const GAP_READS: usize = 3;
+const GAP_CELLS: u64 = 120;
+
+// A truncated receipt is not proof. Re-read adjacent missing cells together
+// without widening the scope to uncited cells or raising the read limit.
+fn gap_ranges(missing: impl Iterator<Item = CellRange>) -> Vec<CellRange> {
+    let mut reads: Vec<CellRange> = vec![];
+    for next in missing {
+        let size = u64::from(next.end.row - next.start.row + 1)
+            * u64::from(next.end.col - next.start.col + 1);
+        if size > GAP_CELLS || reads.contains(&next) {
+            continue;
+        }
+        if let Some(prev) = reads.iter_mut().find(|prev| {
+            prev.sheet == next.sheet
+                && ((prev.start.col == prev.end.col
+                    && prev.end.col == next.start.col
+                    && next.start.col == next.end.col
+                    && next.start.row == prev.end.row + 1
+                    && u64::from(next.end.row - prev.start.row) < GAP_CELLS)
+                    || (prev.start.row == prev.end.row
+                        && prev.end.row == next.start.row
+                        && next.start.row == next.end.row
+                        && next.start.col == prev.end.col + 1
+                        && u64::from(next.end.col - prev.start.col) < GAP_CELLS))
+        }) {
+            prev.end = next.end;
+        } else if reads.len() < GAP_READS {
+            reads.push(next);
+        }
+    }
+    reads
+}
 
 fn repair_tool(name: &str) -> bool {
     matches!(
@@ -26,23 +61,37 @@ impl Turn {
             return Ok(false);
         }
         let mut seen = std::collections::BTreeSet::new();
-        let reads = findings
+        let already_read = |range: &CellRange| {
+            self.req.evidence.iter().any(|r| {
+                r.name == "workbook_query"
+                    && r.args["file"] == book.name
+                    && r.args["mode"] == "range"
+                    && r.args["address"]
+                        .as_str()
+                        .and_then(|v| v.parse::<CellRange>().ok())
+                        .as_ref()
+                        == Some(range)
+            })
+        };
+        let missing = findings
             .iter()
             .filter(|f| f.code == Code::UnknownCell && seen.insert(&f.claim))
-            .filter_map(|f| {
-                let range = f.claim.parse::<pe_core::CellRange>().ok()?;
-                let size = u64::from(range.end.row - range.start.row + 1)
-                    * u64::from(range.end.col - range.start.col + 1);
-                let args = json!({"file":book.name,"mode":"range","address":f.claim});
-                (size <= 120
-                    && !self
-                        .req
-                        .evidence
-                        .iter()
-                        .any(|r| r.name == "workbook_query" && r.args == args))
-                .then(|| research::call("workbook_query", args))
+            .filter_map(|f| f.claim.parse::<CellRange>().ok())
+            .filter(|r| book.may_have_sheet(&r.sheet) && !already_read(r));
+        let reads = gap_ranges(missing)
+            .into_iter()
+            .filter(|r| !already_read(r))
+            .map(|r| {
+                let address = if r.start == r.end {
+                    format!("{}!{}", pe_core::format_sheet(&r.sheet), r.start)
+                } else {
+                    r.to_string()
+                };
+                research::call(
+                    "workbook_query",
+                    json!({"file":book.name,"mode":"range","address":address}),
+                )
             })
-            .take(3)
             .collect::<Vec<_>>();
         if reads.is_empty() {
             return Ok(false);
@@ -126,12 +175,17 @@ impl Turn {
             // batch before executing even its first member.
             ensure!(
                 !final_only
-                    && reply.calls.len() <= remaining
                     && reply.calls.values().all(|c| tools
                         .iter()
                         .any(|t| t["function"]["name"] == c.function.name)),
                 "修订包含超出范围的工具请求"
             );
+            if reply.calls.len() > remaining {
+                // Reject the whole batch. Use the existing final-only attempt
+                // with the evidence already gathered, as on exact exhaustion.
+                remaining = 0;
+                continue;
+            }
             remaining -= reply.calls.len();
             messages.push(reply.history(self.rt.config.wire_style()));
             let receipts = self.execute(reply.calls.into_values().collect()).await?;
@@ -288,5 +342,27 @@ impl Turn {
         self.out.withheld_workbook = Some((&self.out.verification).into());
         self.prepared.take();
         self.set_text(crate::delivery::WORKBOOK_HOLD.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gap_reads_cover_only_cited_cells_within_both_limits() {
+        let plan = |items: &[&str]| {
+            gap_ranges(items.iter().map(|s| s.parse().unwrap()))
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            plan(&["X!C1", "Y!C2", "X!C2", "X!C3", "Y!D2", "X!C5", "Z!A1"]),
+            ["X!C1:C3", "Y!C2:D2", "X!C5:C5"]
+        );
+        assert_eq!(
+            plan(&["X!A1:B61", "X!A1:A119", "X!A120", "X!A121"]),
+            ["X!A1:A120", "X!A121:A121"]
+        );
     }
 }

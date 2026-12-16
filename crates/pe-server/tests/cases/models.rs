@@ -312,6 +312,40 @@ async fn workbook_repair_rejects_unadvertised_calls_before_executing_the_batch()
 }
 
 #[tokio::test]
+async fn workbook_repair_excess_batch_uses_final_only_without_partial_execution() -> Result<()> {
+    let answer = "收入增长情况见 IS!B2:C2。增速还需核实可比口径。";
+    let batch = |start, n| {
+        Script::calls(
+            (start..start + n)
+                .map(|i| ("calc", json!({"expression":format!("120+{i}")})))
+                .collect(),
+            "",
+        )
+    };
+    let a = Server::start(vec![
+        Script::text("收入预计翻倍。"),
+        Script::text(REJECT),
+        batch(1, 9),
+        batch(10, 4),
+        Script::text(answer),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let row = workbook_turn(&a, &a.session().await?).await?;
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["text"], answer);
+    let req = a.mock.requests();
+    assert_eq!(req.len(), 6);
+    assert!(req[4]["tools"].is_null());
+    let packet: Value = serde_json::from_str(req[4]["messages"][1]["content"].as_str().unwrap())?;
+    let evidence = packet["evidence"].as_array().unwrap();
+    assert_eq!(evidence.iter().filter(|e| e["name"] == "calc").count(), 9);
+    assert!(evidence.iter().any(|e| e["args"]["expression"] == "120+9"));
+    assert!(req[5]["messages"].to_string().contains(answer));
+    Ok(())
+}
+
+#[tokio::test]
 async fn workbook_repair_caps_tool_rounds_and_rechecks_the_exact_answer() -> Result<()> {
     let answer = "收入增长情况见 IS!B2:C2。增速还需核实可比口径。";
     let mut scripts = vec![

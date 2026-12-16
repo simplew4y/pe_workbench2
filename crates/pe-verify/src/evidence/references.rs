@@ -124,8 +124,16 @@ impl Ledger {
     ) -> Vec<CellCitation> {
         let mut resolved = vec![];
         for c in markdown::cells(text) {
-            let span = c.get(0).unwrap().range();
-            let hit = self.resolve_sheet(text, &c, ctx).filter(|(file, range)| {
+            let mut span = c.get(0).unwrap().range();
+            let reference = self.resolve_sheet(text, &c, ctx);
+            // The unquoted regex may start at the last word. Preserve the full
+            // resolved name even for an unread cell, so a reread targets that sheet.
+            if let (Some((_, range)), Some(marker)) = (&reference, c.name("sheet")) {
+                if !marker.as_str().starts_with('\'') && c.name("file").is_none() {
+                    span.start = marker.end() - range.sheet.len();
+                }
+            }
+            let hit = reference.filter(|(file, range)| {
                 if text[span.end..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '$')
                 {
                     return false;
@@ -195,13 +203,42 @@ impl Ledger {
             } else {
                 out.block(
                     Code::UnknownCell,
-                    &c[0],
+                    &text[span],
                     "请核对工作簿、工作表和坐标，需要唯一且已读取的单元格或范围。",
                 );
             }
         }
         resolved
     }
+}
+
+// A version shorthand can also be an Excel address. Only disambiguate
+// explicit coordinate syntax, never treat this as proof of a cell's value.
+pub(super) fn coordinate_context(file: &str, text: &str, marker: regex::Match<'_>) -> bool {
+    let raw = marker.as_str().trim_start_matches(['（', '(', ' ']);
+    if !is_workbook(file) || raw.parse::<pe_core::CellCoord>().is_err() {
+        return false;
+    }
+    let before = text[..marker.start()].trim_end_matches([' ', '》', '】', ']', '（', '(']);
+    if before.ends_with(file) || before.ends_with("版本") {
+        return false;
+    }
+    let after = text[marker.end()..].trim_start();
+    let range = after.strip_prefix([':', '：']).is_some_and(|tail| {
+        tail.trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '$')
+            .next()
+            .is_some_and(|s| s.parse::<pe_core::CellCoord>().is_ok())
+    });
+    before.ends_with('!')
+        || before.ends_with("单元格")
+        || before.ends_with("坐标")
+        || after.starts_with("单元格")
+        || after.starts_with(['=', '＝'])
+        || range
+        || crate::patterns::cell_arithmetic()
+            .find_iter(text)
+            .any(|m| m.start() <= marker.end() - raw.len() && m.end() >= marker.end())
 }
 
 fn is_workbook(file: &str) -> bool {

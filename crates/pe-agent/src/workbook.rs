@@ -145,7 +145,15 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                 .as_object()
                 .context("需要 changes")?
                 .iter()
-                .map(|(k, v)| Ok((k.parse().map_err(anyhow::Error::msg)?, decimal(v)?)))
+                .map(|(k, v)| {
+                    let addr: CellRef = k.parse().map_err(anyhow::Error::msg)?;
+                    let value = decimal(v).with_context(|| {
+                        format!(
+                            "changes 中 {addr} 的值必须是无单位的十进制数，百分比请用小数表示。"
+                        )
+                    })?;
+                    Ok((addr, value))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let targets = a["targets"]
                 .as_array()
@@ -158,10 +166,8 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                         .map_err(anyhow::Error::msg)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            anyhow::ensure!(
-                !changes.is_empty() && !targets.is_empty(),
-                "需要情景输入及目标"
-            );
+            anyhow::ensure!(!changes.is_empty(), "changes 缺少情景输入格及其新数值");
+            anyhow::ensure!(!targets.is_empty(), "targets 缺少试算目标格");
             let mut seen = BTreeSet::new();
             for (addr, _) in &changes {
                 let input = w.fact(addr).with_context(|| format!("缺少输入 {addr}"))?;
@@ -272,6 +278,18 @@ mod tests {
             decimal(&row["scenario_targets"][0]["after"]).unwrap(),
             Decimal::new(5664, 1)
         );
+        for invalid in ["文本", "40%", "2元"] {
+            scenario["changes"] = json!({"经营模型!D7":invalid});
+            let err = run("model_whatif", &scenario, Some(&w))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("D7") && err.contains("十进制"), "{err}");
+        }
+        scenario["changes"] = json!({});
+        assert!(run("model_whatif", &scenario, Some(&w))
+            .unwrap_err()
+            .to_string()
+            .contains("changes"));
         scenario["changes"] = json!({"经营模型!D6":"1500"});
         assert!(run("model_whatif", &scenario, Some(&w)).is_err());
     }

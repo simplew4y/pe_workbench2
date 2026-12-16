@@ -274,6 +274,35 @@ fn only_direct_numeric_comparisons_are_rejected() {
 }
 
 #[test]
+fn missing_reference_keeps_the_actual_multiword_sheet_for_scoped_reread() {
+    let input = book("test.xlsx", "Ops & Cash Flow");
+    for claim in ["Ops & Cash Flow!F8", "Ops & Cash Flow!F8:G9"] {
+        let report = evaluate(vec![input.clone()], &format!("见 {claim}。"));
+        let issue = report
+            .blocking_issues
+            .iter()
+            .find(|x| x.code == Code::UnknownCell)
+            .unwrap();
+        assert_eq!(issue.claim, claim);
+        assert!(report.content_anchors.is_empty());
+    }
+    let joined = evaluate(vec![book("test.xlsx", "运营表")], "见运营表!B7。");
+    assert!(joined
+        .blocking_issues
+        .iter()
+        .any(|i| i.code == Code::UnknownCell && i.claim == "运营表!B7"));
+    let mut overview = input;
+    overview.args = json!({"file":"test.xlsx","mode":"overview"});
+    overview.result = json!({"file":"test.xlsx","version":1,"sha256":"test.xlsx-v1","sheets":[{"sheet":"Ops & Cash Flow"}]});
+    let report = evaluate(vec![overview], "核实 Ops & Cash Flow!B2。");
+    assert!(report
+        .blocking_issues
+        .iter()
+        .any(|i| i.code == Code::UnknownCell && i.claim == "Ops & Cash Flow!B2"));
+    assert!(report.content_anchors.is_empty());
+}
+
+#[test]
 fn workbook_registry_handles_quoting_tight_names_sparse_ranges_and_collisions() {
     let file = "蓝莓两年数据.xlsx";
     let input = book(file, "数据表");
@@ -559,6 +588,80 @@ fn a_shared_prefix_or_the_closest_of_two_sources_is_not_a_unique_label() {
     let b = book("工作簿.xlsx", "表");
     let r = evaluate(vec![b], "净利润 表!B2=175万元。");
     abstains(&r);
+}
+
+#[test]
+fn worksheet_coordinates_are_not_implicit_file_versions() {
+    let receipts = vec![book("数据.xlsx", "明细")];
+    for claim in [
+        "源单元格（V8）尚需查证。",
+        "在 V27 单元格查看。",
+        "试算（V22+W22）后复核。",
+        "引用 V12:V18 的区间。",
+        "读取明细! V5 后核实。",
+    ] {
+        let report = evaluate(receipts.clone(), claim);
+        assert!(!blocked(&report, Code::StaleVersion), "{claim}");
+    }
+    for claim in [
+        "数据.xlsx（V8）已更新。",
+        "数据.xlsx V2 单元格已更新。",
+        "文件版本 8，见明细!B2。",
+        "使用 V2 文件。",
+    ] {
+        assert!(
+            blocked(&evaluate(receipts.clone(), claim), Code::StaleVersion),
+            "{claim}"
+        );
+    }
+    let other = vec![pdf("文件.pdf", 2, "正文", vec![])];
+    assert!(blocked(
+        &evaluate(other, "文件.pdf（V8）第2页。"),
+        Code::StaleVersion
+    ));
+}
+
+#[test]
+fn trailing_dates_and_quantities_are_not_extra_page_reads() {
+    let data = vec![pdf("公告.pdf", 6, "经营情况", vec![])];
+    for claim in [
+        "公告.pdf 物理页 6，2019 年情况见附录。",
+        "公告.pdf 第6页，13 万元为不含税金额。",
+        "据公告.pdf 2018年中报。见第6页。",
+        "公告.PDF 855 万元为未税金额。来源第6页。",
+        "公告.pdf p.6, 1,400 元为不含税金额。",
+        "公告.pdf 第6页，40 % 为估算。",
+    ] {
+        let report = evaluate(data.clone(), claim);
+        assert!(
+            report.missing_pages.is_empty(),
+            "{claim}: {:?}",
+            report.missing_pages
+        );
+        assert!(!blocked(&report, Code::UnreadPage));
+        assert!(report.content_anchors.contains("page:公告.pdf#6"));
+    }
+    let amount = evaluate(data.clone(), "公告.pdf 第6页，13 万元为不含税金额。");
+    assert!(amount
+        .warnings
+        .iter()
+        .any(|f| f.code == Code::UnsupportedValue && f.claim.contains("13")));
+    for claim in [
+        "公告.pdf 第6页、7，2019 年情况。",
+        "公告.pdf p.6, p.7。",
+        "公告.pdf 第6页，7页。",
+        "公告.pdf 7页。",
+        "公告.pdf 7。",
+        "公告.pdf p.7 年收入。",
+    ] {
+        let report = evaluate(data.clone(), claim);
+        assert_eq!(
+            report.missing_pages,
+            [("公告.pdf".to_owned(), 7)].into(),
+            "{claim}"
+        );
+        assert!(blocked(&report, Code::UnreadPage));
+    }
 }
 
 #[test]
