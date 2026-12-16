@@ -20,6 +20,24 @@ pub(crate) enum Phase {
     AuditFormat,
     Compression,
 }
+// Reconciliation shares one wall-clock budget across transport retries.
+// A local two-slot decoder must have time to finish the entire JSON response
+// and return its usage trailer even at a sustained 40 tokens per second.
+fn reconcile_budget(local: bool, limit: u64) -> Duration {
+    Duration::from_secs(if local {
+        (limit.div_ceil(40) + 6).clamp(12, 60)
+    } else {
+        12
+    })
+}
+
+#[test]
+fn reconciliation_is_bounded_for_every_backend() {
+    assert_eq!(reconcile_budget(false, 1536).as_secs(), 12);
+    assert_eq!(reconcile_budget(true, 1536).as_secs(), 45);
+    assert_eq!(reconcile_budget(true, 65536).as_secs(), 60);
+    assert_eq!(reconcile_budget(true, 16).as_secs(), 12);
+}
 impl Phase {
     fn name(self) -> &'static str {
         match self {
@@ -467,8 +485,13 @@ impl Runtime {
         let mut retries = 0;
         // The answer is already usable. Bound the whole follow-up check,
         // including transport retries, instead of timing each attempt afresh.
-        let deadline =
-            (phase == Phase::Reconcile).then(|| Instant::now() + Duration::from_secs(12));
+        let deadline = (phase == Phase::Reconcile).then(|| {
+            Instant::now()
+                + reconcile_budget(
+                    self.config.local_qwen4.is_some(),
+                    body["max_tokens"].as_u64().unwrap_or(max_tokens),
+                )
+        });
         loop {
             state.check()?;
             let result = self.request_once(&body, phase, state, deadline).await;
