@@ -897,7 +897,20 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
         }
         post(&a, &ask, req.clone(), 202).await?;
         stream.until("turn.delivered").await?;
+        let prior = prev;
         prev = a.get(&format!("/api/approvals/{id}")).await?;
+        let receipt = &prev["execution"];
+        if index == 0 {
+            assert_eq!(receipt["verifiedInputsAfterReopen"], true);
+            assert!(receipt.get("priorCopy").is_none());
+        } else {
+            assert_eq!(receipt["restoredFromBase"], true);
+            assert_eq!(receipt["priorCopy"]["approvalId"], prior["id"]);
+            assert_eq!(receipt["priorCopy"]["target"], "model-v2.xlsx");
+            assert_eq!(receipt["priorCopy"]["sha256"], prior["execution"]["sha256"]);
+            assert_eq!(receipt["priorCopy"]["edits"], prior["execution"]["edits"]);
+            assert_eq!(receipt["priorCopy"]["matchesReceipt"], true);
+        }
         let snapshot = a.state(&s).await?;
         assert_eq!(
             snapshot["messages"][index * 2 + 1]["workbookCopy"]["target"],

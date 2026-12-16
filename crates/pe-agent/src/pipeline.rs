@@ -131,6 +131,9 @@ pub(crate) async fn run(
                                 | "filing_search"
                                 | "history_search"
                                 | "report_save"
+                                // A copy receipt binds file/version to the source,
+                                // but sha256 to the export. It is not a source read.
+                                | "workbook_copy"
                                 | "materials"
                                 | "fact_query"
                         )

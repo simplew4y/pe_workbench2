@@ -18,13 +18,20 @@ fn digest(path: &Path) -> Result<String> {
     Ok(pe_store::hash_stream(File::open(path)?, std::io::sink())?.0)
 }
 
+struct PriorCopy {
+    approval: String,
+    target: String,
+    hash: String,
+    edits: Value,
+}
+
 struct Plan {
     root: PathBuf,
     source: String,
     hash: String,
     target: String,
     edits: BTreeMap<CellRef, Decimal>,
-    restore: Option<(String, String)>,
+    restore: Option<PriorCopy>,
     approval: String,
     turn: String,
     version: u64,
@@ -100,16 +107,19 @@ pub fn bind(
             || old["materialId"] != source
             || old["baseVersion"] != version
             || old["payload"]["baseSha256"] != hash
+            || receipt["approvalId"] != *prior
             || receipt["applied"] != true
             || receipt["restored"] != false
             || receipt["sha256"] != payload["expectedEditedSha256"]
         {
             return Err(conflict("恢复所需的已交付副本回执不一致"));
         }
-        Some((
-            transport::name(required(receipt, "target")?)?.to_owned(),
-            required(receipt, "sha256")?.to_owned(),
-        ))
+        Some(PriorCopy {
+            approval: required(receipt, "approvalId")?.to_owned(),
+            target: transport::name(required(receipt, "target")?)?.to_owned(),
+            hash: required(receipt, "sha256")?.to_owned(),
+            edits: receipt["edits"].clone(),
+        })
     } else {
         if edits.is_empty() {
             return Err(bad("授权变更不能为空"));
@@ -159,8 +169,8 @@ impl Plan {
         if exports.join(&self.target).try_exists()? {
             return Err(conflict("副本已存在，不能覆盖"));
         }
-        if let Some((name, expected)) = &self.restore {
-            if digest(&exports.join(name))? != *expected {
+        if let Some(prior) = &self.restore {
+            if digest(&exports.join(&prior.target))? != prior.hash {
                 return Err(conflict("已交付版本发生变化，不能恢复"));
             }
         }
@@ -187,10 +197,22 @@ impl Plan {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.check(&tx)?;
         let target = exports.join(&self.target);
-        let result = json!({"status":"applied","applied":true,"message":"工作簿副本已独立保存并核验","approvalId":self.approval,
+        let mut result = json!({"status":"applied","applied":true,"message":"工作簿副本已独立保存并核验","approvalId":self.approval,
             "file":self.source,"version":self.version,"baseSha256":self.hash,"target":self.target,
             "path":format!("exports/{}",self.target),"sha256":hash,"restored":self.restore.is_some(),
             "edits":approvals::get(&tx,&self.approval)?["payload"]["edits"]});
+        // Report what was actually checked, only after the final digest
+        // comparisons. A restore has no new edits of its own.
+        if let Some(prior) = &self.restore {
+            result["priorCopy"] = json!({
+                "approvalId":prior.approval,"target":prior.target,"sha256":prior.hash,
+                "matchesReceipt":true,"edits":prior.edits
+            });
+            result["restoredFromBase"] = json!(hash == self.hash);
+            result["message"] = json!("已核对原件与调整版回执，调整版未变。恢复副本与原件逐字节一致，两个已有文件均保留。");
+        } else {
+            result["verifiedInputsAfterReopen"] = json!(true);
+        }
         ensure!(tx.execute("UPDATE approvals SET execution_json=? WHERE id=? AND turn_id=? AND status='approved' AND kind='workbook_copy' AND json_extract(execution_json,'$.applied')=0 AND EXISTS(SELECT 1 FROM web_turns WHERE id=? AND status='running')",params![result.to_string(),self.approval,self.turn,self.turn])?==1,"授权已使用或本轮已结束");
         tmp.persist_noclobber(&target)
             .context("该副本已存在或不可写")?;
