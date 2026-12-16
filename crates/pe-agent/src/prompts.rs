@@ -20,7 +20,8 @@ static REPORT: LazyLock<Regex> = LazyLock::new(|| {
 static NO_WRITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:不|不要|别|不用|无需|无须|不需要|不必|禁止|勿|避免|不允许|不得|不能)",
-        r"(?:\s*(?:直接|自动|擅自|另行|再次|再|先|立即)){0,3}\s*$"
+        r"(?:\s*(?:直接|自动|擅自|另行|再次|再|先|立即|帮我|给我)){0,3}",
+        r"(?:\s*(?:把|将)[^，。；、,;！？\n]{1,48})?\s*$"
     ))
     .unwrap()
 });
@@ -40,7 +41,32 @@ pub fn wants_report(question: &str) -> bool {
                 "、" | "和" | "或" | "或者" | "及" | "并" | "并且"
             )
         });
-        if !linked && !NO_WRITE.is_match(before) {
+        let input_reference = action.as_str().split_once('《').is_some_and(|(prefix, _)| {
+            let prefix = prefix.trim_end();
+            [
+                "参照",
+                "参考",
+                "根据",
+                "阅读",
+                "按",
+                "依据",
+                "采用",
+                "对照",
+                "摘自",
+                "关于",
+                "针对",
+                "基于",
+                "总结",
+                "结合",
+                "从",
+                "不要",
+                "不要用",
+                "别用",
+            ]
+            .iter()
+            .any(|term| prefix.ends_with(term))
+        });
+        if !linked && !input_reference && !NO_WRITE.is_match(before) {
             return true;
         }
         after_denial = Some(action.end());
@@ -104,6 +130,9 @@ mod tests {
             "麻烦把《说明.md》读一遍，写个摘要，贴在这里。",
             "不用写一份给全组的《简报.md》。",
             "别写进《月报.md》。",
+            "别把这段话写进《日志.md》，只在这里发我。",
+            "不要将分析结果保存为《备忘.md》。",
+            "写个摘要参考《原始材料.md》，在聊天里回复。",
             "写个结论给我就行，再看一下《附录.md》。",
         ] {
             assert!(!wants_report(question), "{question}");
