@@ -318,69 +318,102 @@ impl Workbook {
             }
         }
         let mut bad_roots = HashSet::new();
-        while let Some(r) = ready.pop_front() {
-            pending.remove(&r);
-            let deps = self.upstream.get(&r).map(Vec::as_slice).unwrap_or(&[]);
-            let inaccessible = deps
-                .iter()
-                .any(|d| blocked.contains(d) || (!dirty.contains(d) && self.untrusted.contains(d)));
-            if inaccessible {
-                blocked.insert(r.clone());
-                for d in deps {
-                    if !dirty.contains(d) && self.untrusted.contains(d) {
-                        bad_roots.insert(d.clone());
+        // The static graph includes both arms of IF. Try unresolved nodes
+        // with lazy reads after the ordinary topological queue drains.
+        // Bound retries independently of workbook size and never use a dirty
+        // formula's old cache to resolve a genuine cycle.
+        for pass in 0..=8 {
+            if pass > 0 {
+                if pending.is_empty() {
+                    break;
+                }
+                ready.extend(pending.keys().cloned());
+            }
+            let remaining = pending.len();
+            while let Some(r) = ready.pop_front() {
+                let Some(n) = pending.get(&r) else {
+                    continue;
+                };
+                let speculative = *n > 0;
+                if speculative && self.invalid.contains_key(&r) {
+                    continue;
+                }
+                let deps = self.upstream.get(&r).map(Vec::as_slice).unwrap_or(&[]);
+                let inaccessible = deps.iter().any(|d| {
+                    blocked.contains(d)
+                        || (!dirty.contains(d)
+                            && self.untrusted.contains(d)
+                            && !baseline.is_some_and(|m| m.contains_key(d)))
+                });
+                if inaccessible {
+                    blocked.insert(r.clone());
+                    for d in deps {
+                        if !dirty.contains(d) && self.untrusted.contains(d) {
+                            bad_roots.insert(d.clone());
+                        }
+                    }
+                } else if self.invalid.contains_key(&r) {
+                    bad_roots.insert(r.clone());
+                    blocked.insert(r.clone());
+                } else if let Some(f) = self.cell(&r).and_then(|c| c.formula.as_ref()) {
+                    result.recalculated_cells += 1;
+                    let get = |d: &CellRef| {
+                        let resolved = self.resolved(d);
+                        let d = resolved.as_ref();
+                        if let Some(x) = values.get(d) {
+                            return Ok(x.clone());
+                        }
+                        if !self.sheets.contains_key(&d.sheet) {
+                            return Err(Failure::Excel("#REF!".into()));
+                        }
+                        match self.cell(d) {
+                            Some(c) if c.formula.is_some() => baseline
+                                .filter(|_| !dirty.contains(d))
+                                .and_then(|b| b.get(d))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Failure::Unreliable(format!("无法重算上游公式 {d}"))
+                                }),
+                            Some(c) => Ok(c.value.clone()),
+                            None => Ok(Value::Blank),
+                        }
+                    };
+                    match evaluate(f.ast.as_ref().unwrap(), &r.sheet, &get) {
+                        Ok(v) => {
+                            values.insert(r.clone(), v);
+                        }
+                        Err(Failure::Excel(reason)) => {
+                            result.calculation_errors.push(Diagnostic {
+                                cell: r.clone(),
+                                reason: reason.clone(),
+                            });
+                            values.insert(r.clone(), Value::Error(reason));
+                        }
+                        Err(Failure::Unreliable(_)) if speculative => {
+                            result.recalculated_cells -= 1;
+                            continue;
+                        }
+                        Err(Failure::Unreliable(reason)) => {
+                            result.calculation_errors.push(Diagnostic {
+                                cell: r.clone(),
+                                reason,
+                            });
+                            blocked.insert(r.clone());
+                        }
                     }
                 }
-            } else if self.invalid.contains_key(&r) {
-                bad_roots.insert(r.clone());
-                blocked.insert(r.clone());
-            } else if let Some(f) = self.cell(&r).and_then(|c| c.formula.as_ref()) {
-                result.recalculated_cells += 1;
-                let get = |d: &CellRef| {
-                    let resolved = self.resolved(d);
-                    let d = resolved.as_ref();
-                    if let Some(x) = values.get(d) {
-                        return Ok(x.clone());
-                    }
-                    if !self.sheets.contains_key(&d.sheet) {
-                        return Err(Failure::Excel("#REF!".into()));
-                    }
-                    match self.cell(d) {
-                        Some(c) if c.formula.is_some() => baseline
-                            .and_then(|b| b.get(d))
-                            .cloned()
-                            .ok_or_else(|| Failure::Unreliable(format!("无法重算上游公式 {d}"))),
-                        Some(c) => Ok(c.value.clone()),
-                        None => Ok(Value::Blank),
-                    }
-                };
-                match evaluate(f.ast.as_ref().unwrap(), &r.sheet, &get) {
-                    Ok(v) => {
-                        values.insert(r.clone(), v);
-                    }
-                    Err(Failure::Excel(reason)) => {
-                        result.calculation_errors.push(Diagnostic {
-                            cell: r.clone(),
-                            reason: reason.clone(),
-                        });
-                        values.insert(r.clone(), Value::Error(reason));
-                    }
-                    Err(Failure::Unreliable(reason)) => {
-                        result.calculation_errors.push(Diagnostic {
-                            cell: r.clone(),
-                            reason,
-                        });
-                        blocked.insert(r.clone());
+                pending.remove(&r);
+                for d in self.downstream.get(&r).into_iter().flatten() {
+                    if let Some(n) = pending.get_mut(d) {
+                        *n -= 1;
+                        if *n == 0 {
+                            ready.push_back(d.clone())
+                        }
                     }
                 }
             }
-            for d in self.downstream.get(&r).into_iter().flatten() {
-                if let Some(n) = pending.get_mut(d) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.push_back(d.clone())
-                    }
-                }
+            if pass > 0 && pending.len() == remaining {
+                break;
             }
         }
         let leftovers: HashSet<_> = pending.into_keys().collect();
@@ -388,7 +421,10 @@ impl Workbook {
         blocked.extend(leftovers);
         for target in &targets {
             let r = target.as_ref();
-            if !dirty.contains(r) && self.untrusted.contains(r) {
+            if !dirty.contains(r)
+                && self.untrusted.contains(r)
+                && !baseline.is_some_and(|m| m.contains_key(r))
+            {
                 bad_roots.insert(r.clone());
                 blocked.insert(r.clone());
             }

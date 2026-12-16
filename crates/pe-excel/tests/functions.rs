@@ -91,3 +91,18 @@ fn aggregations_lookups_and_finance() {
         assert!(result(f).is_err(), "{f}")
     }
 }
+
+#[test]
+fn normal_distribution_functions() {
+    for (expr, expected) in [
+        ("NORMSDIST(0)", "0.5"),
+        ("NORMSDIST(-1)", "0.158655253931457"),
+        ("NORM.S.DIST(2,TRUE)", "0.977249868051821"),
+        ("NORM.S.DIST(0,FALSE)", "0.398942280401433"),
+    ] {
+        assert!(
+            (result(expr).unwrap().decimal().unwrap() - d(expected)).abs() < d("0.00000000001")
+        );
+    }
+    assert!(result("NORMSDIST()").is_err());
+}

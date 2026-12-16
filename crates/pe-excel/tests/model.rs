@@ -394,3 +394,21 @@ fn qualifiers_are_not_units_and_a_merged_value_cannot_belong_to_one_year() {
     assert_eq!(m.raw_value, Value::Number(n("99")));
     assert!(m.column_header.is_none());
 }
+
+#[test]
+fn lazy_branch_breaks_a_possible_cycle_but_never_uses_stale_values() {
+    let w = workbook(&[
+        (
+            "xl/worksheets/a.xml",
+            r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>IF(A1=1,5,C1)</f><v>42</v></c><c r="C1"><f>B1+1</f><v>42</v></c><c r="D1"><f>C1*2</f><v>84</v></c></row></sheetData></worksheet>"#,
+        ),
+        ("xl/worksheets/b.xml", "<worksheet/>"),
+    ]);
+    let t = [addr("A!D1")];
+    let x = w.calculate(&t);
+    assert_eq!(x.targets[0].after, Some(n("12")));
+    assert!(x.cycle_cells.is_empty());
+    let x = w.whatif(&[(addr("A!A1"), n("2"))], &t);
+    assert!(!x.targets[0].reliable);
+    assert_eq!(x.cycle_cells.len(), 2);
+}

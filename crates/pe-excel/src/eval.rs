@@ -147,6 +147,8 @@ pub fn supported(n: &str) -> bool {
             | "EXP"
             | "SQRT"
             | "PRODUCT"
+            | "NORMSDIST"
+            | "NORM.S.DIST"
             | "SUMPRODUCT"
     )
 }
@@ -436,6 +438,38 @@ fn function(n: &str, a: &[Grid]) -> Res<Value> {
         }
     };
     match n {
+        "NORMSDIST" | "NORM.S.DIST" => {
+            let modern = n == "NORM.S.DIST";
+            let length = if modern { 2 } else { 1 };
+            arity(length, length)?;
+            let x = num(0)?.to_f64().ok_or_else(|| err("#NUM!"))?;
+            let density = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
+            let probability = if modern && !v(1)?.truth()? {
+                density
+            } else if x.abs() >= 8.3 {
+                if x > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                // Marsaglia's expansion of the integral divided by the density.
+                let mut term = x;
+                let mut sum = x;
+                for divisor in (3..=511).step_by(2) {
+                    term *= x * x / f64::from(divisor);
+                    let next = sum + term;
+                    if next == sum {
+                        break;
+                    }
+                    sum = next;
+                }
+                (0.5 + density * sum).clamp(0.0, 1.0)
+            };
+            Ok(Number(
+                Decimal::try_from(probability).map_err(|_| err("#NUM!"))?,
+            ))
+        }
         "COUNT" | "COUNTA" => {
             arity(1, usize::MAX)?;
             let k = a
