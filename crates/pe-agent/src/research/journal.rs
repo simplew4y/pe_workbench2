@@ -41,6 +41,79 @@ pub(crate) fn outdated(row: &Value, assets: &Assets) -> bool {
     })
 }
 
+/// If explicitly asked to revisit the previous judgement after a same-file
+/// update, retain a labelled excerpt of what the user saw. Never add a
+/// superseded turn to search, source receipts, input premises or view lineage.
+pub(crate) fn comparison(
+    row: &Value,
+    assets: &Assets,
+    question: &str,
+    turn: usize,
+    recheck_workbooks: bool,
+) -> Option<Value> {
+    use std::sync::LazyLock;
+    static REFER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?:之前|原先|原来|刚才|前面|此前|先前|上次|上一?轮|前一?轮|旧版|当时|原)(?:的|你|我们|给出|做出|那个|这个|对[^。！？\n]{1,16}){0,4}(?:看法|观点|判断|结论|说法|回答|分析)|(?:这|那)个(?:判断|结论)还"
+    ).unwrap()
+    });
+    static RESET: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?:忽略|抛开|忘掉|不要|无需|别|不用|不必)(?:再|沿用|引用|回顾|考虑|看|管|参考|比较|对比|提|依赖){0,3}(?:之前|过去|旧|原|刚才|前|上|历史|先前|以往)|(?:仅|只)(?:按|看|基于|依据|根据)(?:当前|新|这|本)"
+    ).unwrap()
+    });
+    if !REFER.is_match(question)
+        || RESET.is_match(question)
+        || row["report_requested"] == true
+        || !row["withheld_workbook"].is_null()
+    {
+        return None;
+    }
+    let versions = source_versions(row);
+    let mut changed = false;
+    for (file, v) in versions {
+        let current = assets.get(file)?.material.version as u64;
+        if current < v {
+            return None;
+        }
+        changed |= current > v;
+    }
+    if !changed {
+        return None;
+    }
+    let text = match released_answer(row) {
+        Some(body) => body.to_owned(),
+        None => crate::delivery::conversation(row, turn, recheck_workbooks)?.answer,
+    };
+    let excerpt = historical_excerpt(&text)?;
+    Some(serde_json::json!({
+        "turn":turn, "superseded":true, "truncated":true,
+        "status":"旧版资料已失效，只回顾当时的说法，数字已遮去，不得引用或计算，须按新版重判",
+        "historical_excerpt":excerpt
+    }))
+}
+
+fn historical_excerpt(body: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"[+\-−]?(?:\p{N}+(?:[.,，]\p{N}+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+(?:点[零一二三四五六七八九]+)?)(?:[%％倍]|分之[零一二三四五六七八九十]+)?"
+    ).unwrap()
+    });
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.starts_with(['#', '|', '`', '>']) && s.chars().count() >= 6)?;
+    if line.contains("://")
+        || line.contains('!')
+        || line.contains('[')
+        || line.chars().count() > 420
+    {
+        return None;
+    }
+    Some(VALUE.replace_all(line, "〔略〕").into_owned())
+}
+
 /// Only return exact sentences that still exist in the released answer.
 /// This validation is shared by the next turn and the HTTP projection.
 pub fn released_views(row: &Value) -> Vec<View> {

@@ -412,3 +412,65 @@ async fn read_selected_terms_and_revisit_original_conditions_without_an_extra_ca
     assert!(!requests[6]["messages"].to_string().contains("用户前问原话"));
     assert!(packet(&requests[7]).get("input_check").is_none());
 }
+
+#[tokio::test]
+async fn explicit_comparison_only_recalls_the_visible_prior_position() {
+    let dir = root();
+    let name = "月报.txt";
+    let f = dir.path().join(name);
+    let old = "结算周期延长，周转走弱，应收增加九成，达到987万元。";
+    let mock = Mock::new(vec![
+        Script::text(old),
+        Script::text(APPROVE),
+        Script::calls(vec![("history_search", json!({}))], "回查"),
+        Script::text("现已按月结算。"),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut a = mock.agent(dir.path());
+    for (i, (q, body)) in [
+        (
+            "按附件看周转情况。",
+            "OLD_ONLY 周转走弱，应收增加九成，达到987万元。",
+        ),
+        (
+            "对照最新披露，你上一轮的判断还成立吗？",
+            "NEW_ONLY 现已按月结算。",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(&f, body).unwrap();
+        a.import(&f).unwrap();
+        let mut req = TurnRequest::new(i.to_string(), *q);
+        req.task = Task::Open;
+        req.files.push(name.into());
+        let out = a
+            .turn(req, CancellationToken::new(), events().0)
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    }
+    let rs = mock.requests();
+    for request in &rs[2..] {
+        let s = request["messages"].to_string();
+        assert!(
+            s.contains("结算周期延长，周转走弱") && s.contains("superseded"),
+            "{s}"
+        );
+        assert!(s.contains("NEW_ONLY") && !s.contains("OLD_ONLY"));
+        assert!(!s.contains("987万元") && !s.contains("九成"));
+    }
+    let audit = packet(rs.last().unwrap());
+    assert_eq!(audit["recalled_dialogue"][0]["superseded"], true);
+    assert!(!audit["prior_answers"].to_string().contains("周转走弱"));
+    let search = rs[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    assert!(!search.to_string().contains("结算周期延长"));
+    assert_eq!(a.history().unwrap()[0]["text"], old);
+}
