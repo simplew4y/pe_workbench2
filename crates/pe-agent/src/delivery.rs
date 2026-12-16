@@ -1,4 +1,5 @@
 //! A readable, explicitly qualified result is not a released research fact.
+mod workbook;
 use crate::{
     revision::{Assessment, Failure, State},
     RevisionCheck, Status,
@@ -295,8 +296,15 @@ pub fn qualified_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
 
 /// Apply the same visibility policy on delivery, reload and later follow-ups,
 /// including to receipts that predate the workbook correction flow.
-pub fn workbench_answer(out: &Value) -> Option<(&str, ReviewNotice)> {
-    qualified(out, true)
+pub fn workbench_answer(out: &Value) -> Option<(String, ReviewNotice)> {
+    let (body, mut notice) = qualified(out, true)?;
+    if body == WORKBOOK_HOLD {
+        if let Some(excerpt) = workbook::excerpt(out) {
+            notice.title = "原表读数可查，分析结论待核实".into();
+            return Some((excerpt, notice));
+        }
+    }
+    Some((body.to_owned(), notice))
 }
 
 fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, ReviewNotice)> {
@@ -339,10 +347,61 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
             })
         });
     if out["withheld_workbook"].is_object() || legacy_rejection {
+        let withheld = &out["withheld_workbook"];
+        if status == "partial"
+            && out["report_requested"] == false
+            && withheld["confirmed_sha256"] == checked["draft_sha256"]
+            && withheld["draft_sha256"].is_string()
+            && withheld["draft_sha256"] == out["reviewed_sha256"]
+            && !current
+            && last.is_some_and(|v| v["status"] == "Rejected")
+            && blockers.is_empty()
+            && checked["warnings"].as_array().is_some_and(Vec::is_empty)
+            && checked["content_anchors"]
+                .as_array()
+                .is_some_and(|anchors| {
+                    anchors
+                        .iter()
+                        .any(|a| a.as_str().is_some_and(|s| s.starts_with("cell:")))
+                })
+        {
+            return Some((
+                body,
+                ReviewNotice {
+                    title: "仅展示已核对的部分正文".into(),
+                    items: vec![ReviewItem {
+                        quotes: vec![],
+                        detail:
+                            "这一段的原表依据已单独核对。其余内容仍有疑点，不能据此推断完整结论。"
+                                .into(),
+                        explanation: None,
+                    }],
+                    checked_edit: None,
+                },
+            ));
+        }
+        let blocked = |codes: &[&str]| {
+            withheld["blockers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|issue| issue["code"].as_str().is_some_and(|s| codes.contains(&s)))
+        };
         let detail = if out["model_failure"] == "interrupted" {
             "模型连接中断，修订或复审未完成。"
         } else if last.is_some_and(|v| v["status"] == "Unavailable") {
             "独立审校未完成，暂时无法确认修订后的结论。"
+        } else if blocked(&["StaleVersion"]) {
+            "引用版本存在疑点。请先核对原文件版本，再使用对应期间的数值。"
+        } else if blocked(&[
+            "ArithmeticMismatch",
+            "MagnitudeMismatch",
+            "ColumnMismatch",
+            "EvidenceMismatch",
+        ]) {
+            "部分数字、列或推算与原表未能核对一致。请先核对期间、单位和公式引用。"
+        } else if blocked(&["UnknownCell", "UnreadPage", "UnreadLine"]) {
+            "部分引用超出已核实的读取范围，尚不足以支持完整结论。"
         } else if !blockers.is_empty()
             || out["withheld_workbook"]["blockers"]
                 .as_array()
@@ -537,7 +596,11 @@ pub(crate) fn conversation(
     if row["report_requested"] == true {
         return None;
     }
-    let (text, notice) = qualified(row, recheck_workbooks)?;
+    let (text, notice) = if recheck_workbooks {
+        workbench_answer(row)?
+    } else {
+        qualified_answer(row).map(|(s, n)| (s.to_owned(), n))?
+    };
     let question = row["question"].as_str()?;
     let doubts = notice
         .items
@@ -555,7 +618,7 @@ pub(crate) fn conversation(
     Some(pe_verify::UnverifiedAnswer {
         turn,
         question: excerpt(question, 800),
-        answer: excerpt(text, 1800),
+        answer: excerpt(&text, 1800),
         status: notice.title,
         doubts,
         truncated,

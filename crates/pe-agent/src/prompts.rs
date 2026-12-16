@@ -7,30 +7,42 @@ static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static REPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)保存|写入|落盘|写成文件|输出文件|导出|(?:生成|写成|输出|创建|存成)[^。；\n]{0,36}(?:\.md\b|Markdown\s*文件|报告文件)").unwrap()
+    Regex::new(concat!(
+        r"(?i)保存|写入|落盘|写成文件|输出文件|导出|",
+        r"(?:生成|写成|输出|创建|存成)[^。；，,\n]{0,36}(?:\.md\b|Markdown\s*文件|报告文件)|",
+        r"写一?(?:份|篇|个|封|张)\s*《[^《》。；\n]+\.md》"
+    ))
+    .unwrap()
+});
+static NO_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:不|不要|别|不用|无需|无须|不需要|不必|禁止|勿|避免|不允许|不得|不能)",
+        r"(?:\s*(?:直接|自动|擅自|另行|再次|再|先|立即)){0,3}\s*$"
+    ))
+    .unwrap()
 });
 pub fn limit(question: &str) -> Option<usize> {
     let c = LIMIT.captures(question)?;
     c.get(1).or(c.get(2))?.as_str().parse().ok()
 }
 pub fn wants_report(question: &str) -> bool {
-    REPORT.find_iter(question).any(|m| {
-        let prefix = question[..m.start()].trim_end();
-        ![
-            "不",
-            "不要",
-            "不用",
-            "无需",
-            "无须",
-            "不需要",
-            "不必",
-            "禁止",
-            "勿",
-            "避免",
-        ]
-        .iter()
-        .any(|negative| prefix.ends_with(negative))
-    })
+    // File permissions depend on the requested action. A negation may
+    // cover a list of verbs, but a later independent request stands alone.
+    let mut after_denial = None;
+    for action in REPORT.find_iter(question) {
+        let before = &question[..action.start()];
+        let linked = after_denial.is_some_and(|end| {
+            matches!(
+                before[end..].trim(),
+                "、" | "和" | "或" | "或者" | "及" | "并" | "并且"
+            )
+        });
+        if !linked && !NO_WRITE.is_match(before) {
+            return true;
+        }
+        after_denial = Some(action.end());
+    }
+    false
 }
 pub const SYSTEM: &str = concat!(
     "你是买方研究员。用简体中文交付能复核、能被新证据改变的研究结论。首句直接回答。优先覆盖每个明确问项，按问题选择结构，省去题干复述、泛泛风险与套话。",
@@ -71,4 +83,31 @@ pub fn compress(current: usize, limit: usize) -> String {
     let target = (limit as u128) * 68 / 100;
     let percent = (current as u128 * 100 - limit as u128 * 68).div_ceil(current as u128);
     format!("当前 {current} 字，硬上限 {limit} 字，目标 {target} 字，需削减 {percent}%。逐问保留结论和依据，取消多余标题、背景、重复推导、泛泛而谈的风险。保留各问项、方向、数值精度、条件及必要限制，按可用出处清单保留原文已有的必要出处。禁止添加网址、重算新案例或补充新结论。只返回完整 Markdown，不得截句。")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_report;
+    #[test]
+    fn negated_file_actions_are_not_publish_requests() {
+        for question in [
+            "只在聊天中回复，别导出。",
+            "请先别自动保存。",
+            "请勿直接写入。",
+            "暂时不需要另行落盘。",
+            "不必保存或导出文件。",
+            "不要写一份《摘要.md》。",
+            "阅读记录.md，归纳结果即可。",
+        ] {
+            assert!(!wants_report(question), "{question}");
+        }
+        for question in [
+            "请保存一份风险摘要。",
+            "不要写入原件，另行保存新报告。",
+            "别导出表格，请存成《说明.md》。",
+            "写一篇《回访纪要.md》给团队看。",
+        ] {
+            assert!(wants_report(question), "{question}");
+        }
+    }
 }

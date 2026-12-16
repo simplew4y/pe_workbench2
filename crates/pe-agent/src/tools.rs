@@ -29,6 +29,16 @@ pub(crate) struct Asset {
 }
 pub(crate) type Assets = BTreeMap<String, Arc<Asset>>;
 impl Asset {
+    // Only consult an already opened book here; workbook IO stays on the tool path.
+    pub(crate) fn may_have_sheet(&self, name: &str) -> bool {
+        self.book.get().is_none_or(|result| {
+            result.as_ref().is_ok_and(|book| {
+                book.sheet_order
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name))
+            })
+        })
+    }
     fn workbook(&self) -> Result<&Workbook> {
         ensure!(
             matches!(self.kind.as_str(), "xlsx" | "xlsm"),
