@@ -3,24 +3,25 @@
 const scenarios = new Map([
   ['QA', '财报取证与勾稽'],
   ['SYN', '多源交叉核验'],
-  ['IC', '投委会报告与文件交付'],
-  ['QOE', '盈利质量与交易尽调'],
+  ['IC', '财报点评与研究报告'],
+  ['QOE', '盈利质量与现金流分析'],
   ['TR', '多轮追踪与新证据更新'],
+  ['EXP', '市场预期与业绩偏差'],
   ['MX', '底稿与实际业绩核对'],
   ['DCF', '溯源与复算'],
   ['ST', '估值方法与敏感性分析'],
   ['RS', '真实公司情景测算与反推'],
-  ['ED', '估值模型变更、审批与撤销'],
+  ['ED', '估值模型变更与撤销'],
 ]);
 
 function parseTask(project) {
-  const meta = /^Workbench2 v2 · ([^·]+) · (\d{4}-\d{2}-\d{2})(?: · 第\s*([1-9]\d*)\s*轮)?$/.exec(project.note);
+  const meta = /^Workbench2 v([23]) · ([^·]+) · (\d{4}-\d{2}-\d{2})(?: · 第\s*([1-9]\d*)\s*轮)?$/.exec(project.note);
   const name = /^([^·]+) · ([A-Z]+)(\d{2,})\s+(.+)$/.exec(project.name);
   if (!meta || !name || !scenarios.has(name[2])) return null;
-  const [, model, date, round = '1'] = meta; // The first run only recorded its date.
+  const [, version, model, date, round = '1'] = meta; // The first run only recorded its date.
   const [, prefix, scenario, number, title] = name;
   const pilot = prefix === '联调';
-  const batch = `${pilot ? '联调' : '第 ' + round + ' 轮'} · ${date}`;
+  const batch = `${pilot ? '联调' : '第 ' + round + ' 轮'} · ${version === '2' ? '' : 'V' + version + ' · '}${date}`;
   return { project, model, date, round: pilot ? 0 : Number(round), batch, scenario, code: scenario + number, title };
 }
 

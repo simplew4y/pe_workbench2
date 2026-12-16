@@ -42,3 +42,12 @@ test('all ten scenarios keep the individual projects, sorted in exam order', () 
     for (const t of g.tasks) assert.equal(input.includes(t.project), true);
   }
 });
+
+test('different benchmark versions do not mix, including expectations questions', () => {
+  const v3 = note.replace('v2', 'v3');
+  const input = [row('old','Q4 · MX05 旧题'),row('new','Q4 · EXP02 预期差',v3)];
+  const {ordinary,models} = groupProjects(input);
+  assert.equal(ordinary.length,0);
+  assert.equal(models[0].groups.length,2);
+  assert.match(projectSubtitle(input[1]),/V3/);
+});
