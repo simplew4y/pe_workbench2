@@ -10,7 +10,10 @@ static REPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)保存|写入|落盘|写成文件|输出文件|导出|",
         r"(?:生成|写成|输出|创建|存成)[^。；，,\n]{0,36}(?:\.md\b|Markdown\s*文件|报告文件)|",
-        r"写一?(?:份|篇|个|封|张)\s*《[^《》。；\n]+\.md》"
+        // A named Markdown output can be separated from its action by a
+        // description. Do not grant write access for a bare input filename.
+        r"(?:写进|写到|整理成|汇总到|存入|另存为|记录到|(?:撰)?写一?(?:份|篇|个|封|张))",
+        r"[^《》。！？；，,、\n]{0,48}《[^《》。；\n]+\.md》"
     ))
     .unwrap()
 });
@@ -98,6 +101,10 @@ mod tests {
             "不必保存或导出文件。",
             "不要写一份《摘要.md》。",
             "阅读记录.md，归纳结果即可。",
+            "麻烦把《说明.md》读一遍，写个摘要，贴在这里。",
+            "不用写一份给全组的《简报.md》。",
+            "别写进《月报.md》。",
+            "写个结论给我就行，再看一下《附录.md》。",
         ] {
             assert!(!wants_report(question), "{question}");
         }
@@ -106,6 +113,9 @@ mod tests {
             "不要写入原件，另行保存新报告。",
             "别导出表格，请存成《说明.md》。",
             "写一篇《回访纪要.md》给团队看。",
+            "撰写一份能给同事看的《调研摘要.md》，发我。",
+            "把判断写进《每周跟踪.MD》。",
+            "不要落盘原始数据。结论整理成《记录.md》。",
         ] {
             assert!(wants_report(question), "{question}");
         }
