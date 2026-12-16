@@ -397,6 +397,9 @@ pub struct Ledger {
     cells: BTreeSet<(String, String)>,
     text_lines: BTreeMap<String, BTreeSet<u64>>,
     materials: BTreeMap<String, crate::Material>,
+    // An applied export may be named in the answer, but it was not
+    // imported or read. Never use it to resolve a sheet, amount or page.
+    exports: BTreeSet<String>,
     stale: BTreeSet<String>,
     dividends: Vec<usize>,
 }
@@ -508,6 +511,7 @@ impl Ledger {
             cells: BTreeSet::new(),
             text_lines: BTreeMap::new(),
             materials: r.materials.clone(),
+            exports: BTreeSet::new(),
             stale: BTreeSet::new(),
             dividends: vec![],
         };
@@ -683,6 +687,28 @@ impl Ledger {
         let file = field(v, "file");
         let tag = field(v, "kind");
         if !valid_receipt(t) || t.args["file"].is_string() && t.args["file"] != v["file"] {
+            return;
+        }
+        if t.name == "workbook_copy" {
+            let target = field(v, "target");
+            if t.args["file"] == file
+                && t.args["target"] == target
+                && file != target
+                && target.ends_with(".xlsx")
+                && !target.contains(['/', '\\'])
+                && v["path"] == format!("exports/{target}")
+                && v["status"] == "applied"
+                && v["applied"] == true
+                && !field(v, "approvalId").is_empty()
+                && field(v, "sha256").len() == 64
+                && field(v, "sha256").bytes().all(|ch| ch.is_ascii_hexdigit())
+                && r.materials.get(file).is_some_and(|m| {
+                    v["version"].as_u64() == Some(u64::from(m.version))
+                        && v["baseSha256"] == m.sha256
+                })
+            {
+                self.exports.insert(target.to_owned());
+            }
             return;
         }
         if !file.is_empty() {
@@ -1279,6 +1305,7 @@ impl Ledger {
             }
             for c in patterns::version_citation().captures_iter(text) {
                 if c[1].parse::<u32>().ok() != Some(version)
+                    && !self.inside_filename(text, c.get(1).unwrap().range())
                     && !references::coordinate_context(file, text, c.get(0).unwrap())
                 {
                     out.block(

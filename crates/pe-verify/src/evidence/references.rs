@@ -14,8 +14,38 @@ fn separated(prefix: &str) -> bool {
     prefix.is_empty()
         || prefix.ends_with(|c: char| !c.is_alphanumeric() && !"_-.‘'".contains(c))
         || [
-            "按", "据", "见", "自", "于", "为", "参照", "出处", "附件", "在", "是", "即", "与",
-            "及", "核实", "只有", "由", "复核", "指向", "将", "取", "读取", "原件", "来源",
+            "按",
+            "据",
+            "见",
+            "自",
+            "于",
+            "为",
+            "参照",
+            "出处",
+            "附件",
+            "在",
+            "是",
+            "即",
+            "与",
+            "及",
+            "核实",
+            "只有",
+            "由",
+            "复核",
+            "指向",
+            "将",
+            "取",
+            "读取",
+            "原件",
+            "来源",
+            "从",
+            "参看",
+            "查阅",
+            "另存为",
+            "另存",
+            "导出",
+            "副本",
+            "保存为",
         ]
         .iter()
         .any(|s| prefix.ends_with(s))
@@ -33,7 +63,28 @@ impl Ledger {
     pub(super) fn registered(&self, text: &str, end: usize) -> bool {
         self.materials
             .keys()
+            .chain(self.exports.iter())
             .any(|file| text[..end].strip_suffix(file).is_some_and(separated))
+    }
+
+    // Only the marker inside a complete known name is exempt. A version
+    // following the extension is a real assertion about the source.
+    pub(super) fn inside_filename(&self, text: &str, marker: Range<usize>) -> bool {
+        self.materials
+            .keys()
+            .chain(self.exports.iter())
+            .any(|file| {
+                text.match_indices(file).any(|(start, _)| {
+                    let end = start + file.len();
+                    start <= marker.start
+                        && marker.end <= end
+                        && separated(&text[..start])
+                        && !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        && !text[end..]
+                            .strip_prefix('.')
+                            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphanumeric()))
+                })
+            })
     }
 
     fn resolve_sheet(

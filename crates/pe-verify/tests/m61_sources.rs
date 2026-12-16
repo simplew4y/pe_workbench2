@@ -1022,3 +1022,71 @@ fn a_filing_link_can_point_to_an_already_read_byte_identical_local_page_range() 
     local[1].result["version"] = json!(2);
     assert!(blocked(&verify(local, web), Code::UnreadPage));
 }
+
+#[test]
+fn filename_markers_and_actual_source_versions_are_separate() {
+    let receipts = vec![
+        book("经营预测 v12.xlsx", "明细"),
+        pdf("季报.pdf", 2, "节选", vec![]),
+    ];
+    for claim in [
+        "详见《经营预测 v12.xlsx》及季报.pdf。",
+        "经营预测 v12.xlsx 版本1，参看季报.pdf。",
+    ] {
+        let report = evaluate(receipts.clone(), claim);
+        assert!(!blocked(&report, Code::StaleVersion), "{claim} {report:?}");
+        assert!(!blocked(&report, Code::EvidenceMismatch), "{claim}");
+    }
+    for claim in [
+        "经营预测 v12.xlsx 版本12。",
+        "经营预测 v12.xlsx（V12），见季报.pdf。",
+        "季报.pdf V12，经营预测 v12.xlsx。",
+        "经营预测 v12.xlsx.bak，见季报.pdf。",
+    ] {
+        assert!(
+            blocked(&evaluate(receipts.clone(), claim), Code::StaleVersion),
+            "{claim}"
+        );
+    }
+}
+
+#[test]
+fn only_an_applied_copy_can_be_named_and_it_never_proves_a_cell() {
+    let original = book("明细.xlsx", "经营");
+    let receipt = Receipt {
+        name: "workbook_copy".into(),
+        ok: true,
+        args: json!({"file":"明细.xlsx","target":"调整 v9.xlsx"}),
+        result: json!({"file":"明细.xlsx","target":"调整 v9.xlsx","version":1,
+            "baseSha256":"明细.xlsx-v1","approvalId":"abc","path":"exports/调整 v9.xlsx",
+            "status":"applied","applied":true,"sha256":"a".repeat(64)}),
+        ..Default::default()
+    };
+    let claim = "已从明细.xlsx导出《调整 v9.xlsx》。";
+    let good = evaluate(vec![original.clone(), receipt.clone()], claim);
+    assert!(
+        !blocked(&good, Code::StaleVersion) && !blocked(&good, Code::EvidenceMismatch),
+        "{good:?}"
+    );
+    let cell = evaluate(
+        vec![original.clone(), receipt.clone()],
+        "[调整 v9.xlsx]经营!B2=175万元。",
+    );
+    assert!(blocked(&cell, Code::UnknownCell), "{cell:?}");
+    for (key, val) in [
+        ("applied", json!(false)),
+        ("baseSha256", json!("other")),
+        ("target", json!("another.xlsx")),
+        ("sha256", json!("")),
+    ] {
+        let mut invalid = receipt.clone();
+        invalid.result[key] = val;
+        assert!(
+            blocked(
+                &evaluate(vec![original.clone(), invalid], claim),
+                Code::EvidenceMismatch
+            ),
+            "{key}"
+        );
+    }
+}
