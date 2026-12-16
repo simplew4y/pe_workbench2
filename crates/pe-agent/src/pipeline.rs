@@ -1041,9 +1041,9 @@ impl Turn {
     }
     // Never trade the last readable answer for an incomplete reply, reviewer
     // JSON, a generic placeholder or a revision introducing a new hard error.
-    fn accept_revision(&mut self, body: String) -> Result<()> {
+    async fn accept_revision(&mut self, body: String) -> Result<()> {
         let text = crate::official::cite_copies(&self.req, body);
-        let checked = self.check_text(&text);
+        let checked = self.check_revised_sources(&text).await?;
         // An independent reviewer can misattribute a number even when the
         // source is present. Re-review the original if the edit breaks its IDs.
         if self.stream.full_revision_review
@@ -1182,8 +1182,61 @@ impl Turn {
                 && !reply.content.trim().is_empty(),
             "修订未取得可交付的研究正文"
         );
-        self.accept_revision(reply.content)
+        self.accept_revision(reply.content).await
     }
+    // Match the exact bound pages and lines identified by the verifier.
+    // A revision may cite a different passage from the original answer.
+    fn document_gaps(&self, report: &VerifyReport) -> Vec<crate::llm::Call> {
+        report
+            .missing_pages
+            .iter()
+            .map(|(file, page)| ("pdf_read", json!({"mode":"page","file":file,"page":page})))
+            .chain(report.missing_lines.iter().map(|(file, start, count)| {
+                (
+                    "text_read",
+                    json!({"file":file,"start":start,"count":count}),
+                )
+            }))
+            .filter(|(name, args)| {
+                args["file"]
+                    .as_str()
+                    .is_some_and(|file| self.scope.assets.contains_key(file))
+                    && !self
+                        .req
+                        .evidence
+                        .iter()
+                        .any(|r| r.name == *name && r.args == *args)
+            })
+            .take(3)
+            .map(|(name, args)| research::call(name, args))
+            .collect()
+    }
+
+    async fn read_document_gaps(&mut self, reads: Vec<crate::llm::Call>) -> Result<bool> {
+        if reads.is_empty() {
+            return Ok(false);
+        }
+        let pages = self.execute(reads).await?;
+        let start = self.req.evidence.len();
+        self.req.evidence.extend(pages);
+        self.complete_tables(start).await?;
+        self.prepared.take();
+        Ok(true)
+    }
+
+    async fn check_revised_sources(&mut self, text: &str) -> Result<VerifyReport> {
+        let mut checked = self.check_text(text);
+        // Only a full independent re-review can consume new source evidence.
+        if self.stream.workbook_chat || self.req.report || self.stream.full_revision_review {
+            let reads = self.document_gaps(&checked);
+            if self.read_document_gaps(reads).await? {
+                self.refresh_verification();
+                checked = self.check_text(text);
+            }
+        }
+        Ok(checked)
+    }
+
     async fn prepare(&mut self, auto_read: bool) -> Result<()> {
         if auto_read {
             self.read_materials().await?;
@@ -1200,34 +1253,8 @@ impl Turn {
         self.set_text(body);
         // Refresh the ledger once, before review. Reading a page is not
         // proof of a claim. It must also reach the local checks and reviewer.
-        let reads = self
-            .out
-            .verification
-            .missing_pages
-            .iter()
-            .map(|(file, page)| {
-                research::call("pdf_read", json!({"mode":"page","file":file,"page":page}))
-            })
-            .chain(
-                self.out
-                    .verification
-                    .missing_lines
-                    .iter()
-                    .map(|(file, start, count)| {
-                        research::call(
-                            "text_read",
-                            json!({"file":file,"start":start,"count":count}),
-                        )
-                    }),
-            )
-            .take(3)
-            .collect::<Vec<_>>();
-        if !reads.is_empty() {
-            let pages = self.execute(reads).await?;
-            let start = self.req.evidence.len();
-            self.req.evidence.extend(pages);
-            self.complete_tables(start).await?;
-            self.prepared.take();
+        let reads = self.document_gaps(&self.out.verification);
+        if self.read_document_gaps(reads).await? {
             self.set_text(self.out.text.clone());
         }
         if self.stream.workbook_chat {

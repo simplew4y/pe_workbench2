@@ -332,7 +332,7 @@ impl Turn {
                 self.refresh_verification();
             }
             let mut text = crate::official::cite_copies(&self.req, candidate?);
-            let mut checked = self.check_text(&text);
+            let mut checked = self.check_revised_sources(&text).await?;
             if self.read_missing_cells(self.gap_reads(&checked)).await? {
                 self.refresh_verification();
                 checked = self.check_text(&text);

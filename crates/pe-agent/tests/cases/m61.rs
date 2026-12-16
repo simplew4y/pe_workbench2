@@ -666,3 +666,77 @@ async fn unbound_values_remain_internal_after_a_local_edit() {
     assert!(pe_agent::released_answer(&stored).is_none());
     assert!(!json!(notice).to_string().contains("旧说法"));
 }
+
+#[tokio::test]
+async fn mixed_revision_reads_a_new_document_page_before_its_own_review() {
+    let dir = root();
+    let revised = "运费明细见附录.pdf 第13页，须复核结算口径。";
+    let mock = Mock::new(vec![
+        Script::text("运费已核实。"),
+        Script::text(r#"{"pass":false,"issues":["缺少运费出处"]}"#),
+        Script::text(revised),
+        Script::text(APPROVE),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.recheck_workbooks = true;
+    cfg.require_chat_review = true;
+    let f = dir.path().join("附录.pdf");
+    let status = std::process::Command::new(&cfg.python)
+        .args([
+            "-B",
+            "-c",
+            r#"
+import pymupdf,sys
+with pymupdf.open() as pdf:
+    for n in range(1,21):
+        pdf.new_page().insert_text((64,72),"Freight schedule" if n==13 else "Other details")
+    pdf.save(sys.argv[1])
+"#,
+        ])
+        .arg(&f)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut agent = ResearchAgent::open(cfg).unwrap();
+    agent.import(book()).unwrap();
+    agent.import(f).unwrap();
+    let mut req = TurnRequest::new("mixed", "对照两份材料，说明运费口径。");
+    req.task = Task::Open;
+    req.explicit_scope = true;
+    req.online = Some(false);
+    req.files = vec![BOOK.into(), "附录.pdf".into()];
+    let out = agent
+        .turn(req, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Completed, "{}", out.reason);
+    assert_eq!(out.text, revised);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    let saw_page = |i: usize| {
+        let p: Value =
+            serde_json::from_str(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        p["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| {
+                v["name"] == "pdf_read"
+                    && v["ok"] == true
+                    && v["args"]["mode"] == "page"
+                    && v["args"]["page"] == 13
+                    && v["result"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Freight schedule")
+            })
+            .count()
+    };
+    assert_eq!(saw_page(1), 0);
+    assert_eq!(saw_page(3), 1);
+    assert!(out
+        .verification
+        .content_anchors
+        .contains("page:附录.pdf#13"));
+}
