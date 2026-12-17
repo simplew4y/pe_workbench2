@@ -440,6 +440,21 @@ fn approved_literals_round_trip_and_recalculate_without_touching_shared_strings(
         pe_excel::write_verified_copy(&src, &dst, &changes).unwrap(),
         changes
     );
+    let original = Workbook::open(&src).unwrap();
+    let scenario = original.whatif_values(
+        &changes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>(),
+        &[addr("A!C1"), addr("A!D1")],
+    );
+    assert_eq!(scenario.targets[0].before_value, Some(Number(n("3"))));
+    assert_eq!(scenario.targets[0].after_value, Some(Number(n("8"))));
+    assert_eq!(scenario.targets[1].after_value, Some(Bool(true)));
+    assert_eq!(
+        original.cell(&addr("A!A1")).unwrap().value,
+        Text("No".into())
+    );
     let book = Workbook::open(&dst).unwrap();
     assert_eq!(book.cell(&addr("A!C1")).unwrap().value, Number(n("8")));
     assert!(book.cell(&addr("A!C1")).unwrap().formula.is_some());

@@ -248,6 +248,19 @@ impl Workbook {
         }
     }
     pub fn whatif(&self, overrides: &[(CellRef, Decimal)], targets: &[CellRef]) -> WhatIfResult {
+        let values = overrides
+            .iter()
+            .map(|(r, n)| (r.clone(), Value::Number(*n)))
+            .collect::<Vec<_>>();
+        self.whatif_values(&values, targets)
+    }
+    /// Simulate a typed scenario without changing the book or its caches.
+    /// The tool validates the requested cells and types against this workbook.
+    pub fn whatif_values(
+        &self,
+        overrides: &[(CellRef, Value)],
+        targets: &[CellRef],
+    ) -> WhatIfResult {
         // An XLSX can contain values cached before its last input edits. Establish
         // the baseline for the whole affected branch, including its side inputs,
         // then recalculate only downstream cells for the scenario.
@@ -271,7 +284,7 @@ impl Workbook {
     }
     fn calculate_values(
         &self,
-        overrides: &[(CellRef, Decimal)],
+        overrides: &[(CellRef, Value)],
         targets: &[CellRef],
         scenario: Option<(HashSet<CellRef>, &HashMap<CellRef, Value>)>,
     ) -> (WhatIfResult, HashMap<CellRef, Value>) {
@@ -283,7 +296,7 @@ impl Workbook {
             let resolved = self.resolved(r);
             let r = resolved.as_ref();
             if self.sheets.contains_key(&r.sheet) {
-                values.insert(r.clone(), Value::Number(*n));
+                values.insert(r.clone(), n.clone());
             } else {
                 blocked.insert(r.clone());
                 result.calculation_errors.push(Diagnostic {

@@ -14,6 +14,61 @@ fn decimal(v: &Value) -> Result<Decimal> {
         None => v.to_string().parse()?,
     })
 }
+fn scenario_input(cell: &CellFact, arg: &Value) -> Result<pe_excel::Value> {
+    use pe_excel::Value as Excel;
+    let addr = &cell.reference;
+    if cell.formula.is_some() {
+        let refs = cell
+            .upstream_refs
+            .iter()
+            .take(6)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if refs.is_empty() {
+            bail!("{addr} 是公式格，不能直接修改。可在表外单独计算调整金额。");
+        }
+        bail!(
+            "{addr} 是公式格，不能直接修改。请先核对上游输入格：{}",
+            refs.join("、")
+        );
+    }
+    anyhow::ensure!(cell.is_hardcoded, "{addr} 需要已有的常量输入");
+    match &cell.raw_value {
+        Excel::Text(_) => {
+            let text = arg
+                .as_str()
+                .filter(|s| pe_excel::valid_input_text(s))
+                .with_context(|| format!("{addr} 需要文本常量，不接受公式"))?;
+            Ok(Excel::Text(text.to_owned()))
+        }
+        Excel::Bool(_) => {
+            let b = arg
+                .as_bool()
+                .or_else(|| arg.as_str()?.to_ascii_lowercase().parse::<bool>().ok())
+                .with_context(|| format!("{addr} 需要 true 或 false"))?;
+            Ok(Excel::Bool(b))
+        }
+        Excel::Number(_) => {
+            let pct = arg
+                .as_str()
+                .and_then(|s| s.trim().strip_suffix(['%', '％']));
+            let value = if let Some(p) = pct.filter(|_| cell.unit == Unit::DecimalRatio) {
+                p.trim()
+                    .parse::<Decimal>()
+                    .ok()
+                    .and_then(|n| n.checked_div(Decimal::ONE_HUNDRED))
+                    .with_context(|| format!("{addr} 百分比格式无效"))?
+            } else {
+                decimal(arg).with_context(|| {
+                    format!("{addr} 需要无单位的十进制数，只有比例格可使用百分号")
+                })?
+            };
+            Ok(Excel::Number(value))
+        }
+        _ => bail!("{addr} 不是可试算输入格"),
+    }
+}
+
 fn fact(f: &CellFact) -> Value {
     json!({"cell":f.reference.to_string(),"metric":f.metric,"entity":f.entity,"column_header":f.column_header,"row_label":f.row_label,"period":f.period,"basis_type":f.basis_type,"unit":f.unit,"currency":f.currency,"value":f.raw_value.text(),"display":f.display_value,"formula":f.formula})
 }
@@ -147,12 +202,9 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
                 .iter()
                 .map(|(k, v)| {
                     let addr: CellRef = k.parse().map_err(anyhow::Error::msg)?;
-                    let value = decimal(v).with_context(|| {
-                        format!(
-                            "changes 中 {addr} 的值必须是无单位的十进制数，百分比请用小数表示。"
-                        )
-                    })?;
-                    Ok((addr, value))
+                    let input = w.fact(&addr).with_context(|| format!("缺少输入 {addr}"))?;
+                    let value = scenario_input(&input, v)?;
+                    Ok((input.reference, value))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let targets = a["targets"]
@@ -170,14 +222,9 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
             anyhow::ensure!(!targets.is_empty(), "targets 缺少试算目标格");
             let mut seen = BTreeSet::new();
             for (addr, _) in &changes {
-                let input = w.fact(addr).with_context(|| format!("缺少输入 {addr}"))?;
-                anyhow::ensure!(
-                    input.is_hardcoded && input.raw_value.decimal().is_some(),
-                    "{addr} 必须为数值输入格"
-                );
-                anyhow::ensure!(seen.insert(input.reference), "输入重复 {addr}");
+                anyhow::ensure!(seen.insert(addr), "输入重复 {addr}");
             }
-            let result = w.whatif(&changes, &targets);
+            let result = w.whatif_values(&changes, &targets);
             let mut v = json!(result);
             v["partial"] = json!(
                 !result.unreliable_cells.is_empty() || result.targets.iter().any(|c| !c.reliable)
@@ -278,7 +325,27 @@ mod tests {
             decimal(&row["scenario_targets"][0]["after"]).unwrap(),
             Decimal::new(5664, 1)
         );
-        for invalid in ["文本", "40%", "2元"] {
+        let mut input = w.fact(&"经营模型!D7".parse().unwrap()).unwrap();
+        input.unit = Unit::DecimalRatio;
+        assert_eq!(
+            scenario_input(&input, &json!("40%")).unwrap(),
+            pe_excel::Value::Number(Decimal::new(4, 1))
+        );
+        input.unit = Unit::Unknown;
+        assert!(scenario_input(&input, &json!("40%")).is_err());
+        input.raw_value = pe_excel::Value::Text("关闭".into());
+        assert_eq!(
+            scenario_input(&input, &json!("打开")).unwrap(),
+            pe_excel::Value::Text("打开".into())
+        );
+        assert!(scenario_input(&input, &json!("=TRUE()")).is_err());
+        input.raw_value = pe_excel::Value::Bool(false);
+        assert_eq!(
+            scenario_input(&input, &json!("TRUE")).unwrap(),
+            pe_excel::Value::Bool(true)
+        );
+        assert!(scenario_input(&input, &json!("1")).is_err());
+        for invalid in ["文本", "2元"] {
             scenario["changes"] = json!({"经营模型!D7":invalid});
             let err = run("model_whatif", &scenario, Some(&w))
                 .unwrap_err()
