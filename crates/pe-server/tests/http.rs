@@ -1380,7 +1380,7 @@ async fn browser_shows_one_qualified_answer_and_live_retry_without_leaking_delta
 }
 
 #[tokio::test]
-async fn unapproved_report_stays_in_chat_without_publishing_or_informing_followups() -> Result<()> {
+async fn unapproved_report_is_a_marked_draft_and_cannot_inform_followups() -> Result<()> {
     let body = "无法证实的回款承诺。";
     let a = Server::start(vec![
         Script::calls(
@@ -1404,12 +1404,16 @@ async fn unapproved_report_stays_in_chat_without_publishing_or_informing_followu
     assert_eq!(r["text"], body);
     assert_eq!(r["status"], "partial");
     assert!(r["reviewNotice"].is_object());
-    assert!(r["reviewNotice"].to_string().contains("未保存为正式报告"));
-    assert!(r["report"].is_null());
-    assert!(std::fs::read_dir(a.root().join("exports"))?
-        .next()
-        .is_none());
-    assert_eq!(a.get("/api/materials").await?, json!([]));
+    assert!(r["reviewNotice"].to_string().contains("草稿"));
+    assert_eq!(r["report"]["draft"], true);
+    assert_eq!(r["report"]["path"], "exports/回款.md");
+    let saved = std::fs::read_to_string(a.root().join("exports/回款.md"))?;
+    assert!(saved.starts_with("> **待核验草稿**") && saved.ends_with(body));
+    assert_eq!(
+        a.get("/api/materials").await?[0]["relPath"],
+        r["report"]["path"]
+    );
+    assert_eq!(a.state(&s).await?["messages"][1]["report"], r["report"]);
     assert!(!r.to_string().contains("未显示的第一版"));
     a.send(&s, "接下来应查什么？").await?;
     assert_eq!(
