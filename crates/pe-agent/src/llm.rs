@@ -392,10 +392,11 @@ impl Runtime {
                         && t.audit_rounds == 1
                         && t.revision_rounds == 1
                         && t.repair_calls > 0
-                        && t.reconcile_calls == 0
+                        && (t.reconcile_calls == 0
+                            || self.config.local_qwen4.is_some() && t.reconcile_calls == 1)
                         && req.level == ThinkingLevel::Off
                         && req.tools.is_empty(),
-                    "只允许在普通聊天修订后逐项复核一次"
+                    "普通聊天修订后的逐项复核已达上限"
                 );
             }
             _ => {}
@@ -415,7 +416,11 @@ impl Runtime {
             _ if matches!(phase, Phase::Inputs | Phase::AuditFormat) => 800,
             _ if matches!(phase, Phase::Reconcile(_)) => {
                 if self.config.local_qwen4.is_some() {
-                    2048
+                    if state.timing.reconcile_calls == 0 {
+                        2048
+                    } else {
+                        4096
+                    }
                 } else {
                     1536
                 }

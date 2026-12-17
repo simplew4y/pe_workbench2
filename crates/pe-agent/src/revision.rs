@@ -191,41 +191,61 @@ impl Runtime {
     ) -> Result<RevisionCheck> {
         let payload = packet(question, issues, revision);
         let request_sha256 = hash(payload.as_bytes());
-        let messages = [
+        let mut messages = [
             json!({"role":"system","content":INSTRUCTION}),
             json!({"role":"user","content":payload}),
         ];
-        let response = self
-            .request(
-                Request {
-                    phase: Phase::Reconcile(issues.len()),
-                    level: ThinkingLevel::Off,
-                    messages: &messages,
-                    tools: &[],
-                },
-                stream,
-            )
-            .await;
-        stream.check()?;
-        let result = match response {
-            Ok(reply) if reply.finish == "stop" && reply.calls.is_empty() => {
-                match parse(&reply.content, issues.len(), revision) {
-                    Some(checks) => Assessment::Checked { checks },
-                    None => Assessment::Unavailable {
-                        cause: Failure::Invalid,
+        let result = loop {
+            let response = self
+                .request(
+                    Request {
+                        phase: Phase::Reconcile(issues.len()),
+                        level: ThinkingLevel::Off,
+                        messages: &messages,
+                        tools: &[],
                     },
+                    stream,
+                )
+                .await;
+            stream.check()?;
+            let result = match response {
+                Ok(reply) if reply.finish == "stop" && reply.calls.is_empty() => {
+                    match parse(&reply.content, issues.len(), revision) {
+                        Some(checks) => Assessment::Checked { checks },
+                        None => Assessment::Unavailable {
+                            cause: Failure::Invalid,
+                        },
+                    }
                 }
+                Ok(reply) if reply.finish == "length" => Assessment::Unavailable {
+                    cause: Failure::Truncated,
+                },
+                Ok(_) => Assessment::Unavailable {
+                    cause: Failure::Invalid,
+                },
+                Err(_) if stream.model_failure.is_some() => Assessment::Unavailable {
+                    cause: Failure::Request,
+                },
+                Err(err) => return Err(err),
+            };
+            // Only a malformed or truncated local envelope is retryable.
+            // A genuine objection (including an uncertain quote) is final.
+            // Never replay invalid model output, rerun tools or change the text.
+            if self.config.local_qwen4.is_some()
+                && stream.timing.reconcile_calls == 1
+                && matches!(
+                    result,
+                    Assessment::Unavailable {
+                        cause: Failure::Invalid | Failure::Truncated
+                    }
+                )
+            {
+                messages[0]["content"] = json!(format!(
+                "{INSTRUCTION}请按 1 到 {} 顺序逐条返回，每个编号只用一次。依据用简短的公开表述，不含工具名及内部字段。不能确定时用 uncertain。",issues.len()
+            ));
+                continue;
             }
-            Ok(reply) if reply.finish == "length" => Assessment::Unavailable {
-                cause: Failure::Truncated,
-            },
-            Ok(_) => Assessment::Unavailable {
-                cause: Failure::Invalid,
-            },
-            Err(_) if stream.model_failure.is_some() => Assessment::Unavailable {
-                cause: Failure::Request,
-            },
-            Err(err) => return Err(err),
+            break result;
         };
         Ok(RevisionCheck {
             request_sha256,

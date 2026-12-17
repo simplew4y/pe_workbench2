@@ -782,3 +782,64 @@ async fn workbook_confirmation_cannot_bypass_cell_verification() -> Result<()> {
     assert!(row["researchViews"].is_null());
     Ok(())
 }
+
+#[tokio::test]
+async fn local_recheck_retries_only_invalid_or_truncated_results() -> Result<()> {
+    let answer = "负债期限及票据明细需要交叉核对。";
+    for (bad, retry, status) in [
+        (
+            Script::truncated(),
+            Some(Script::checked(answer)),
+            "revision_checked",
+        ),
+        (
+            Script::text("错误的返回格式"),
+            Some(Script::text("仍然无效")),
+            "partial",
+        ),
+        (
+            Script::text(
+                r#"{"checks":[{"id":1,"state":"open","quote":"","reason":"仍缺少存货数据。"}]}"#,
+            ),
+            None,
+            "partial",
+        ),
+    ] {
+        let mut seq = vec![
+            Script::text("请核对负债。"),
+            Script::text(REJECT),
+            Script::text(answer),
+            bad,
+        ];
+        let expected = if retry.is_some() { 2 } else { 1 };
+        seq.extend(retry);
+        let mock = Mock::new(seq).await;
+        let a = Server::configured(vec![], |c| c.qwen4 = Some(local(&mock).unwrap())).await?;
+        let s: Value = a
+            .post(
+                "/api/sessions",
+                json!({"model":LocalQwen4::MODEL,"thinkingLevel":"high"}),
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let id = s["id"].as_str().unwrap();
+        let mut stream = a.events(Some(id)).await?;
+        a.send(id, "分析风险").await?;
+        let record = stream.until("turn.delivered").await?["record"].clone();
+        assert_eq!(record["status"], status, "{}", record["reason"]);
+        assert_eq!(record["text"], answer);
+        assert_eq!(record["timing"]["reconcile_calls"], expected);
+        assert_eq!(record["timing"]["repair_calls"], 1);
+        let req = mock.requests();
+        assert_eq!(req.len(), 3 + expected as usize);
+        if expected == 2 {
+            assert_eq!(req[3]["messages"][1], req[4]["messages"][1]);
+            assert_eq!(req[4]["max_tokens"], 4096);
+            assert!(req[4].get("tools").is_none());
+            assert!(!req[4].to_string().contains("错误的返回格式"));
+        }
+    }
+    Ok(())
+}
