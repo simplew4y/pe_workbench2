@@ -236,18 +236,25 @@ impl Tools {
         Ok(())
     }
     fn publish(&self, path: &str, out: &TurnOutcome) -> Result<SavedReport> {
-        ensure!(
-            out.reviewed_sha256.as_deref() == Some(&out.verification.draft_sha256),
-            "报告正文缺少对应的独立审校"
-        );
-        let receipt = pe_verify::publish_report(
-            &self.root,
-            path,
-            &out.text,
-            &out.verification,
-            out.audit.last().context("缺少独立审校")?,
-        )?;
+        let draft = out.status == crate::Status::Partial;
+        let receipt = if draft {
+            pe_verify::publish::save_review_draft(&self.root, path, &out.text, &out.verification)?
+        } else {
+            ensure!(
+                out.status == crate::Status::Completed
+                    && out.reviewed_sha256.as_deref() == Some(&out.verification.draft_sha256),
+                "报告正文缺少对应的独立审校"
+            );
+            pe_verify::publish_report(
+                &self.root,
+                path,
+                &out.text,
+                &out.verification,
+                out.audit.last().context("缺少独立审校")?,
+            )?
+        };
         Ok(SavedReport {
+            draft,
             path: receipt.path,
             sha256: receipt.sha256,
             bytes: receipt.bytes,

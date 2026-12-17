@@ -223,7 +223,7 @@ function reportKey(path) {
   return `${state.project.id}|${path}#${version || ''}`;
 }
 
-function reportCardHTML(path, highlightBudget = { remaining: 4 }) {
+function reportCardHTML(path, highlightBudget = { remaining: 4 }, draft = false) {
   const name = path.split('/').pop();
   const key = reportKey(path);
   const cached = reportCache.get(key);
@@ -233,7 +233,7 @@ function reportCardHTML(path, highlightBudget = { remaining: 4 }) {
   return `<section class="msg-report" data-report-path="${esc(path)}">
       <div class="report-summary">
         ${icon('file-text', 13)}
-        <span class="report-title">完整报告</span>
+        <span class="report-title">${draft ? '待核验草稿' : '完整报告'}</span>
         ${typeof state !== 'undefined' && (state.pendingMerges || []).some(a => a.path === path) ? '<span class="ap-badge warn">待并入</span>' : ''}
         <span class="report-name">${esc(name)}</span>
       </div>
@@ -473,7 +473,9 @@ function messageHTML(m, { openGroups } = {}) {
     ? '<p class="answer-note listed-links" role="note">原件列有以下链接，未读取目标网页。'+m.listedLinks.map(url=>sourceChip({kind:'url',url})).join('、')+'</p>' : '';
   const sources = delivered ? referenceBar(citations) : '';
   if (sources) body = inlineReferences(body,citations);
-  const reports = isUser || qualified ? '' : reportPathsFor(m).map(path => reportCardHTML(path, highlightBudget)).join('');
+  const draft = warned && m.report?.draft === true && m.report.path;
+  const reports = draft ? reportCardHTML(draft, highlightBudget, true)
+    : isUser || qualified ? '' : reportPathsFor(m).map(path => reportCardHTML(path, highlightBudget)).join('');
   const turnAttr = delivered ? ' data-answer-turn="' + esc(m.turnId) + '" tabindex="-1"' : '';
   return `<article${turnAttr} class="msg ${isUser ? 'user' : 'assistant'}"${group && groupKey ? ` data-process-key="${esc(groupKey)}"` : ''}>
       <span class="msg-avatar">${isUser ? '林' : icon('spark', 15)}</span>

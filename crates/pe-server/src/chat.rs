@@ -464,6 +464,9 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
                     row["verificationMethod"] = json!("workbook_excerpt");
                 }
             }
+            if out["report_requested"] == true && out["report"]["draft"] == true {
+                row["report"] = out["report"].clone();
+            }
             row["text"] = json!(body);
             row["citations"] = json!(citations(out));
             row["reason"] = json!(notice.title);
@@ -938,6 +941,7 @@ fn submit_inner(
     // Scheduled jobs cannot consume a targeted check as a publication grant.
     config.check_chat_revisions &= manual;
     config.recheck_workbooks = manual;
+    config.allow_report_drafts = manual && v["readOnly"] != true;
     config.primary_thinking = level;
     config.tool_thinking = level;
     let mut request = TurnRequest::new(&id, question);

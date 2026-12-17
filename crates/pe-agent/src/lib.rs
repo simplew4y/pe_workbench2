@@ -115,6 +115,8 @@ pub struct AgentConfig {
     /// Interactive Workbench sessions can spend additional calls on source
     /// lookups and full re-audits. CLI and scheduled jobs keep their budgets.
     pub recheck_workbooks: bool,
+    /// Only interactive, explicitly requested exports may produce a marked draft.
+    pub allow_report_drafts: bool,
     pub enable_web: bool,
     pub public_dns_fallback: bool,
     pub timeout: Duration,
@@ -200,6 +202,7 @@ impl AgentConfig {
             require_chat_review: false,
             check_chat_revisions: true,
             recheck_workbooks: false,
+            allow_report_drafts: false,
             public_dns_fallback: true,
             enable_web: false,
             timeout: Duration::from_secs(150),
@@ -325,6 +328,8 @@ pub enum ModelFailure {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedReport {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     pub path: String,
     pub sha256: String,
     pub bytes: usize,
@@ -423,6 +428,7 @@ pub fn released_answer(out: &serde_json::Value) -> Option<&str> {
         .as_u64()
         .is_some_and(|n| n > 0);
     if out["status"] != "completed"
+        || out["report"]["draft"] == true
         || !out["withheld_workbook"].is_null()
         || !out["revision_check"].is_null()
         || !pe_verify::readable_body(text)

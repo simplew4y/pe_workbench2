@@ -2518,3 +2518,42 @@ async fn interactive_workbook_keeps_complete_analysis_after_two_rejections() {
     row["text"] = json!("篡改正文");
     assert!(pe_agent::workbench_answer(&row).is_none());
 }
+
+#[tokio::test]
+async fn explicit_interactive_export_gets_a_marked_draft_without_approval() {
+    let dir = root();
+    let mock = Mock::new(vec![
+        staged("原始报告正文。"),
+        Script::text(REJECT),
+        Script::text("修订后完整报告正文。"),
+        Script::text(REJECT),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.allow_report_drafts = true;
+    let mut agent = ResearchAgent::open(cfg).unwrap();
+    let out = agent
+        .turn(
+            TurnRequest::new("draft", "请保存报告"),
+            CancellationToken::new(),
+            events().0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Partial, "{}", out.reason);
+    let receipt = out.report.as_ref().unwrap();
+    assert!(receipt.draft);
+    let body = std::fs::read_to_string(dir.path().join(&receipt.path)).unwrap();
+    assert!(body.starts_with("> **待核验草稿**"));
+    assert!(body.ends_with(&out.text));
+    assert_eq!(pe_verify::publish::hash(body.as_bytes()), receipt.sha256);
+    let mut row = json!(out);
+    assert!(pe_agent::workbench_answer(&row)
+        .unwrap()
+        .1
+        .items
+        .iter()
+        .any(|item| item.detail.contains("草稿")));
+    row["status"] = json!("completed");
+    assert!(pe_agent::released_answer(&row).is_none());
+}

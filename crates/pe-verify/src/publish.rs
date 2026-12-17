@@ -49,6 +49,33 @@ pub fn publish_report(
     {
         return Err(denied("报告尚未通过本地核验与独立审校"));
     }
+    write_markdown(root, relative, body)
+}
+
+/// Never label a partial review as approval. Bind the marked file to the
+/// current checked text and retain all filesystem checks of a final export.
+pub fn save_review_draft(
+    root: &Path,
+    relative: &str,
+    body: &str,
+    checked: &VerifyReport,
+) -> io::Result<PublishReceipt> {
+    if checked.draft_sha256 != hash(body.as_bytes())
+        || !crate::readable_body(body)
+        || checked.blocking_issues.iter().any(|issue| {
+            matches!(
+                issue.code,
+                crate::Code::InternalMetaLeak | crate::Code::EmptyDraft
+            )
+        })
+    {
+        return Err(denied("报告草稿正文无效"));
+    }
+    let marked = format!("> **待核验草稿**\n> 本文尚未通过全部核验。请结合会话中的审校提示，核对关键数字、引用和结论后再使用。\n\n{body}");
+    write_markdown(root, relative, &marked)
+}
+
+fn write_markdown(root: &Path, relative: &str, body: &str) -> io::Result<PublishReceipt> {
     let path = Path::new(relative);
     if relative.contains('\\')
         || path.extension().is_none_or(|x| x != "md")
@@ -113,7 +140,7 @@ pub fn publish_report(
     .read_to_end(&mut bytes)?;
     let sha256 = hash(&bytes);
     if bytes != body.as_bytes() || sha256 != hash(body.as_bytes()) {
-        return Err(io::Error::other("磁盘回读与批准的正文不一致"));
+        return Err(io::Error::other("磁盘回读与写入的正文不一致"));
     }
     Ok(PublishReceipt {
         path: relative.into(),

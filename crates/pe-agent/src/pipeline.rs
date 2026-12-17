@@ -1648,10 +1648,15 @@ impl Turn {
         self.out.timing = self.stream.timing.clone();
         self.out.prompt_cache_hit_tokens = self.out.timing.cached_input_tokens;
         self.out.timing.total_ms = self.stream.start.elapsed().as_millis() as u64;
-        let publish_path = self
-            .report_path
-            .as_deref()
-            .filter(|_| self.out.status == Status::Completed);
+        let publish_path = self.report_path.as_deref().filter(|_| {
+            self.out.status == Status::Completed
+                || (self.rt.config.allow_report_drafts
+                    && self.req.report
+                    && self.out.status == Status::Partial
+                    && !self.out.audit.is_empty()
+                    && self.out.delivery_guard.is_none()
+                    && pe_verify::readable_body(&self.out.text))
+        });
         self.rt.tools.persist(
             &mut self.out,
             &self.stream,

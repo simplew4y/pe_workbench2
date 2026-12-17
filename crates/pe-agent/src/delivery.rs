@@ -512,6 +512,7 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
             return None;
         }
     }
+    let draft = out["report_requested"] == true && out["report"]["draft"] == true;
     let title = if !blockers.is_empty() {
         items.extend(blockers.iter().filter_map(local_item));
         if unavailable {
@@ -542,6 +543,7 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
         match last.and_then(|a| a["status"].as_str()) {
             Some("Rejected") => "审校发现疑点，请先核对以下内容",
             Some("Unavailable") => "审校未完成，全文仍需核实",
+            Some("Approved") if draft => "报告已保存为待核验草稿",
             Some("Approved") if out["status"] == "partial" => "正文已核对，报告未保存",
             Some(_) => return None,
             None => "这份回答尚未完成核对",
@@ -554,7 +556,7 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
         }
         Some(match last.and_then(|a| a["status"].as_str()) {
             Some("Unavailable") => "未收到有效的审校结果。请核对关键数字、引用和结论后再使用。",
-            Some("Approved") if current && out["report_requested"] == true => {
+            Some("Approved") if current && !draft && out["report_requested"] == true => {
                 "请检查资料版本、同名文件和保存位置。"
             }
             _ => "请核对关键数字、引用和结论后再使用。",
@@ -567,7 +569,13 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
             detail: detail.into(),
         });
     }
-    if out["report_requested"] == true
+    if draft {
+        items.push(ReviewItem {
+            quotes: vec![],
+            explanation: None,
+            detail: "已保存待核验草稿，请核对后再引用或转发。".into(),
+        });
+    } else if out["report_requested"] == true
         && out["report"].is_null()
         && (!current || !last.is_some_and(|v| v["status"] == "Approved"))
     {
