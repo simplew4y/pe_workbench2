@@ -243,6 +243,10 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
             let mut refs = vec![];
             ast.references(sheet, &mut refs)
                 .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                book.is_some() || refs.is_empty(),
+                "表达式包含单元格引用，请指定工作簿 file 及工作表 sheet 或使用完整格址"
+            );
             let mut computed = BTreeMap::new();
             if let Some(w) = book {
                 let formulas = refs
@@ -291,6 +295,25 @@ pub(crate) fn run(name: &str, a: &Value, book: Option<&Workbook>) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unicode_arithmetic_does_not_rewrite_quoted_text() {
+        let expression = json!({"expression":"(−12.5)×4÷2−(−1)"});
+        let result = run("calc", &expression, None).unwrap();
+        assert_eq!(decimal(&result["value"]).unwrap(), Decimal::from(-24));
+        assert_eq!(result["expression"], expression["expression"]);
+        let quoted = run(
+            "calc",
+            &json!({"expression":"IF(\"a−b\"=\"a-b\",1,2)"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(quoted["value"], "2");
+        assert!(run("calc", &json!({"expression":"C7*10"}), None)
+            .unwrap_err()
+            .to_string()
+            .contains("file"));
+    }
+
     #[test]
     fn query_calc_and_whatif_share_the_recalculated_baseline() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -312,6 +312,11 @@ impl Lexer<'_> {
             ("<>", Tok::Op(Op::Ne)),
             ("+", Tok::Op(Op::Add)),
             ("-", Tok::Op(Op::Sub)),
+            // Recognize operator glyphs at token boundaries only. Do not
+            // rewrite string constants, quoted sheet names or stored XML.
+            ("−", Tok::Op(Op::Sub)),
+            ("×", Tok::Op(Op::Mul)),
+            ("÷", Tok::Op(Op::Div)),
             ("*", Tok::Op(Op::Mul)),
             ("/", Tok::Op(Op::Div)),
             ("^", Tok::Op(Op::Pow)),
