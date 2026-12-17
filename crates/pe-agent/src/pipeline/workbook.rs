@@ -253,64 +253,6 @@ impl Turn {
         bail!("修订查询已达上限")
     }
 
-    // A local checker can identify a particular equation or cell citation.
-    // Drop entire affected rows, never edit individual numbers in place.
-    // This is still a draft and must pass both checks, including whether
-    // the remaining prose depends on a removed calculation.
-    fn omit_disputed_lines(
-        &mut self,
-        text: &str,
-        check: &VerifyReport,
-    ) -> Result<(String, VerifyReport)> {
-        let issues = &check.blocking_issues;
-        ensure!(
-            issues.iter().all(|f| matches!(
-                f.code,
-                Code::ArithmeticMismatch
-                    | Code::EvidenceMismatch
-                    | Code::UnknownCell
-                    | Code::ColumnMismatch
-                    | Code::MagnitudeMismatch
-            ) && !f.claim.trim().is_empty()),
-            "存在无法安全分离的核验问题"
-        );
-        let mut kept = Vec::new();
-        let mut removed = 0;
-        for line in text.lines() {
-            let doc = pe_verify::markdown::parse(line);
-            if issues
-                .iter()
-                .any(|f| doc.blocks.iter().any(|b| b.text.contains(f.claim.trim())))
-            {
-                ensure!(
-                    !line.trim_start().starts_with('#'),
-                    "无法单独移除标题中的问题"
-                );
-                removed += 1;
-            } else {
-                kept.push(line);
-            }
-        }
-        ensure!(removed > 0, "未能准确定位问题行");
-        let mut body = kept.join("\n");
-        ensure!(
-            body.chars().any(|c| c.is_ascii_digit()) && body.len() >= text.len() / 2,
-            "剩余内容不足以回答原问题"
-        );
-        body.push_str("\n\n部分数值或公式未能核实，已省略相关内容。");
-        let verified = self.check_text(&body);
-        ensure!(
-            verified.blocking_issues.is_empty()
-                && (verified
-                    .content_anchors
-                    .iter()
-                    .any(|a| a.starts_with("cell:"))
-                    || !verified.verified_facts.is_empty()),
-            "剩余内容缺少可核实的依据"
-        );
-        Ok((body, verified))
-    }
-
     pub(super) async fn repair_workbook(
         &mut self,
         mut verdict: AuditVerdict,
@@ -331,7 +273,7 @@ impl Turn {
             if self.req.evidence.len() != before {
                 self.refresh_verification();
             }
-            let mut text = crate::official::cite_copies(&self.req, candidate?);
+            let text = crate::official::cite_copies(&self.req, candidate?);
             let mut checked = self.check_revised_sources(&text).await?;
             if self.read_missing_cells(self.gap_reads(&checked)).await? {
                 self.refresh_verification();
@@ -354,7 +296,9 @@ impl Turn {
                     discarded = checked.blocking_issues;
                     continue;
                 }
-                (text, checked) = self.omit_disputed_lines(&text, &checked)?;
+                // Prefer the last intact answer over an unreviewed edit that
+                // introduced new issues. Its own findings travel with it.
+                bail!("修订仍有疑点，已保留上次完整正文");
             }
             ensure!(
                 (checked.draft_sha256 != previous && text != self.out.text) || added_proof,
@@ -383,62 +327,6 @@ impl Turn {
             self.out.reason
         );
         Ok(verdict)
-    }
-
-    pub(super) fn hold_unresolved_workbook(&mut self) {
-        if !self.stream.workbook_chat
-            || self.out.status != Status::Partial
-            || (self.out.verification.blocking_issues.is_empty()
-                && !self
-                    .out
-                    .audit
-                    .iter()
-                    .any(|v| matches!(v, AuditVerdict::Rejected(_)))
-                && self.stream.timing.revision_rounds == 0)
-        {
-            return;
-        }
-        // Keep the actual source locations so the UI can show an independently
-        // constructed excerpt even after the disputed analysis is discarded.
-        let mut withheld = crate::WithheldWorkbook::from(&self.out.verification);
-        withheld.cell_anchors = self
-            .out
-            .verification
-            .content_anchors
-            .iter()
-            .filter(|a| a.starts_with("cell:"))
-            .take(128)
-            .cloned()
-            .collect();
-        self.prepared.take();
-        if self.out.reviewed_sha256.as_ref() == Some(&withheld.draft_sha256)
-            && matches!(self.out.audit.last(), Some(AuditVerdict::Rejected(_)))
-        {
-            if let Some((_, body)) = self
-                .confirmed_paragraph
-                .take()
-                .filter(|(reads, _)| *reads == self.req.evidence.len())
-            {
-                // A paragraph must still stand up without surrounding headers,
-                // omitted qualifiers or evidence belonging to a different draft.
-                let checked = self.check_text(&body);
-                if checked.blocking_issues.is_empty()
-                    && checked.warnings.is_empty()
-                    && checked
-                        .content_anchors
-                        .iter()
-                        .any(|a| a.starts_with("cell:"))
-                    && checked.draft_sha256 != withheld.draft_sha256
-                {
-                    withheld.confirmed_sha256 = Some(checked.draft_sha256.clone());
-                    self.accept_text(body, checked);
-                }
-            }
-        }
-        if withheld.confirmed_sha256.is_none() {
-            self.set_text(crate::delivery::WORKBOOK_HOLD.into());
-        }
-        self.out.withheld_workbook = Some(withheld);
     }
 }
 

@@ -33,8 +33,6 @@ struct Turn {
     completed_turns: usize,
     context_rows: Vec<usize>,
     prepared: std::sync::OnceLock<PreparedVerification>,
-    // A later read changes the evidence set even if the text is unchanged.
-    confirmed_paragraph: Option<(usize, String)>,
 }
 pub(crate) async fn run(
     rt: &Runtime,
@@ -299,6 +297,7 @@ pub(crate) async fn run(
         model_http_status: None,
         delivery_guard: None,
         withheld_workbook: None,
+        retained_workbook_sha256: None,
         discarded_workbook_revisions: Vec::new(),
         model: rt.config.model.clone(),
         status: Status::Failed,
@@ -351,7 +350,6 @@ pub(crate) async fn run(
         completed_turns,
         context_rows,
         prepared: Default::default(),
-        confirmed_paragraph: None,
     };
     if let Err(e) = t.prepare(!turn.read_only).await {
         t.stream.check()?;
@@ -1268,18 +1266,9 @@ impl Turn {
     async fn review(&mut self) -> Result<AuditVerdict> {
         self.out.reason.clear();
         let findings = self.findings();
-        self.confirmed_paragraph = None;
         let packet = audit_packet(&self.req, self.report_draft(), &findings);
-        let mut instruction = prompts::AUDIT.to_owned();
-        if self.stream.workbook_chat {
-            instruction.push_str(concat!(
-                "若退修，且原稿中有一段能独立回答部分问题、逐项核实无误且不依赖争议内容的正文，",
-                "可在同一 JSON 里用 confirmed_paragraph 返回这一整段原文，必须逐字一致、含原表坐标。",
-                "不摘取部分句子，不重写，不摘录表格，不确定就省略此字段。仍须给出完整退修理由。"
-            ));
-        }
         let msgs = [
-            message("system", instruction),
+            message("system", prompts::AUDIT),
             message("user", serde_json::to_string(&packet)?),
         ];
         (self.stream.events)(StreamEvent::AuditStarted);
@@ -1301,14 +1290,6 @@ impl Turn {
             Ok(reply) => {
                 let (decision, suggestions) = parse_review(&reply.content, Some(&reply.finish));
                 verdict = decision;
-                if self.stream.workbook_chat && matches!(verdict, AuditVerdict::Rejected(_)) {
-                    self.confirmed_paragraph = pe_verify::review_packet::confirmed_paragraph(
-                        &reply.content,
-                        &reply.finish,
-                        &self.out.text,
-                    )
-                    .map(|body| (self.req.evidence.len(), body.to_owned()));
-                }
                 if let Some(items) = suggestions {
                     (self.out.views, self.out.skipped_views) = pe_verify::views::bind(
                         &items,
@@ -1626,8 +1607,13 @@ impl Turn {
     fn persist(&mut self) -> Result<()> {
         self.out.model_failure = self.stream.model_failure;
         self.out.model_http_status = self.stream.model_http_status;
-        self.hold_unresolved_workbook();
         self.guard_delivery();
+        if self.stream.workbook_chat
+            && self.out.status == Status::Partial
+            && pe_verify::readable_body(&self.out.text)
+        {
+            self.out.retained_workbook_sha256 = Some(self.out.verification.draft_sha256.clone());
+        }
         self.out.sources.clone_from(&self.req.evidence);
         self.out.citation_versions = self
             .out

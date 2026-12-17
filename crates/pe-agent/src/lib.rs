@@ -378,6 +378,10 @@ pub struct TurnOutcome {
     pub delivery_guard: Option<DeliveryGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_workbook: Option<WithheldWorkbook>,
+    /// Exact, user-visible analysis retained with a warning. Never a release
+    /// receipt, and never inferred for older deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_workbook_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded_workbook_revisions: Vec<WithheldWorkbook>,
     pub model: String,

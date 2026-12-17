@@ -335,6 +335,7 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
     // Also protect older failed workbook deliveries, without rewriting their
     // receipts. Never put disputed quotes back into the UI or dialogue history.
     let legacy_rejection = hide_rejected_workbooks
+        && out["retained_workbook_sha256"] != checked["draft_sha256"]
         && matches!(status, "partial" | "reviewed_with_issues")
         && out["report_requested"] != true
         && (!blockers.is_empty() || current && last.is_some_and(|v| v["status"] == "Rejected"))
@@ -516,7 +517,7 @@ fn qualified(out: &Value, hide_rejected_workbooks: bool) -> Option<(&str, Review
         if unavailable {
             "审校未完成，并发现以下核验问题"
         } else {
-            "核验未通过，请先核对以下内容"
+            "以下内容仍需核对"
         }
     } else if !scans.is_empty() {
         for finding in scans {

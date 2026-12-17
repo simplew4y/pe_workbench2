@@ -2481,3 +2481,40 @@ async fn qwen_rejects_unmeasurable_inputs_and_over_budget_reviews() {
     assert!(out.reason.contains("491521"), "{}", out.reason);
     assert_eq!(mock.requests().len(), 3);
 }
+
+#[tokio::test]
+async fn interactive_workbook_keeps_complete_analysis_after_two_rejections() {
+    let dir = root();
+    let final_body = format!("{A1}\n\n仍需结合业务变化核对回款和存货。");
+    let mock = Mock::new(vec![
+        Script::text(A1),
+        Script::text(REJECT),
+        Script::text(&format!("{A1}\n\n需结合业务变化核对回款。")),
+        Script::text(REJECT),
+        Script::text(&final_body),
+        Script::text(REJECT),
+    ])
+    .await;
+    let mut cfg = mock.config(dir.path());
+    cfg.recheck_workbooks = true;
+    cfg.require_chat_review = true;
+    let mut agent = ResearchAgent::open(cfg).unwrap();
+    agent.import(book()).unwrap();
+    let mut q = bound("twice", "请读表并给出经营分析。");
+    q.task = Task::Open;
+    let out = agent
+        .turn(q, CancellationToken::new(), events().0)
+        .await
+        .unwrap();
+    assert_eq!(out.status, Status::Partial, "{}", out.reason);
+    assert_eq!(out.timing.revision_rounds, 2, "{}", out.reason);
+    assert_eq!(out.text, final_body, "{}", out.reason);
+    assert!(out.withheld_workbook.is_none());
+    let mut row = json!(out);
+    let (shown, notice) = pe_agent::workbench_answer(&row).unwrap();
+    assert_eq!(shown, final_body);
+    assert!(!notice.items.is_empty());
+    assert!(pe_agent::released_answer(&row).is_none());
+    row["text"] = json!("篡改正文");
+    assert!(pe_agent::workbench_answer(&row).is_none());
+}
