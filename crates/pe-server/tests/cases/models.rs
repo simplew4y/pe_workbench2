@@ -250,7 +250,8 @@ async fn workbook_repair_reads_recomputes_and_recovers_from_new_hard_error() -> 
 }
 
 #[tokio::test]
-async fn workbook_repeated_rejections_withhold_wrong_claims_on_reload_and_followup() -> Result<()> {
+async fn workbook_repeated_rejections_show_analysis_with_warning_on_reload_and_followup(
+) -> Result<()> {
     let a = Server::start(vec![
         Script::text("疑似翻倍的收入预测。"),
         Script::text(REJECT),
@@ -267,14 +268,18 @@ async fn workbook_repeated_rejections_withhold_wrong_claims_on_reload_and_follow
     assert_eq!(row["status"], "partial");
     assert_eq!(row["timing"]["revision_rounds"], 2);
     assert_eq!(row["timing"]["audit_calls"], 3);
-    assert_eq!(row["reviewNotice"]["title"], "工作簿分析待核实");
-    assert!(!row.to_string().contains("疑似翻倍"));
-    assert!(row["text"].as_str().unwrap().contains("已隐藏"));
+    assert_eq!(
+        row["reviewNotice"]["title"],
+        "审校发现疑点，请先核对以下内容"
+    );
+    assert_eq!(row["text"], "疑似翻倍的收入预测，需看会计期间。");
+    assert_eq!(row["verificationMethod"], "workbook_pending_review");
     assert!(row["researchViews"].is_null());
     let mut stream = a.events(Some(&id)).await?;
     a.send(&id, "还要看什么？").await?;
     stream.until("turn.delivered").await?;
-    assert!(!a.mock.requests()[6].to_string().contains("疑似翻倍"));
+    let next = a.mock.requests()[6].to_string();
+    assert!(next.contains("疑似翻倍") && next.contains("不可作证或代入计算"));
     Ok(())
 }
 
@@ -306,7 +311,9 @@ async fn workbook_repair_rejects_unadvertised_calls_before_executing_the_batch()
         row["timing"]["tool_calls"],
         packet["evidence"].as_array().unwrap().len()
     );
-    assert!(!row.to_string().contains("翻倍"));
+    assert_eq!(row["text"], "收入预计翻倍。");
+    assert!(row["reviewNotice"].is_object());
+    assert!(!row.to_string().contains("不应写入"));
     assert!(row["report"].is_null());
     Ok(())
 }
@@ -399,7 +406,8 @@ async fn workbook_isolates_a_bad_row_only_if_the_remainder_is_reviewed() -> Resu
         assert!(!candidate.contains("999") && !candidate.contains("错算"));
         assert_eq!(row["timing"]["audit_calls"], 2);
         assert_eq!(row["status"] == "completed", approved);
-        assert_eq!(row["text"] == candidate, approved);
+        assert_eq!(row["text"], candidate);
+        assert_eq!(row["reviewNotice"].is_object(), !approved);
         assert!(!row["text"].as_str().unwrap().contains("999"));
     }
     Ok(())
@@ -418,7 +426,9 @@ async fn workbook_failed_reaudit_cannot_inherit_the_first_verdict() -> Result<()
     assert_eq!(row["status"], "partial");
     assert_eq!(row["verificationStatus"], "unavailable");
     assert_eq!(row["timing"]["audit_calls"], 2);
-    assert!(!row["text"].as_str().unwrap().contains("原表显示"));
+    assert_eq!(row["text"], "原表显示 IS!B2=100。");
+    assert!(row["reviewNotice"].is_object());
+    assert!(row["researchViews"].is_null());
     Ok(())
 }
 
@@ -669,8 +679,7 @@ async fn autodl_default_and_deepseek_switch_keep_separate_requests() -> Result<(
 }
 
 #[tokio::test]
-async fn workbook_independent_confirmation_keeps_only_the_intact_supported_paragraph() -> Result<()>
-{
+async fn workbook_confirmation_does_not_replace_the_analysis_or_publish_views() -> Result<()> {
     let safe = "原表的营业收入见 IS!B2:C2。";
     let last = format!("{safe}\n\n预测订单翻倍，尚未落实。");
     let verdict = json!({"pass":false,"issues":["预测订单翻倍缺乏依据"],
@@ -690,10 +699,11 @@ async fn workbook_independent_confirmation_keeps_only_the_intact_supported_parag
     let row = workbook_turn(&a, &id).await?;
     assert_eq!(row["status"], "partial");
     assert_eq!(row["verificationStatus"], "needs_review");
-    assert_eq!(row["text"], safe, "{}", row["reviewNotice"]);
-    assert_eq!(row["verificationMethod"], "workbook_excerpt");
+    assert_eq!(row["text"], last);
+    assert_eq!(row["verificationMethod"], "workbook_pending_review");
     assert!(row["researchViews"].is_null() && row["report"].is_null());
-    assert!(!row.to_string().contains("翻倍"));
+    assert!(row["reviewNotice"].to_string().contains("缺乏依据"));
+    assert!(!row.to_string().contains("不得发布的判断"));
     let req = a.mock.requests();
     let retry: Value = serde_json::from_str(req[4]["messages"][1]["content"].as_str().unwrap())?;
     assert!(retry["discarded_findings"]
@@ -703,7 +713,7 @@ async fn workbook_independent_confirmation_keeps_only_the_intact_supported_parag
     a.send(&id, "请继续核对。").await?;
     stream.until("turn.delivered").await?;
     let next = a.mock.requests()[6].to_string();
-    assert!(next.contains(safe) && !next.contains("翻倍"));
+    assert!(next.contains(safe) && next.contains("翻倍") && next.contains("不可作证或代入计算"));
     Ok(())
 }
 
@@ -726,7 +736,7 @@ async fn workbook_unavailable_review_with_local_error_gets_a_fresh_audit() -> Re
 }
 
 #[tokio::test]
-async fn workbook_rejection_uses_actual_range_not_the_bad_claim() -> Result<()> {
+async fn workbook_rejection_keeps_analysis_and_separate_objections() -> Result<()> {
     let a = Server::start(vec![
         Script::calls(
             vec![(
@@ -745,19 +755,9 @@ async fn workbook_rejection_uses_actual_range_not_the_bad_claim() -> Result<()> 
     .await?;
     let row = workbook_turn(&a, &a.session().await?).await?;
     assert_eq!(row["status"], "partial");
-    assert_eq!(
-        row["verificationMethod"], "workbook_evidence",
-        "{}",
-        row["text"]
-    );
-    let text = row["text"].as_str().unwrap();
-    assert!(
-        text.contains("IS!B2")
-            && text.contains("100")
-            && text.contains("IS!C2")
-            && text.contains("120")
-    );
-    assert!(!text.contains("翻倍") && !text.contains("遗漏应收"));
+    assert_eq!(row["verificationMethod"], "workbook_pending_review");
+    assert_eq!(row["text"], "预计翻倍，见 IS!B2:C2。");
+    assert!(row["reviewNotice"].to_string().contains("遗漏应收"));
     assert!(row["report"].is_null() && row["researchViews"].is_null());
     Ok(())
 }
@@ -776,7 +776,9 @@ async fn workbook_confirmation_cannot_bypass_cell_verification() -> Result<()> {
     .await?;
     let row = workbook_turn(&a, &a.session().await?).await?;
     assert_eq!(row["status"], "partial");
-    assert_ne!(row["verificationMethod"], "workbook_excerpt");
-    assert!(!row["text"].as_str().unwrap().contains("999"));
+    assert_eq!(row["verificationMethod"], "workbook_pending_review");
+    assert_eq!(row["text"], draft);
+    assert!(row["reviewNotice"].to_string().contains("999"));
+    assert!(row["researchViews"].is_null());
     Ok(())
 }

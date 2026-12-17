@@ -253,6 +253,64 @@ impl Turn {
         bail!("修订查询已达上限")
     }
 
+    // A local checker can identify a particular equation or cell citation.
+    // Drop entire affected rows, never edit individual numbers in place.
+    // This is still a draft and must pass both checks, including whether
+    // the remaining prose depends on a removed calculation.
+    fn omit_disputed_lines(
+        &mut self,
+        text: &str,
+        check: &VerifyReport,
+    ) -> Result<(String, VerifyReport)> {
+        let issues = &check.blocking_issues;
+        ensure!(
+            issues.iter().all(|f| matches!(
+                f.code,
+                Code::ArithmeticMismatch
+                    | Code::EvidenceMismatch
+                    | Code::UnknownCell
+                    | Code::ColumnMismatch
+                    | Code::MagnitudeMismatch
+            ) && !f.claim.trim().is_empty()),
+            "存在无法安全分离的核验问题"
+        );
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for line in text.lines() {
+            let doc = pe_verify::markdown::parse(line);
+            if issues
+                .iter()
+                .any(|f| doc.blocks.iter().any(|b| b.text.contains(f.claim.trim())))
+            {
+                ensure!(
+                    !line.trim_start().starts_with('#'),
+                    "无法单独移除标题中的问题"
+                );
+                removed += 1;
+            } else {
+                kept.push(line);
+            }
+        }
+        ensure!(removed > 0, "未能准确定位问题行");
+        let mut body = kept.join("\n");
+        ensure!(
+            body.chars().any(|c| c.is_ascii_digit()) && body.len() >= text.len() / 2,
+            "剩余内容不足以回答原问题"
+        );
+        body.push_str("\n\n部分数值或公式未能核实，已省略相关内容。");
+        let verified = self.check_text(&body);
+        ensure!(
+            verified.blocking_issues.is_empty()
+                && (verified
+                    .content_anchors
+                    .iter()
+                    .any(|a| a.starts_with("cell:"))
+                    || !verified.verified_facts.is_empty()),
+            "剩余内容缺少可核实的依据"
+        );
+        Ok((body, verified))
+    }
+
     pub(super) async fn repair_workbook(
         &mut self,
         mut verdict: AuditVerdict,
@@ -273,7 +331,7 @@ impl Turn {
             if self.req.evidence.len() != before {
                 self.refresh_verification();
             }
-            let text = crate::official::cite_copies(&self.req, candidate?);
+            let mut text = crate::official::cite_copies(&self.req, candidate?);
             let mut checked = self.check_revised_sources(&text).await?;
             if self.read_missing_cells(self.gap_reads(&checked)).await? {
                 self.refresh_verification();
@@ -296,9 +354,9 @@ impl Turn {
                     discarded = checked.blocking_issues;
                     continue;
                 }
-                // Prefer the last intact answer over an unreviewed edit that
-                // introduced new issues. Its own findings travel with it.
-                bail!("修订仍有疑点，已保留上次完整正文");
+                // Salvage a clean answer when possible. If it cannot be
+                // separated, keep the previous intact draft and its notice.
+                (text, checked) = self.omit_disputed_lines(&text, &checked)?;
             }
             ensure!(
                 (checked.draft_sha256 != previous && text != self.out.text) || added_proof,
