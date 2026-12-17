@@ -1,0 +1,15 @@
+[package]
+name = "pe-excel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe-core.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

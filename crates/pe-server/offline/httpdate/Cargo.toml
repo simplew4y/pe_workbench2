@@ -1,0 +1,9 @@
+[package]
+name = "httpdate"
+version = "1.0.3+pe.local"
+edition = "2021"
+publish = false
+description = "Local offline HTTP Date formatter for Hyper's server response header"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
