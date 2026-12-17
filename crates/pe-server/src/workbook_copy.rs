@@ -30,7 +30,7 @@ struct Plan {
     source: String,
     hash: String,
     target: String,
-    edits: BTreeMap<CellRef, Decimal>,
+    edits: BTreeMap<CellRef, pe_excel::Value>,
     restore: Option<PriorCopy>,
     approval: String,
     turn: String,
@@ -84,13 +84,18 @@ pub fn bind(
                 .parse()
                 .map_err(|_| bad("无效格址"))?,
         };
-        if !edit["value"].is_number() {
-            return Err(bad("仅可批准数值输入"));
-        }
-        let value = edit["value"]
-            .to_string()
-            .parse::<Decimal>()
-            .map_err(|_| bad("数值超出范围"))?;
+        let value = match &edit["value"] {
+            Value::Number(n) => pe_excel::Value::Number(
+                n.to_string()
+                    .parse::<Decimal>()
+                    .map_err(|_| bad("数值超出范围"))?,
+            ),
+            Value::Bool(b) => pe_excel::Value::Bool(*b),
+            Value::String(text) if pe_excel::valid_input_text(text) => {
+                pe_excel::Value::Text(text.clone())
+            }
+            _ => return Err(bad("仅允许数值、布尔或受限文本输入，不能写入公式")),
+        };
         if edits.insert(cell, value).is_some() {
             return Err(bad("重复变更"));
         }
@@ -249,9 +254,7 @@ impl Plan {
             fs::copy(&source, tmp.path())?;
             ensure!(digest(tmp.path())? == self.hash, "恢复副本哈希不一致");
         } else {
-            let outputs = self.edits.keys().cloned().collect::<Vec<_>>();
-            let checked =
-                pe_excel::write_verified_inputs(&source, tmp.path(), &self.edits, &outputs)?;
+            let checked = pe_excel::write_verified_copy(&source, tmp.path(), &self.edits)?;
             ensure!(checked == self.edits, "重开后的输入值与审批不一致");
         }
         tmp.as_file().sync_all()?;

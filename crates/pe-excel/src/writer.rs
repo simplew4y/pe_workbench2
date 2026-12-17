@@ -79,6 +79,50 @@ pub fn write_verified_inputs(
     edits: &BTreeMap<CellRef, Decimal>,
     outputs: &[CellRef],
 ) -> Result<BTreeMap<CellRef, Decimal>> {
+    let values = edits
+        .iter()
+        .map(|(r, n)| (r.clone(), Value::Number(*n)))
+        .collect();
+    write_values(source, destination, &values, outputs, true)?
+        .into_iter()
+        .map(|(r, v)| {
+            if let Value::Number(n) = v {
+                Ok((r, n))
+            } else {
+                Err(invalid("非数值校验输出"))
+            }
+        })
+        .collect()
+}
+
+/// Only literal, bounded strings. Never reinterpret a user's grant as a
+/// formula, expression, external reference or numeric coercion.
+pub fn valid_input_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 128
+        && !s.chars().any(char::is_control)
+        && !s.starts_with(['=', '+', '-', '@'])
+}
+
+/// Approved literal inputs must survive a full recalculation and round trip.
+/// Keep the numeric-only tracking workflow separate.
+pub fn write_verified_copy(
+    source: &Path,
+    destination: &Path,
+    edits: &BTreeMap<CellRef, Value>,
+) -> Result<BTreeMap<CellRef, Value>> {
+    let outputs: Vec<_> = edits.keys().cloned().collect();
+    write_values(source, destination, edits, &outputs, false)
+}
+
+fn write_values(
+    source: &Path,
+    destination: &Path,
+    edits: &BTreeMap<CellRef, Value>,
+    outputs: &[CellRef],
+    numeric_only: bool,
+) -> Result<BTreeMap<CellRef, Value>> {
     if edits.is_empty() || outputs.is_empty() {
         return Err(invalid("需要输入与校验输出"));
     }
@@ -110,16 +154,22 @@ pub fn write_verified_inputs(
         }
     }
     let mut patches: BTreeMap<String, BTreeMap<CellCoord, Value>> = BTreeMap::new();
-    for (r, n) in edits {
+    for (r, value) in edits {
         let c = wb
             .sheets
             .get_mut(&r.sheet)
             .and_then(|s| s.cells.get_mut(&r.coord))
             .ok_or_else(|| invalid(format!("输入不存在 {r}")))?;
-        if c.formula.is_some() || !matches!(c.value, Value::Number(_) | Value::Blank) {
+        let compatible = match (&c.value, value) {
+            (Value::Number(_) | Value::Blank, Value::Number(_)) => true,
+            (Value::Bool(_), Value::Bool(_)) => !numeric_only,
+            (Value::Text(_), Value::Text(s)) => !numeric_only && valid_input_text(s),
+            _ => false,
+        };
+        if c.formula.is_some() || !compatible {
             return Err(invalid(format!("不可写入 {r}")));
         }
-        c.value = Value::Number(*n);
+        c.value = value.clone();
         patches
             .entry(wb.sheet_parts[&r.sheet].clone())
             .or_default()
@@ -134,10 +184,14 @@ pub fn write_verified_inputs(
         }
         verify_check(&wb, r, old.after_value.as_ref(), row.after_value.as_ref())?;
         if outputs.contains(r) {
-            let Some(Value::Number(n)) = row.after_value else {
+            let Some(n) = row
+                .after_value
+                .as_ref()
+                .filter(|v| !numeric_only || matches!(v, Value::Number(_)))
+            else {
                 return Err(invalid(format!("校验输出不可读 {r}")));
             };
-            expected.insert(r.clone(), n);
+            expected.insert(r.clone(), n.clone());
         }
         if affected.contains(r) {
             if let Some(v) = &row.after_value {
@@ -157,8 +211,15 @@ pub fn write_verified_inputs(
             let opts = entry.options();
             let mut xml = Vec::new();
             entry.read_to_end(&mut xml)?;
-            out.start_file(name, opts)?;
-            out.write_all(&patch_sheet(&xml, cells)?)?;
+            out.start_file(&name, opts)?;
+            let literals = edits
+                .iter()
+                .filter_map(|(r, v)| {
+                    (wb.sheet_parts[&r.sheet] == name && matches!(v, Value::Text(_)))
+                        .then_some(r.coord)
+                })
+                .collect();
+            out.write_all(&patch_sheet(&xml, cells, &literals)?)?;
         } else {
             out.raw_copy_file(entry)?;
         }
@@ -178,7 +239,7 @@ pub fn write_verified_inputs(
         })
         || edits
             .iter()
-            .any(|(r, n)| reopened.cell(r).map(|c| &c.value) != Some(&Value::Number(*n)))
+            .any(|(r, n)| reopened.cell(r).map(|c| &c.value) != Some(n))
         || calculated.targets.iter().any(|v| {
             affected.contains(&v.cell)
                 && reopened.cell(&v.cell).map(|c| &c.value) != v.after_value.as_ref()
@@ -189,7 +250,11 @@ pub fn write_verified_inputs(
     Ok(expected)
 }
 
-fn patch_sheet(xml: &[u8], mut edits: BTreeMap<CellCoord, Value>) -> Result<Vec<u8>> {
+fn patch_sheet(
+    xml: &[u8],
+    mut edits: BTreeMap<CellCoord, Value>,
+    literals: &BTreeSet<CellCoord>,
+) -> Result<Vec<u8>> {
     let mut reader = Reader::from_reader(xml);
     let mut out = Vec::new();
     let mut copied = 0;
@@ -214,7 +279,14 @@ fn patch_sheet(xml: &[u8], mut edits: BTreeMap<CellCoord, Value>) -> Result<Vec<
         let (kind, raw) = match value {
             Value::Number(n) => ("n", n.normalize().to_string()),
             Value::Bool(v) => ("b", if v { "1" } else { "0" }.into()),
-            Value::Text(s) => ("str", quick_xml::escape::escape(&s).into_owned()),
+            Value::Text(s) => (
+                if literals.contains(&coord) {
+                    "inlineStr"
+                } else {
+                    "str"
+                },
+                quick_xml::escape::escape(&s).into_owned(),
+            ),
             _ => return Err(invalid("不支持的缓存类型")),
         };
         out.extend_from_slice(&xml[copied..from]);
@@ -232,7 +304,11 @@ fn patch_sheet(xml: &[u8], mut edits: BTreeMap<CellCoord, Value>) -> Result<Vec<
             start.push_attribute(("t", kind));
         }
         Writer::new(&mut out).write_event(Event::Start(start))?;
-        let val = format!("<{prefix}v>{raw}</{prefix}v>");
+        let val = if kind == "inlineStr" {
+            format!("<{prefix}is><{prefix}t>{raw}</{prefix}t></{prefix}is>")
+        } else {
+            format!("<{prefix}v>{raw}</{prefix}v>")
+        };
         if !empty {
             let mut last = reader.buffer_position() as usize;
             let mut depth = 0;
@@ -242,7 +318,7 @@ fn patch_sheet(xml: &[u8], mut edits: BTreeMap<CellCoord, Value>) -> Result<Vec<
                 let e = reader.read_event()?;
                 match e {
                     Event::Start(t) | Event::Empty(t)
-                        if depth == 0 && t.local_name().as_ref() == "v" =>
+                        if depth == 0 && matches!(t.local_name().as_ref(), "v" | "is") =>
                     {
                         out.extend_from_slice(&xml[last..begin]);
                         out.extend_from_slice(val.as_bytes());

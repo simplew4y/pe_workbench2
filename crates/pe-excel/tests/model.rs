@@ -412,3 +412,49 @@ fn lazy_branch_breaks_a_possible_cycle_but_never_uses_stale_values() {
     assert!(!x.targets[0].reliable);
     assert_eq!(x.cycle_cells.len(), 2);
 }
+
+#[test]
+fn approved_literals_round_trip_and_recalculate_without_touching_shared_strings() {
+    use Value::{Bool, Number, Text};
+    let file = package(&[
+        ("xl/sharedStrings.xml", r#"<sst><si><t>No</t></si></sst>"#),
+        (
+            "xl/worksheets/a.xml",
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>3</v></c><c r="C1"><f>IF(A1="Yes",B1*2,B1)</f><v>3</v></c><c r="D1" t="b"><v>0</v></c><c r="E1" t="inlineStr"><is><t>旧</t></is></c><c r="F1" t="s"><v>0</v></c></row></sheetData></worksheet>"#,
+        ),
+        ("xl/worksheets/b.xml", "<worksheet><sheetData/></worksheet>"),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("base.xlsx");
+    let dst = dir.path().join("edited.xlsx");
+    std::fs::write(&src, file.get_ref()).unwrap();
+    let changes = [
+        (addr("A!A1"), Text("Yes".into())),
+        (addr("A!B1"), Number(n("4"))),
+        (addr("A!D1"), Bool(true)),
+        (addr("A!E1"), Text("新 & <值>".into())),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        pe_excel::write_verified_copy(&src, &dst, &changes).unwrap(),
+        changes
+    );
+    let book = Workbook::open(&dst).unwrap();
+    assert_eq!(book.cell(&addr("A!C1")).unwrap().value, Number(n("8")));
+    assert!(book.cell(&addr("A!C1")).unwrap().formula.is_some());
+    assert_eq!(book.cell(&addr("A!F1")).unwrap().value, Text("No".into()));
+    for (key, v) in [
+        ("A!A1", Text("=1+2".into())),
+        ("A!A1", Text(" +1".into())),
+        ("A!B1", Text("4".into())),
+        ("A!C1", Number(n("8"))),
+        ("A!D1", Number(n("1"))),
+    ] {
+        assert!(
+            pe_excel::write_verified_copy(&src, &dst, &[(addr(key), v)].into_iter().collect())
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read(&src).unwrap(), *file.get_ref());
+}

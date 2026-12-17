@@ -302,7 +302,7 @@ impl Scope {
             let action = if copy.restore {
                 "从已核实的原件恢复至独立副本，保留调整版"
             } else {
-                "按审批的数值修改输入并重算，另存独立副本"
+                "按审批清单修改数值、文本或布尔输入并重算，另存独立副本"
             };
             schemas.push(json!({"type":"function","function":{
                 "name":"workbook_copy",

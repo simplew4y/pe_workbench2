@@ -13,7 +13,7 @@ use pe_core::{CellCoord, CellRange, CellRef, Decimal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
-pub use writer::write_verified_inputs;
+pub use writer::{valid_input_text, write_verified_copy, write_verified_inputs};
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{0}")]
