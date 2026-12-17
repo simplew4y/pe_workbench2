@@ -208,6 +208,14 @@ fn metric(s: &str) -> &'static str {
     }
     ""
 }
+fn decimal_arg(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
 fn cell_value(f: &Fact, n: &Number) -> bool {
     // A single explicitly cited cell can be quoted at display precision.
     // Keep the exact source value in the ledger. A rounded scalar cannot
@@ -396,6 +404,9 @@ fn statement_range(text: &str, position: usize) -> Range<usize> {
 #[derive(Clone)]
 pub struct Ledger {
     scenario: bool,
+    // Separate from observed cells and reusable facts. A hypothetical
+    // assignment must never change what the original workbook said.
+    scenario_values: BTreeMap<(String, String), BTreeSet<Decimal>>,
     ranges: Vec<(String, CellRange)>,
     pub(crate) computed: BTreeSet<Decimal>,
     pub(crate) scenario_check: Option<crate::scenario_check::Check>,
@@ -508,6 +519,7 @@ impl Ledger {
     }
     pub fn new(r: &VerifyRequest) -> Self {
         let mut l = Self {
+            scenario_values: BTreeMap::new(),
             scenario: r.scenario
                 || r.prior_questions
                     .iter()
@@ -899,17 +911,43 @@ impl Ledger {
                     if t.name == "model_whatif" && !native_cells.is_empty() {
                         let mut parents = native_cells;
                         let changes = t.args["changes"].as_object();
+                        // Accept only exact assignments from a completed,
+                        // version-bound scenario with reliable output.
+                        if let Some(items) = changes.filter(|_| {
+                            v["scenario_targets"].as_array().is_some_and(|rows| {
+                                !rows.is_empty() && rows.iter().all(|r| r["reliable"] == true)
+                            })
+                        }) {
+                            for (address, arg) in items {
+                                if let (Ok(addr), Some(value)) =
+                                    (address.parse::<pe_core::CellRef>(), decimal_arg(arg))
+                                {
+                                    let loc = addr.to_string();
+                                    if parents.iter().any(|&i| self.facts[i].locator == loc) {
+                                        self.scenario_values
+                                            .entry((file.to_owned(), loc))
+                                            .or_default()
+                                            .insert(value);
+                                    }
+                                }
+                            }
+                        }
                         let proven = changes.is_some_and(|items| {
                             !items.is_empty()
                                 && items.values().all(|v| {
-                                    let Some(val) =
-                                        v.as_str().and_then(|s| s.parse::<Decimal>().ok())
-                                    else {
+                                    let Some(val) = decimal_arg(v) else {
                                         return false;
                                     };
                                     self.facts
                                         .iter()
-                                        .position(|f| f.locator == "题设" && f.value == val)
+                                        .position(|f| {
+                                            f.locator == "题设"
+                                                && (if f.unit == Unit::Percent {
+                                                    f.value / Decimal::ONE_HUNDRED
+                                                } else {
+                                                    f.value
+                                                }) == val
+                                        })
                                         .is_some_and(|i| {
                                             parents.push(i);
                                             true

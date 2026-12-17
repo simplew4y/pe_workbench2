@@ -1227,3 +1227,45 @@ fn output_readback_never_becomes_source_evidence_even_with_source_metadata() {
     assert!(r.verified_facts.is_empty());
     assert!(!r.can_skip_llm_audit);
 }
+
+#[test]
+fn scenario_assignments_are_not_source_values() {
+    let mut r = book("Rates.xlsx", "Test");
+    r.name = "model_whatif".into();
+    r.args = json!({"file":"Rates.xlsx","changes":{"Test!B2":0.08}});
+    r.result["cells"][0]["unit"] = json!("DecimalRatio");
+    r.result["cells"][0]["value"] = json!("0.12");
+    r.result["scenario_targets"] = json!([{"reliable":true}]);
+    let body = "假设 Test!B2 = 8%。";
+    for value in [json!(0.08), json!("0.08")] {
+        r.args["changes"]["Test!B2"] = value;
+        let report = evaluate(vec![r.clone()], body);
+        assert!(!blocked(&report, Code::EvidenceMismatch), "{report:?}");
+        assert!(!report.can_skip_llm_audit);
+    }
+    for claim in [
+        "原表 Test!B2 = 8%。",
+        "假设 Test!B2 = 9%。",
+        "假设原值 Test!B2 = 8%。",
+    ] {
+        assert!(
+            blocked(&evaluate(vec![r.clone()], claim), Code::EvidenceMismatch),
+            "{claim}"
+        );
+    }
+    r.result["scenario_targets"][0]["reliable"] = json!(false);
+    assert!(blocked(&evaluate(vec![r], body), Code::EvidenceMismatch));
+}
+
+#[test]
+fn comparison_verb_does_not_become_part_of_registered_filename() {
+    let r = pdf("Result.pdf", 1, "合并报表", vec![]);
+    assert!(!blocked(
+        &evaluate(vec![r.clone()], "对比Result.pdf 第1页。"),
+        Code::EvidenceMismatch
+    ));
+    assert!(blocked(
+        &evaluate(vec![r], "对比DifferentResult.pdf 第1页。"),
+        Code::EvidenceMismatch
+    ));
+}

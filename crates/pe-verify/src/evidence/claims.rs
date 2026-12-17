@@ -253,6 +253,16 @@ impl Ledger {
                 bound = false;
                 continue;
             }
+            if citations
+                .cells
+                .iter()
+                .any(|c| c.scenario_value_at == Some(n.start))
+            {
+                // The receipt confirms the scenario input, not a historical
+                // disclosure. Never use it to skip independent review.
+                bound = false;
+                continue;
+            }
             let before = norm(scope_text(text, &n));
             let other = norm(ctx.strip_suffix(text).unwrap_or(""));
             // A single sentence can enumerate several accounts before citing a sheet.

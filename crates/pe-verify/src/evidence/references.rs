@@ -8,6 +8,7 @@ pub(super) struct CellCitation {
     pub span: Range<usize>,
     pub file: String,
     pub range: CellRange,
+    pub scenario_value_at: Option<usize>,
 }
 
 fn separated(prefix: &str) -> bool {
@@ -21,6 +22,10 @@ fn separated(prefix: &str) -> bool {
             "于",
             "为",
             "参照",
+            "对比",
+            "比较",
+            "对照",
+            "参阅",
             "出处",
             "附件",
             "在",
@@ -184,6 +189,7 @@ impl Ledger {
                     span.start = marker.end() - range.sheet.len();
                 }
             }
+            let mut scenario_value_at = None;
             let hit = reference.filter(|(file, range)| {
                 if text[span.end..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '$')
                 {
@@ -233,7 +239,20 @@ impl Ledger {
                                 .iter()
                                 .filter(|f| &f.file == file && f.locator == loc)
                                 .peekable();
-                            if observed.peek().is_none() {
+                            let prefix = &text[super::statement_range(text, span.start).start..span.start];
+                            let explicit = ["情景","假设","代入","调整后","改为","设为","试算","设定"]
+                                .iter().any(|w|prefix.contains(w))
+                                && !["原表","原值","披露","实际","基准","原始"].iter().any(|w|prefix.contains(w));
+                            let scenario = explicit && observed.peek().is_some_and(|f|
+                                self.scenario_values.get(&(file.clone(),loc.clone())).is_some_and(|values|
+                                    values.iter().any(|&value| if n.unit == pe_core::Unit::Unknown {
+                                        n.value == value
+                                    } else {
+                                        numbers::converted(value, f.unit, n.unit) == Some(n.value)
+                                    })));
+                            if scenario {
+                                scenario_value_at = Some(text.len() - rhs.len() + n.start);
+                            } else if observed.peek().is_none() {
                                 out.issue(
                                     crate::Severity::Warning,
                                     Code::UnsupportedValue,
@@ -260,7 +279,12 @@ impl Ledger {
                 true
             });
             if let Some((file, range)) = hit {
-                resolved.push(CellCitation { span, file, range });
+                resolved.push(CellCitation {
+                    span,
+                    file,
+                    range,
+                    scenario_value_at,
+                });
             } else {
                 out.block(
                     Code::UnknownCell,
