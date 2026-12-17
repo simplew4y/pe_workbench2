@@ -1237,7 +1237,7 @@ fn scenario_assignments_are_not_source_values() {
     r.result["cells"][0]["value"] = json!("0.12");
     r.result["scenario_targets"] = json!([{"reliable":true}]);
     let body = "假设 Test!B2 = 8%。";
-    for value in [json!(0.08), json!("0.08")] {
+    for value in [json!(0.08), json!("0.08"), json!("8%")] {
         r.args["changes"]["Test!B2"] = value;
         let report = evaluate(vec![r.clone()], body);
         assert!(!blocked(&report, Code::EvidenceMismatch), "{report:?}");

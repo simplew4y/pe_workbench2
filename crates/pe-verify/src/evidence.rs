@@ -210,7 +210,14 @@ fn metric(s: &str) -> &'static str {
 }
 fn decimal_arg(value: &Value) -> Option<Decimal> {
     match value {
-        Value::String(s) => s.parse().ok(),
+        Value::String(s) => match s.trim().strip_suffix(['%', '％']) {
+            Some(p) => p
+                .trim()
+                .parse::<Decimal>()
+                .ok()?
+                .checked_div(Decimal::ONE_HUNDRED),
+            None => s.parse().ok(),
+        },
         Value::Number(n) => n.to_string().parse().ok(),
         _ => None,
     }
