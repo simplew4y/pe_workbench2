@@ -44,7 +44,28 @@ pub(crate) fn date_or_quantity(text: &str, start: usize, end: usize) -> bool {
         || tail.starts_with("财年")
         || patterns::number_with_unit()
             .captures(&text[start..])
-            .is_some_and(|n| n.name("u").is_some())
+            .is_some_and(|n| {
+                if n.name("u").is_some() {
+                    return true;
+                }
+                // In a table the unit often appears only in the heading.
+                // Distinguish a comma-grouped figure after a citation from
+                // an explicit page list (e.g. p.4,101,102 or 4、101、102).
+                let Some(amount) = n.name("n") else {
+                    return false;
+                };
+                let prefix = text[..start].trim_end();
+                let after = text[start + amount.end()..].trim_start();
+                amount.start() == 0
+                    && amount.as_str().contains(',')
+                    && !after.starts_with(['页', '頁', '至', '-', '–', '—', '~'])
+                    && !after.starts_with(|ch: char| ch.is_ascii_digit())
+                    && (prefix.ends_with('，')
+                        || (prefix.ends_with(',')
+                            && prefix.len() < start
+                            && amount.as_str().matches(',').count() > 1)
+                        || (prefix.ends_with(',') && amount.as_str().contains('.')))
+            })
 }
 
 pub(crate) fn pages(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {

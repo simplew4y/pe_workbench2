@@ -622,6 +622,39 @@ fn worksheet_coordinates_are_not_implicit_file_versions() {
 }
 
 #[test]
+fn grouped_financial_figures_after_citations_do_not_trigger_page_recovery() {
+    let data = vec![pdf("记录.pdf", 8, "销售数量", vec![])];
+    for body in [
+        "单位为千元，记录.pdf 第8页，128,456。",
+        "记录.pdf p.8, 1,200,600（万元）。",
+        "记录.pdf 第8页,314,600.25。",
+    ] {
+        let report = evaluate(data.clone(), body);
+        assert!(
+            report.missing_pages.is_empty(),
+            "{body}: {:?}",
+            report.missing_pages
+        );
+        assert!(!blocked(&report, Code::UnreadPage));
+        assert!(report.content_anchors.contains("page:记录.pdf#8"));
+    }
+    for body in [
+        "记录.pdf 第8页、101、102。",
+        "记录.pdf p.8,101,102。",
+        "记录.pdf p.8, 101,102。",
+        "记录.pdf 第8页，101,102页。",
+        "记录.pdf 物理页8，p.101,p.102。",
+    ] {
+        let report = evaluate(data.clone(), body);
+        assert_eq!(
+            report.missing_pages,
+            [("记录.pdf".to_owned(), 101), ("记录.pdf".to_owned(), 102)].into(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn trailing_dates_and_quantities_are_not_extra_page_reads() {
     let data = vec![pdf("公告.pdf", 6, "经营情况", vec![])];
     for claim in [
