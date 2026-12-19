@@ -896,11 +896,13 @@ impl Turn {
         // A grant is a capability, never an instruction to write. An answer may
         // arrive before the agent considered a scoped delivery. Give it one
         // opportunity to check, without dispatching or replaying a write.
-        let mut check_copy = self
+        let mut pending = self
             .scope
             .schemas
             .iter()
-            .any(|s| s["function"]["name"] == "workbook_copy");
+            .filter_map(|s| s["function"]["name"].as_str())
+            .find(|&name| name == "workbook_copy" || (self.req.report && name == "report_save"))
+            .map(str::to_owned);
         let mut draft = None;
         for step in 0..TOOL_ROUNDS {
             let schemas = self.scope.schemas.as_slice();
@@ -928,19 +930,31 @@ impl Turn {
                 }
             };
             if reply.has_answer() {
-                if check_copy && step + 1 < TOOL_ROUNDS {
-                    check_copy = false;
+                if let Some(action) = pending.take().filter(|_| step + 1 < TOOL_ROUNDS) {
                     draft = Some(reply.content);
                     // Retain tool/result pairing and the original last user
                     // message. Never replay provisional prose as evidence.
-                    let reminder = concat!(
-                        "交付状态更新：本轮已绑定工作簿副本授权，尚未请求生成副本。审批本身不代表已执行。",
-                        "核对用户当前意图和授权范围。只有明确要求交付且两者一致时才调用 workbook_copy，",
-                        "按成功回执确认结果。只读、取消、条件不符或意图不明时不要写入，说明实际状态。"
-                    );
+                    let reminder = if action == "report_save" {
+                        concat!(
+                            "交付状态更新：目前只有聊天正文，没有暂存报告。",
+                            "若用户确实要求保存报告，按用户指定的范围和文件名调用 report_save 提交完整正文供审校。",
+                            "不要只提交摘要或链接。若用户仅要求讨论、取消保存或未明确要求文件，不要写入。"
+                        )
+                    } else {
+                        concat!(
+                            "交付状态更新：本轮已绑定工作簿副本授权，尚未请求生成副本。审批本身不代表已执行。",
+                            "核对用户当前意图和授权范围。只有明确要求交付且两者一致时才调用 workbook_copy，",
+                            "按成功回执确认结果。只读、取消、条件不符或意图不明时不要写入，说明实际状态。"
+                        )
+                    };
                     let policy = msgs[0]["content"].as_str().unwrap_or_default();
                     msgs[0] = message("system", format!("{policy}\n{reminder}"));
                     continue;
+                }
+                if self.req.report {
+                    // No successful staging call followed. A second prose
+                    // response must not erase the first complete draft.
+                    return Ok(draft.unwrap_or(reply.content));
                 }
                 return Ok(reply.content);
             }
@@ -956,12 +970,12 @@ impl Turn {
             let receipts = self.execute(reply.calls.into_values().collect()).await?;
             let mut formal = None;
             for r in receipts {
-                if r.name == "workbook_copy" {
-                    check_copy = false;
-                    if r.ok {
-                        // Earlier statements about delivery are now obsolete.
-                        draft = None;
-                    }
+                if pending.as_deref() == Some(r.name.as_str()) {
+                    pending = None;
+                }
+                if r.name == "workbook_copy" && r.ok {
+                    // Earlier statements about delivery are now obsolete.
+                    draft = None;
                 }
                 if r.name == "report_save" && r.ok {
                     ensure!(formal.is_none(), "单轮只接受一份完整报告");

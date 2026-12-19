@@ -1450,3 +1450,56 @@ async fn a_named_page_count_report_is_delivered_and_readable_after_reload() -> R
     assert_eq!(std::str::from_utf8(&saved)?.trim(), body);
     Ok(())
 }
+
+#[tokio::test]
+async fn omitted_report_action_is_rechecked_once_and_only_staged_bytes_are_reviewed() -> Result<()>
+{
+    let body = "排期仍在确认，回款时间取决于验收结果。";
+    let a = Server::start(vec![
+        Script::text("未暂存的初稿。"),
+        Script::calls(
+            vec![("report_save", json!({"name":"项目小结.md","text":body}))],
+            "暂存小结",
+        ),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let s = a.session().await?;
+    let mut events = a.events(Some(&s)).await?;
+    a.send(&s, "整理成《项目小结.md》。").await?;
+    events.until("turn.delivered").await?;
+    let state = a.state(&s).await?;
+    let msg = &state["messages"][1];
+    assert_eq!(msg["report"]["path"], "exports/项目小结.md", "{msg}");
+    let saved = std::fs::read(a.root().join("exports/项目小结.md"))?;
+    assert_eq!(msg["report"]["sha256"], sha(&saved));
+    assert_eq!(std::str::from_utf8(&saved)?.trim(), body);
+    let requests = a.mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[1]["messages"].to_string().contains("未暂存的初稿"));
+    assert!(requests[2]["messages"].to_string().contains(body));
+    assert!(!requests[2]["messages"].to_string().contains("未暂存的初稿"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitted_report_does_not_publish_or_replace_the_body_if_no_tool_is_requested() -> Result<()>
+{
+    let body = "客户回款时间仍未敲定，拟继续跟踪。";
+    let a = Server::start(vec![Script::text(body), Script::text("尚未保存。")]).await?;
+    let s = a.session().await?;
+    let mut events = a.events(Some(&s)).await?;
+    a.send(&s, "请保存一份《客户跟踪.md》。").await?;
+    events.until("turn.delivered").await?;
+    let state = a.state(&s).await?;
+    let msg = &state["messages"][1];
+    assert!(msg["report"].is_null());
+    assert_eq!(msg["reportMissing"], true);
+    assert!(
+        msg["text"].as_str().unwrap_or_default().contains(body),
+        "{msg}"
+    );
+    assert!(!a.root().join("exports/客户跟踪.md").exists());
+    assert_eq!(a.mock.requests().len(), 2);
+    Ok(())
+}

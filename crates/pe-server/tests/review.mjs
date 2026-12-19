@@ -17,6 +17,7 @@ try {
     return [
       messageHTML(draft),messageHTML(missing),messageHTML({...missing,status:'pending'}),
       messageHTML({...draft,status:'failed',workbookCopy:file}),
+      messageHTML({...draft,reportMissing:true}),
     ];
   });
   assert.doesNotMatch(receiptTests[0], /没有成功交付的回执/);
@@ -24,6 +25,8 @@ try {
   assert.doesNotMatch(receiptTests[1], / download /);
   assert.equal(receiptTests[2], '');
   assert.match(receiptTests[3], / download .*revised[.]xlsx/);
+  assert.match(receiptTests[4], /未生成可下载的报告文件/);
+  assert.doesNotMatch(receiptTests[4], / download /);
   const send = async question => {
     await page.locator('#input').fill(question);
     await page.locator('#sendBtn').click();

@@ -377,6 +377,9 @@ pub(crate) fn delivery(row: &mut Value, out: &Value) {
         row["verifying"] = json!(true);
         return;
     }
+    if out["report_requested"] == true && !out["report"]["path"].is_string() {
+        row["reportMissing"] = json!(true);
+    }
     let unavailable =
         last == Some("Unavailable") || out["revision_check"]["status"] == "unavailable";
     row["status"] = json!(if approved {
