@@ -9,6 +9,21 @@ try {
   const ready = page.waitForResponse(r => new URL(r.url()).pathname === '/api/sessions' && r.request().method() === 'POST');
   await page.goto(base, {waitUntil:'domcontentloaded'});
   await ready;
+  const receiptTests = await page.evaluate(async () => {
+    const {messageHTML} = await import('/ui/chat/renderer.js');
+    const draft = {role:'assistant',turnId:'sample',text:'文件已保存',status:'completed'};
+    const missing = {...draft,workbookCopyMissing:true};
+    const file = {applied:true,target:'revised.xlsx',path:'exports/revised.xlsx'};
+    return [
+      messageHTML(draft),messageHTML(missing),messageHTML({...missing,status:'pending'}),
+      messageHTML({...draft,status:'failed',workbookCopy:file}),
+    ];
+  });
+  assert.doesNotMatch(receiptTests[0], /没有成功交付的回执/);
+  assert.match(receiptTests[1], /没有成功交付的回执/);
+  assert.doesNotMatch(receiptTests[1], / download /);
+  assert.equal(receiptTests[2], '');
+  assert.match(receiptTests[3], / download .*revised[.]xlsx/);
   const send = async question => {
     await page.locator('#input').fill(question);
     await page.locator('#sendBtn').click();

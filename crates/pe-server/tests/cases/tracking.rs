@@ -1007,3 +1007,41 @@ async fn exercise_approved_copy(skip_first_restore: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn approved_copy_without_a_tool_request_does_not_write_or_expose_a_download() -> Result<()> {
+    let a = Server::start(vec![
+        Script::text("请确认要不要保存。"),
+        Script::text("按要求只讨论假设，未生成副本。"),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let original = fixture()?;
+    let file = a.upload("model.xlsx", original.clone()).await?;
+    let session = a.session().await?;
+    let mut events = a.events(Some(&session)).await?;
+    let row = post(&a,"/api/approvals",json!({
+        "title":"已批准的调整","kind":"workbook_copy","threadId":session,"materialId":"model.xlsx",
+        "payload":{"baseSha256":sha(&original),"target":"unrequested.xlsx",
+                   "edits":[{"sheet":"经营模型","cell":"C6","value":1250}]}
+    }),201).await?;
+    let id = row["id"].as_str().unwrap();
+    a.post(&format!("/api/approvals/{id}/approve"), json!({}))
+        .await?
+        .error_for_status()?;
+    post(&a, &format!("/api/sessions/{session}/messages"),json!({
+        "text":"先讨论一下调整理由，先别保存。","attachments":[file["relPath"]],"workbookApprovalId":id
+    }),202).await?;
+    events.until("turn.delivered").await?;
+    let state = a.state(&session).await?;
+    let msg = &state["messages"][1];
+    assert_eq!(msg["workbookCopyMissing"], true, "{msg}");
+    assert!(msg.get("workbookCopy").is_none());
+    assert_eq!(a.mock.requests().len(), 3);
+    assert!(!a.root().join("exports/unrequested.xlsx").exists());
+    assert_eq!(
+        std::fs::read(a.root().join("uploads/model.xlsx"))?,
+        original
+    );
+    Ok(())
+}

@@ -559,9 +559,25 @@ fn assistant(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 }
 const META: &str = "SELECT id,question,started,finished,status,reason,tools FROM web_turns";
 fn export_receipt(c: &Connection, id: &str, row: &mut Value) -> Result<()> {
-    let grant:Option<String>=c.query_row("SELECT execution_json FROM approvals WHERE turn_id=? AND kind='workbook_copy' AND status='approved' AND json_extract(execution_json,'$.applied')=1",[id],|r|r.get(0)).optional()?;
+    // Only applied receipts can expose a path. An approved request with no
+    // execution is useful state too, once the turn is no longer running.
+    let grant: Option<String> = c
+        .query_row(
+            "SELECT a.execution_json FROM approvals a
+         JOIN web_turns t ON t.id=a.turn_id AND t.session=a.thread_id
+         WHERE a.turn_id=? AND a.kind='workbook_copy' AND a.status='approved'
+         ORDER BY json_extract(a.execution_json,'$.applied') DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
     if let Some(text) = grant {
-        row["workbookCopy"] = serde_json::from_str(&text)?;
+        let receipt: Value = serde_json::from_str(&text)?;
+        if receipt["applied"] == true {
+            row["workbookCopy"] = receipt;
+        } else if row["status"] != "pending" {
+            row["workbookCopyMissing"] = json!(true);
+        }
     }
     Ok(())
 }

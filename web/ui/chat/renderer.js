@@ -423,11 +423,21 @@ function questionFiles(m) {
   return `<div class="question-files"><span>${label}</span>${files}${toggle}</div>`;
 }
 
+function workbookDelivery(m) {
+  if (m.workbookCopy?.applied && m.workbookCopy.path) {
+    return `<div class="question-files"><span>已核验副本</span><a class="question-file" download href="${esc(withProject('/api/file?path='+encodeURIComponent(m.workbookCopy.path)))}">${icon('download',14)}<span>${esc(m.workbookCopy.target)}</span></a></div>`;
+  }
+  return m.workbookCopyMissing
+    ? '<p class="answer-note" role="status">本轮已批准副本操作，但没有成功交付的回执。</p>'
+    : '';
+}
+
 function messageHTML(m, { openGroups } = {}) {
   const highlightBudget = { remaining: 4 };
   const isUser = m.role === 'user';
   const delivered = !isUser && Boolean(m.turnId);
   if (delivered && (m.status === 'pending' || m.verificationStatus === 'async_pending')) return '';
+  const copyStatus = delivered ? workbookDelivery(m) : '';
   const complete = m.status === 'completed' && (!m.verificationStatus || m.verificationStatus === 'reviewed');
   const local = delivered && isLocallyRechecked(m);
   const targeted = delivered && isRevisionChecked(m);
@@ -442,7 +452,7 @@ function messageHTML(m, { openGroups } = {}) {
     return `<article class="msg assistant"><span class="msg-avatar">${icon('spark', 15)}</span>
       <div><div class="msg-head"><span class="msg-name">Workbench</span></div>
       <p class="answer-note" role="status">${esc(reason)}</p>
-      ${unreadable}${!m.text ? researchTrail({readingNotes:m.readingNotes}) : ''}</div></article>`;
+      ${copyStatus}${unreadable}${!m.text ? researchTrail({readingNotes:m.readingNotes}) : ''}</div></article>`;
   }
   const question = delivered && state.messages?.findLast(q => q.role === 'user' && q.turnId === m.turnId)?.text;
   let answerText = qualified ? m.text : visibleAnswerText(m, question);
@@ -493,8 +503,7 @@ function messageHTML(m, { openGroups } = {}) {
         ${delivered ? researchTrail(qualified ? {readingNotes:m.readingNotes} : m) : ''}
         ${framework}
         ${reports}
-        ${!isUser && m.workbookCopy?.applied && m.workbookCopy.path ?
-          `<div class="question-files"><span>已核验副本</span><a class="question-file" download href="${esc(withProject('/api/file?path='+encodeURIComponent(m.workbookCopy.path)))}">${icon('download',14)}<span>${esc(m.workbookCopy.target)}</span></a></div>` : ''}
+        ${copyStatus}
       </div>
     </article>`;
 }
