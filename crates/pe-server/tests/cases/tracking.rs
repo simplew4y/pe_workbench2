@@ -849,8 +849,21 @@ async fn tracking_does_not_promote_a_rejected_conclusion_or_propose_a_write() ->
 
 #[tokio::test]
 async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() -> Result<()> {
+    exercise_approved_copy(false).await
+}
+
+#[tokio::test]
+async fn approved_copy_can_recover_from_a_text_only_restore_without_replaying_edits() -> Result<()>
+{
+    exercise_approved_copy(true).await
+}
+
+async fn exercise_approved_copy(skip_first_restore: bool) -> Result<()> {
     let mut scripts = vec![];
     for target in ["model-v2.xlsx", "restored.xlsx"] {
+        if skip_first_restore && target == "restored.xlsx" {
+            scripts.push(Script::text("我核对了原件。"));
+        }
         scripts.push(Script::calls(
             vec![(
                 "workbook_copy",
@@ -936,7 +949,16 @@ async fn approved_copy_is_single_use_and_restores_only_an_unchanged_version() ->
         }
         let snapshot = a.state(&s).await?;
         let requests = a.mock.requests();
-        let transcript = &requests[index * 4 + 2]["messages"];
+        let recovered = skip_first_restore && index == 1;
+        if recovered {
+            let check = &requests[5]["messages"];
+            assert!(check[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("尚未请求生成副本"));
+            assert!(!check.to_string().contains("我核对了原件。"));
+        }
+        let transcript = &requests[index * 4 + 2 + usize::from(recovered)]["messages"];
         let tools = transcript
             .as_array()
             .unwrap()
