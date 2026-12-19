@@ -365,6 +365,11 @@ fn criterion(v: &Value, c: &Value) -> Res<bool> {
 fn lookup(hay: &[Value], needle: &Value, mode: i32) -> Res<usize> {
     let mut best = None;
     for (i, v) in hay.iter().enumerate() {
+        // Padding at the end of a table is not an approximate match.
+        // Keep original indices so a gap never shifts the returned row.
+        if mode != 0 && matches!(v, Value::Blank) {
+            continue;
+        }
         if mode == 0 && matches!((needle, v), (Value::Text(_), Value::Text(_))) {
             if equal_pattern(&needle.text(), &v.text()) {
                 return Ok(i);

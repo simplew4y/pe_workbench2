@@ -106,3 +106,42 @@ fn normal_distribution_functions() {
     }
     assert!(result("NORMSDIST()").is_err());
 }
+
+#[test]
+fn approximate_search_skips_padding_and_retains_original_row_numbers() {
+    for (formula, expected) in [
+        ("VLOOKUP(25,A1:C8,3)", "2"),
+        ("MATCH(20,A1:A8,1)", "2"),
+        ("VLOOKUP(100,A1:C8,3,TRUE)", "3"),
+        ("VLOOKUP(20,A1:C8,3,FALSE)", "2"),
+    ] {
+        assert_eq!(result(formula).unwrap().decimal(), Some(d(expected)));
+    }
+    let lookup = |s: &str| {
+        evaluate(&parse(s).unwrap(), "IS", &|r| {
+            Ok(match (r.coord.row, r.coord.col) {
+                (1, 1) => Value::Text("A".into()),
+                (3, 1) => Value::Text("D".into()),
+                (5, 1) => Value::Text("K".into()),
+                (r, 2) => Value::Number(Decimal::from(r)),
+                _ => Value::Blank,
+            })
+        })
+    };
+    assert_eq!(
+        lookup(r#"VLOOKUP("Delta",A1:B8,2)"#).unwrap().decimal(),
+        Some(d("3"))
+    );
+    assert_eq!(
+        lookup(r#"MATCH("K",A1:A8,1)"#).unwrap().decimal(),
+        Some(d("5"))
+    );
+    assert!(matches!(
+        lookup(r#"MATCH("A",A6:A8,1)"#),
+        Err(Failure::Excel(_))
+    ));
+    assert!(matches!(
+        lookup(r#"MATCH("Delta",A1:A8,0)"#),
+        Err(Failure::Excel(_))
+    ));
+}
