@@ -75,6 +75,7 @@ pub struct Workbook {
     pub upstream: HashMap<CellRef, Vec<CellRef>>,
     pub downstream: HashMap<CellRef, Vec<CellRef>>,
     pub(crate) invalid: HashMap<CellRef, String>,
+    pub(crate) iteration_limit: usize,
     pub(crate) cycles: std::collections::HashSet<CellRef>,
     pub(crate) untrusted: std::collections::HashSet<CellRef>,
 }

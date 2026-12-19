@@ -48,6 +48,17 @@ pub struct WhatIfResult {
 type Edges = HashMap<CellRef, Vec<CellRef>>;
 // Two iterative DFS passes distinguish an actual cycle from its blocked descendants.
 fn cycles(nodes: &HashSet<CellRef>, forward: &Edges, reverse: &Edges) -> HashSet<CellRef> {
+    circular_components(nodes, forward, reverse)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn circular_components(
+    nodes: &HashSet<CellRef>,
+    forward: &Edges,
+    reverse: &Edges,
+) -> Vec<Vec<CellRef>> {
     let mut visited = HashSet::new();
     let mut finish = Vec::new();
     for start in nodes {
@@ -68,7 +79,7 @@ fn cycles(nodes: &HashSet<CellRef>, forward: &Edges, reverse: &Edges) -> HashSet
             }
         }
     }
-    let mut found = HashSet::new();
+    let mut found = Vec::new();
     visited.clear();
     for start in finish.iter().rev() {
         if !visited.insert(start.clone()) {
@@ -85,7 +96,7 @@ fn cycles(nodes: &HashSet<CellRef>, forward: &Edges, reverse: &Edges) -> HashSet
             }
         }
         if component.len() > 1 || forward.get(start).is_some_and(|v| v.contains(start)) {
-            found.extend(component)
+            found.push(component)
         }
     }
     found
@@ -282,6 +293,80 @@ impl Workbook {
     pub fn calculate(&self, targets: &[CellRef]) -> WhatIfResult {
         self.calculate_values(&[], targets, None).0
     }
+    // Iteration is opt-in. Only accept an exact fixed point reached from two
+    // independent starts. Never seed a circular formula from its cached value.
+    // A transient division error at the zero start can resolve on the next
+    // sweep, but no error, non-numeric value or partial sweep is publishable.
+    fn fixed_point(
+        &self,
+        group: &[CellRef],
+        external: impl Fn(&CellRef) -> Result<Value, Failure>,
+        budget: &mut usize,
+    ) -> Option<HashMap<CellRef, Value>> {
+        let cost = group
+            .iter()
+            .map(|r| self.upstream.get(r).map_or(1, |v| v.len() + 1))
+            .sum::<usize>();
+        let mut solve = |seed, perturb_singular: bool| {
+            let mut local: HashMap<_, _> = group
+                .iter()
+                .cloned()
+                .map(|r| (r, Value::Number(seed)))
+                .collect();
+            for step in 0..self.iteration_limit {
+                *budget = budget.checked_sub(cost)?;
+                let mut changed = false;
+                let mut incomplete = false;
+                for r in group {
+                    let ast = self.cell(r)?.formula.as_ref()?.ast.as_ref().ok()?;
+                    let next = evaluate(ast, &r.sheet, &|d| {
+                        let key = self.resolved(d);
+                        local
+                            .get(key.as_ref())
+                            .cloned()
+                            .map(Ok)
+                            .unwrap_or_else(|| external(&key))
+                    });
+                    match next {
+                        Ok(x @ Value::Number(_)) => {
+                            if local[r] != x {
+                                local.insert(r.clone(), x);
+                                changed = true;
+                            }
+                        }
+                        // A ratio may be undefined only at the origin.
+                        // Perturb its starting value, never its actual formula.
+                        Err(Failure::Excel(reason))
+                            if step == 0 && perturb_singular && reason == "#DIV/0!" =>
+                        {
+                            local.insert(r.clone(), Value::Number(Decimal::new(1, 2)));
+                            changed = true;
+                            incomplete = true;
+                        }
+                        Err(Failure::Excel(_)) => incomplete = true,
+                        _ => return None,
+                    }
+                }
+                if !changed {
+                    return (!incomplete).then_some(local);
+                }
+            }
+            None
+        };
+        let a = solve(Decimal::ZERO, true)?;
+        let b = solve(Decimal::ONE, false)?;
+        // Each sweep must stabilize exactly. Independent decimal divisions
+        // can settle one last digit apart. Require agreement to 20 places,
+        // relative for values below one so a near-zero sign never flips.
+        let agrees = a.iter().all(|(r, x)| {
+            let (Value::Number(x), Value::Number(y)) = (x, &b[r]) else {
+                return false;
+            };
+            x.checked_sub(*y)
+                .is_some_and(|diff| diff.abs() <= Decimal::new(1, 20) * x.abs().min(Decimal::ONE))
+        });
+        agrees.then_some(a)
+    }
     fn calculate_values(
         &self,
         overrides: &[(CellRef, Value)],
@@ -335,6 +420,8 @@ impl Workbook {
         // with lazy reads after the ordinary topological queue drains.
         // Bound retries independently of workbook size and never use a dirty
         // formula's old cache to resolve a genuine cycle.
+        // Bound work across all circular components, including large ranges.
+        let mut iteration_budget = 2_000_000;
         for pass in 0..=8 {
             if pass > 0 {
                 if pending.is_empty() {
@@ -426,7 +513,56 @@ impl Workbook {
                 }
             }
             if pass > 0 && pending.len() == remaining {
-                break;
+                if self.iteration_limit == 0 || pass == 8 || iteration_budget == 0 {
+                    break;
+                }
+                let nodes = pending.keys().cloned().collect();
+                let mut groups = circular_components(&nodes, &self.downstream, &self.upstream);
+                for g in &mut groups {
+                    g.sort();
+                }
+                groups.sort();
+                for group in groups {
+                    if group.iter().any(|r| self.invalid.contains_key(r)) {
+                        continue;
+                    }
+                    let external = |d: &CellRef| {
+                        if let Some(v) = values.get(d) {
+                            return Ok(v.clone());
+                        }
+                        if !self.sheets.contains_key(&d.sheet) || blocked.contains(d) {
+                            return Err(Failure::Unreliable(d.to_string()));
+                        }
+                        match self.cell(d) {
+                            Some(c) if c.formula.is_some() => baseline
+                                .filter(|_| !dirty.contains(d))
+                                .and_then(|b| b.get(d))
+                                .cloned()
+                                .ok_or_else(|| Failure::Unreliable(d.to_string())),
+                            Some(c) => Ok(c.value.clone()),
+                            None => Ok(Value::Blank),
+                        }
+                    };
+                    let Some(solved) = self.fixed_point(&group, external, &mut iteration_budget)
+                    else {
+                        continue;
+                    };
+                    result.recalculated_cells += solved.len();
+                    values.extend(solved);
+                    for r in &group {
+                        pending.remove(r);
+                    }
+                    for r in group {
+                        for d in self.downstream.get(&r).into_iter().flatten() {
+                            if let Some(n) = pending.get_mut(d) {
+                                *n -= 1;
+                            }
+                        }
+                    }
+                }
+                if pending.len() == remaining {
+                    break;
+                }
             }
         }
         let leftovers: HashSet<_> = pending.into_keys().collect();

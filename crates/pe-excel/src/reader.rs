@@ -129,8 +129,16 @@ pub(crate) fn load(input: impl Read + Seek) -> Result<Workbook> {
         Ok(())
     })?;
     let mut order = vec![];
+    let mut iteration_limit = 0;
     member(&mut zip, "xl/workbook.xml", |event| {
         if let Node::Start(b) = event {
+            if b.local_name().as_ref() == "calcPr"
+                && matches!(attr(b, "iterate")?.as_deref(), Some("1" | "true"))
+            {
+                iteration_limit = attr(b, "iterateCount")?
+                    .map_or(100, |s| s.parse::<usize>().unwrap_or(0))
+                    .min(1000);
+            }
             if b.local_name().as_ref() == "sheet" {
                 let id = b
                     .attributes()
@@ -178,6 +186,7 @@ pub(crate) fn load(input: impl Read + Seek) -> Result<Workbook> {
         })?
     }
     let mut wb = Workbook {
+        iteration_limit,
         sheet_order: order.iter().map(|(name, _)| name.clone()).collect(),
         ..Workbook::default()
     };

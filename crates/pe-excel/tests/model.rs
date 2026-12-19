@@ -123,6 +123,10 @@ fn workbook(parts: &[(&str, &str)]) -> Workbook {
     Workbook::read(package(parts)).unwrap()
 }
 fn package(parts: &[(&str, &str)]) -> Cursor<Vec<u8>> {
+    package_with_calculation(parts, "")
+}
+
+fn package_with_calculation(parts: &[(&str, &str)], calc_pr: &str) -> Cursor<Vec<u8>> {
     let mut z = ZipWriter::new(Cursor::new(vec![]));
     let mut put = |name: &str, text: &str| {
         z.start_file(name, SimpleFileOptions::default()).unwrap();
@@ -130,7 +134,9 @@ fn package(parts: &[(&str, &str)]) -> Cursor<Vec<u8>> {
     };
     put(
         "xl/workbook.xml",
-        r#"<workbook xmlns:r="urn:rels"><sheets><sheet name="A" r:id="s1"/><sheet name="Sheet 2" r:id="s2"/></sheets></workbook>"#,
+        &format!(
+            r#"<workbook xmlns:r="urn:rels"><sheets><sheet name="A" r:id="s1"/><sheet name="Sheet 2" r:id="s2"/></sheets>{calc_pr}</workbook>"#
+        ),
     );
     put(
         "xl/_rels/workbook.xml.rels",
@@ -472,4 +478,73 @@ fn approved_literals_round_trip_and_recalculate_without_touching_shared_strings(
         );
     }
     assert_eq!(std::fs::read(&src).unwrap(), *file.get_ref());
+}
+
+#[test]
+fn iteration_needs_opt_in_and_rejects_unstable_or_seed_dependent_cycles() {
+    let xml = r#"<worksheet><sheetData><row r="1">
+    <c r="A1"><v>2</v></c>
+    <c r="B1"><f>IF(C1&gt;9,A1+3,A1+2)</f><v>999</v></c>
+    <c r="C1"><f>2*B1</f><v>888</v></c>
+    <c r="D1"><f>C1+B1</f><v>1234</v></c>
+    <c r="E1"><f>E1+1</f><v>6</v></c>
+    <c r="F1"><f>F1</f><v>7</v></c>
+    <c r="G1"><f>1-G1</f><v>8</v></c>
+    <c r="H1"><f>G1+E1</f><v>9</v></c>
+    <c r="I1"><f>I1/0</f><v>23</v></c>
+    </row></sheetData></worksheet>"#;
+    let parts = [
+        ("xl/worksheets/a.xml", xml),
+        ("xl/worksheets/b.xml", "<worksheet/>"),
+    ];
+    let cells = ["A!D1", "A!E1", "A!F1", "A!G1", "A!H1", "A!I1"].map(addr);
+    for config in [
+        "",
+        r#"<calcPr iterate="false"/>"#,
+        r#"<calcPr iterate="1" iterateCount="1"/>"#,
+    ] {
+        let w = Workbook::read(package_with_calculation(&parts, config)).unwrap();
+        assert!(w
+            .calculate(&cells)
+            .targets
+            .iter()
+            .all(|r| !r.reliable && r.after.is_none()));
+    }
+    let file = package_with_calculation(
+        &parts,
+        r#"<calcPr iterate="true" iterateCount="12" iterateDelta="1"/>"#,
+    );
+    let w = Workbook::read(file).unwrap();
+    let got = w.calculate(&cells);
+    assert_eq!(got.targets[0].after, Some(n("12")));
+    assert!(got.targets[1..]
+        .iter()
+        .all(|r| !r.reliable && r.after.is_none()));
+    assert_eq!(got.cycle_cells, ["A!E1", "A!F1", "A!G1", "A!I1"].map(addr));
+    let changed = w.whatif(&[(addr("A!A1"), n("8"))], &cells[..1]);
+    assert_eq!(changed.targets[0].before, Some(n("12")));
+    assert_eq!(changed.targets[0].after, Some(n("33")));
+    assert_eq!(w.calculate(&cells[..1]).targets[0].after, Some(n("12")));
+}
+
+#[test]
+fn iterative_ratio_can_start_at_a_singularity_but_a_real_division_error_stays_blocked() {
+    let xml = r#"<worksheet><sheetData><row r="1">
+      <c r="A1"><f>5+10/B1</f><v>333</v></c>
+      <c r="B1"><f>100/A1</f><v>999</v></c>
+      <c r="C1"><f>1/(C1-C1)</f><v>42</v></c>
+    </row></sheetData></worksheet>"#;
+    let file = package_with_calculation(
+        &[
+            ("xl/worksheets/a.xml", xml),
+            ("xl/worksheets/b.xml", "<worksheet/>"),
+        ],
+        r#"<calcPr iterate="1"/>"#,
+    );
+    let w = Workbook::read(file).unwrap();
+    let out = w.calculate(&["A!B1", "A!C1"].map(addr));
+    let b = out.targets[0].after.unwrap();
+    assert!((b - n("18")).abs() < n("0.00000001"));
+    assert!(!out.targets[1].reliable);
+    assert!(out.targets[1].after.is_none());
 }
