@@ -51,3 +51,16 @@ test('different benchmark versions do not mix, including expectations questions'
   assert.equal(models[0].groups.length,2);
   assert.match(projectSubtitle(input[1]),/V3/);
 });
+
+test('suite majors, revisions and rounds keep separate project identities', () => {
+  const input = ['2.1', '3', '4', '10', '4.1', '4.12', '04', '4.', '4x', '4.1.2']
+    .map(v => row(v, 'Q4 · EXP02 预期差', note.replace('v2', 'v' + v)));
+  input.push(row('r2', 'Q4 · EXP02 预期差', note.replace('v2', 'v4') + ' · 第 2 轮'));
+  const { ordinary, models } = groupProjects(input);
+  assert.deepEqual(ordinary.map(p => p.id), ['04', '4.', '4x', '4.1.2']);
+  const batches = models[0].groups;
+  assert.equal(batches.length, 7);
+  assert.ok(batches.every(b => b.count === 1 && b.groups[0].tasks[0].code === 'EXP02'));
+  assert.equal(projectSubtitle(input[0]), 'Qwen4 · 第 1 轮 · V2.1 · 2026-12-16');
+  assert.equal(projectSubtitle(input.at(-1)), 'Qwen4 · 第 2 轮 · V4 · 2026-12-16');
+});

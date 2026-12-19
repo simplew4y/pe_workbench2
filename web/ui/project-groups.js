@@ -15,7 +15,7 @@ const scenarios = new Map([
 ]);
 
 function parseTask(project) {
-  const meta = /^Workbench2 v([23]) · ([^·]+) · (\d{4}-\d{2}-\d{2})(?: · 第\s*([1-9]\d*)\s*轮)?$/.exec(project.note);
+  const meta = /^Workbench2 v([1-9]\d*(?:\.(?:0|[1-9]\d*))?) · ([^·]+) · (\d{4}-\d{2}-\d{2})(?: · 第\s*([1-9]\d*)\s*轮)?$/.exec(project.note);
   const name = /^([^·]+) · ([A-Z]+)(\d{2,})\s+(.+)$/.exec(project.name);
   if (!meta || !name || !scenarios.has(name[2])) return null;
   const [, version, model, date, round = '1'] = meta; // The first run only recorded its date.
