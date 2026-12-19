@@ -1426,3 +1426,27 @@ async fn unapproved_report_is_a_marked_draft_and_cannot_inform_followups() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_named_page_count_report_is_delivered_and_readable_after_reload() -> Result<()> {
+    let body = "项目进度总体平稳，交付时间仍待确认。";
+    let a = Server::start(vec![
+        Script::calls(
+            vec![("report_save", json!({"name":"进度简报.md","text":body}))],
+            "保存",
+        ),
+        Script::text(APPROVE),
+    ])
+    .await?;
+    let s = a.session().await?;
+    let mut events = a.events(Some(&s)).await?;
+    a.send(&s, "请给组内写两页《进度简报.md》。").await?;
+    events.until("turn.delivered").await?;
+    let state = a.state(&s).await?;
+    let record = &state["messages"][1];
+    assert_eq!(record["report"]["path"], "exports/进度简报.md", "{record}");
+    let saved = std::fs::read(a.root().join("exports/进度简报.md"))?;
+    assert_eq!(record["report"]["sha256"], sha(&saved));
+    assert_eq!(std::str::from_utf8(&saved)?.trim(), body);
+    Ok(())
+}

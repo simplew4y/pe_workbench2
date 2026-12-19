@@ -12,10 +12,17 @@ static REPORT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:生成|写成|输出|创建|存成)[^。；，,\n]{0,36}(?:\.md\b|Markdown\s*文件|报告文件)|",
         // A named Markdown output can be separated from its action by a
         // description. Do not grant write access for a bare input filename.
-        r"(?:写进|写到|整理成|汇总到|存入|另存为|记录到|(?:撰)?写一?(?:份|篇|个|封|张))",
+        r"(?:写进|写到|整理成|汇总到|存入|另存为|记录到|(?:撰)?写\s*(?:一?(?:份|篇|个|封|张)|",
+        // A length can replace the ordinary classifier, but it still
+        // needs a named output and the same exclusions as other actions.
+        r"(?:[零一二两三四五六七八九十百千万几半0-9]{1,6}\s*(?:至|到|[-–~])\s*)?",
+        r"[零一二两三四五六七八九十百千万几半0-9]{1,6}\s*(?:页|字|段)))",
         r"[^《》。！？；，,、\n]{0,48}《[^《》。；\n]+\.md》"
     ))
     .unwrap()
+});
+static CHAT_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"只(?:需|要|用)?(?:在)?(?:这里|这儿|(?:本|当前)?(?:聊天|对话)(?:框|窗口)?(?:里|中)?)\s*(?:给我|直接)?(?:答复|发我|发给|展示|回复|回答|贴出|输出|写出|给出)").unwrap()
 });
 static NO_WRITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -32,6 +39,12 @@ pub fn limit(question: &str) -> Option<usize> {
 pub fn wants_report(question: &str) -> bool {
     // File permissions depend on the requested action. A negation may
     // cover a list of verbs, but a later independent request stands alone.
+    if CHAT_ONLY
+        .find_iter(question)
+        .any(|m| !NO_WRITE.is_match(&question[..m.start()]))
+    {
+        return false;
+    }
     let mut after_denial = None;
     for action in REPORT.find_iter(question) {
         let before = &question[..action.start()];
@@ -126,6 +139,12 @@ mod tests {
             "暂时不需要另行落盘。",
             "不必保存或导出文件。",
             "不要写一份《摘要.md》。",
+            "根据《上周跟踪.md》写两页点评。",
+            "写 300 字，参考《原始记录.md》。",
+            "先别写两页的《纪要.md》。",
+            "给我写半页关于《存量数据.md》的简介。",
+            "写一页《概览.md》，只在聊天里回复。",
+            "请只在本对话中展示，撰写两段《摘要.md》。",
             "阅读记录.md，归纳结果即可。",
             "麻烦把《说明.md》读一遍，写个摘要，贴在这里。",
             "不用写一份给全组的《简报.md》。",
@@ -139,6 +158,11 @@ mod tests {
         }
         for question in [
             "请保存一份风险摘要。",
+            "不要只在聊天里回复，另存为《概要.md》。",
+            "给同事写两页《会议纪要.md》。",
+            "撰写 2 到 3 页的《产品回顾.MD》。",
+            "写一页纸的《周报.md》，突出风险。",
+            "麻烦写三百字的《市况.md》。",
             "不要写入原件，另行保存新报告。",
             "别导出表格，请存成《说明.md》。",
             "写一篇《回访纪要.md》给团队看。",
