@@ -590,7 +590,10 @@ impl Turn {
                             {
                                 a["file"] = json!(id);
                             }
-                            let r = rt.tool(&name, a.clone(), scope).await;
+                            let r = match crate::workbook::normalize_read_address(&name, &mut a) {
+                                Ok(()) => rt.tool(&name, a.clone(), scope).await,
+                                Err(err) => Err(err),
+                            };
                             (a, r)
                         }
                         Err(e) => (Value::Null, Err(e.into())),

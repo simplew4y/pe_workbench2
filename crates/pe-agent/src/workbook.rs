@@ -8,6 +8,41 @@ use pe_excel::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Normalize only explicit, unambiguous read coordinates. The bound file
+/// remains authoritative. A missing sheet is never inferred from its peers.
+pub(crate) fn normalize_read_address(name: &str, args: &mut Value) -> Result<()> {
+    if !(name == "workbook_trace" || (name == "workbook_query" && args["mode"] == "range")) {
+        return Ok(());
+    }
+    let Some(raw) = args["address"].as_str() else {
+        return Ok(());
+    };
+    let raw = raw.trim();
+    let explicit = args["sheet"].as_str().filter(|s| !s.is_empty());
+    let mut location = raw.to_owned();
+    if !raw.contains('!') {
+        let Some(sheet) = explicit else {
+            return Ok(());
+        };
+        location = format!("{}!{}", pe_core::format_sheet(sheet), raw);
+    } else if raw.parse::<pe_core::CellRange>().is_err() {
+        if let Some((prefix, rest)) = raw.split_once('!') {
+            if !rest.contains('!') || args["file"] != prefix {
+                return Ok(());
+            }
+            location = rest.to_owned();
+        }
+    }
+    let Ok(range) = location.parse::<pe_core::CellRange>() else {
+        return Ok(());
+    };
+    if explicit.is_some_and(|s| !s.eq_ignore_ascii_case(&range.sheet)) {
+        bail!("工作表参数与格址不一致");
+    }
+    args["address"] = Value::String(location);
+    Ok(())
+}
+
 fn decimal(v: &Value) -> Result<Decimal> {
     Ok(match v.as_str() {
         Some(n) => n.parse()?,
@@ -312,6 +347,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("file"));
+    }
+
+    #[test]
+    fn read_coordinates_follow_the_bound_file_and_never_infer_a_missing_sheet() {
+        for (name, location, sheet, expected) in [
+            (
+                "workbook_query",
+                "B8:D9",
+                Some("Owner's data"),
+                "'Owner''s data'!B8:D9",
+            ),
+            ("workbook_trace", "budget.xlsx!Plan!B2", None, "Plan!B2"),
+            (
+                "workbook_query",
+                "budget.xlsx!Operating plan!B8:D9",
+                None,
+                "Operating plan!B8:D9",
+            ),
+            ("workbook_query", "'A!B'!A1", None, "'A!B'!A1"),
+            ("workbook_query", "B8", None, "B8"),
+            ("workbook_copy", "B8", Some("Plan"), "B8"),
+            (
+                "workbook_query",
+                "other.xlsx!Plan!B8",
+                None,
+                "other.xlsx!Plan!B8",
+            ),
+        ] {
+            let mut a =
+                json!({"file":"budget.xlsx","mode":"range","address":location,"sheet":sheet});
+            normalize_read_address(name, &mut a).unwrap();
+            assert_eq!(a["file"], "budget.xlsx");
+            assert_eq!(a["address"], expected);
+        }
+        let mut a = json!({"file":"budget.xlsx","mode":"range","address":"Plan!B2","sheet":"Data"});
+        assert!(normalize_read_address("workbook_query", &mut a).is_err());
     }
 
     #[test]
