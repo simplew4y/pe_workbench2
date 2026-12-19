@@ -145,3 +145,24 @@ fn approximate_search_skips_padding_and_retains_original_row_numbers() {
         Err(Failure::Excel(_))
     ));
 }
+
+#[test]
+fn logarithms_support_growth_decomposition_and_reject_invalid_bases() {
+    for (expr, expected) in [
+        ("LOG(1000)", "3"),
+        ("LOG10(0.01)", "-2"),
+        ("LOG(32,2)", "5"),
+        ("LOG(4,0.5)", "-2"),
+        ("LOG(2)/LOG(4)", "0.5"),
+        ("LOG(A1)", "1"),
+    ] {
+        let actual = result(expr).unwrap().decimal().unwrap();
+        assert!(
+            (actual - d(expected)).abs() < d("0.0000000001"),
+            "{expr} = {actual}"
+        );
+    }
+    for expr in ["LOG(-1)", "LOG10(0)", "LOG(5,-3)", "LOG(5,1)", "LOG10(3,4)"] {
+        assert!(matches!(result(expr), Err(Failure::Excel(_))), "{expr}");
+    }
+}

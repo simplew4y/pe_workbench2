@@ -144,6 +144,8 @@ pub fn supported(n: &str) -> bool {
             | "IRR"
             | "POWER"
             | "LN"
+            | "LOG"
+            | "LOG10"
             | "EXP"
             | "SQRT"
             | "PRODUCT"
@@ -524,6 +526,24 @@ fn function(n: &str, a: &[Grid]) -> Res<Value> {
                 "LN" => checked(x.checked_ln())?,
                 _ => checked(x.checked_exp())?,
             }))
+        }
+        "LOG" | "LOG10" => {
+            arity(1, if n == "LOG10" { 1 } else { 2 })?;
+            let value = num(0)?;
+            let base = if a.len() == 1 { Decimal::TEN } else { num(1)? };
+            if value <= Decimal::ZERO || base <= Decimal::ZERO {
+                return Err(err("#NUM!"));
+            }
+            if base == Decimal::ONE {
+                return Err(err("#DIV/0!"));
+            }
+            let log = checked(value.checked_log10())?;
+            if base == Decimal::TEN {
+                return Ok(Number(log));
+            }
+            Ok(Number(checked(
+                log.checked_div(checked(base.checked_log10())?),
+            )?))
         }
         "POWER" => {
             arity(2, 2)?;
