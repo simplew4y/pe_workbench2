@@ -358,7 +358,7 @@ function DocumentParts({ name }: { name: Exclude<TextField, 'title'> }) {
   )
 }
 export function DraftPane() {
-  const { p, panel, save, highlight, inspect, storageFailed, positions } = useDesk()
+  const { p, panel, save, highlight, inspect, seeSource, storageFailed, positions } = useDesk()
   const positionKey = p.id + '/draft'
   const d = p.draft,
     released = currentRelease(p)
@@ -449,7 +449,20 @@ export function DraftPane() {
               </div>
               <div className="cited">
                 {referenceRows(p).map(({ source: i, quarter, location }) => (
-                  <button key={i + '-' + quarter} onClick={() => inspect(i, quarter)} title={p.docs[i].name}>
+                  <button
+                    key={i + '-' + quarter + location}
+                    onClick={() =>
+                      quarter == null &&
+                      p.draft.citations?.some((c) => c.source === i && c.location === location)
+                        ? seeSource(
+                            p.docs[i],
+                            undefined,
+                            /^p\.\d+$/.test(location) ? Number(location.slice(2)) : location,
+                          )
+                        : inspect(i, quarter)
+                    }
+                    title={p.docs[i].name}
+                  >
                     <DocIcon doc={p.docs[i]} />
                     <span>{p.docs[i].name.replace(p.name, '') || p.docs[i].name}</span>
                     <small>{location}</small>

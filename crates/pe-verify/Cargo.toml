@@ -1,0 +1,18 @@
+[package]
+name = "pe-verify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe-core.workspace = true
+pe-excel.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+sha2.workspace = true
+rust_decimal.workspace = true
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

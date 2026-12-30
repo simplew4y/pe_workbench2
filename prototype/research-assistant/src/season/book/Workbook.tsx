@@ -6,6 +6,9 @@ import { editValue, matchingFacts } from './edits.ts'
 import { readBook, makeCase, exportCopy, modelId, verifyBook } from './xlsx.ts'
 import type { Book } from './xlsx.ts'
 import { Sheet, display, firstCell, selectRange } from './Sheet.tsx'
+import { live } from '../../deskApi'
+import { connectBook, fromList, listBooks, type ListedBook } from './service'
+import { LinkedModel } from './LinkedModel'
 import './workbook.css'
 
 function errorText(e: unknown) {
@@ -14,6 +17,18 @@ function errorText(e: unknown) {
 
 export function Workbook(props: BookProps) {
   const picker = useRef<HTMLInputElement>(null)
+  const [available, setChoices] = useState<ListedBook[]>([])
+  const owner = props.issuer
+  const choices = owner
+    ? available.filter(
+        (item) =>
+          owner.allowed.has(item.original) &&
+          !owner.excluded.has(item.original) &&
+          (!item.scope || item.scope.split(' · ')[0] === owner.name),
+      )
+    : available
+  const [pickerError, setPickerError] = useState('')
+  const [fetching, setFetching] = useState(false)
   const [picked, setPicked] = useState<{ previous?: File; current: File }>()
   const file = !props.onFile && picked && picked.previous === props.file ? picked.current : props.file
   const [result, setResult] = useState<{ file: File; book?: Book; error?: string }>()
@@ -22,11 +37,34 @@ export function Workbook(props: BookProps) {
     error = loaded?.error,
     loading = !!file && !loaded
   useEffect(() => {
+    if (!live) return
+    let current = true
+    listBooks()
+      .then((options) => {
+        if (current) setChoices(options)
+      })
+      .catch((e) => {
+        if (current) setPickerError(errorText(e))
+      })
+    return () => {
+      current = false
+    }
+  }, [book, props.confirmed?.version])
+  function pick(next: File) {
+    setPickerError('')
+    if (props.onFile) props.onFile(next)
+    else setPicked({ current: next, previous: props.file })
+  }
+  useEffect(() => {
     if (!file) return
     let active = true
     readBook(file)
-      .then((data) => {
-        if (active) setResult({ file, book: data })
+      .then(async (data) => {
+        if (!active) return
+        if (owner && (props.notice?.demo || owner.excluded.has(data.id.slice('xlsx:'.length))))
+          throw Error('底稿归属与更新标的不一致，请改选 ' + owner.name + ' 的原件。')
+        const ledger = live && !props.notice?.demo ? await connectBook(file, data, props.notice) : undefined
+        if (active) setResult({ file, book: { ...data, ledger } })
       })
       .catch((e) => {
         if (active) setResult({ file, error: '无法读取 ' + file.name + ' · ' + errorText(e) })
@@ -34,7 +72,7 @@ export function Workbook(props: BookProps) {
     return () => {
       active = false
     }
-  }, [file])
+  }, [file, owner?.name])
   return (
     <section className="bk" aria-label="本机工作簿">
       <div className="bk-title">
@@ -42,6 +80,7 @@ export function Workbook(props: BookProps) {
         <strong>{book?.title ?? '打开本机 Excel 模型'}</strong>
         <span>
           <IconLock size={14} /> 原底稿只读
+          {book?.ledger && ' · 项目副本'}
         </span>
         <input
           ref={picker}
@@ -50,18 +89,53 @@ export function Workbook(props: BookProps) {
           hidden
           onChange={(e) => {
             const item = e.target.files?.[0]
-            if (item) {
-              if (props.onFile) props.onFile(item)
-              else setPicked({ current: item, previous: props.file })
-            }
+            if (item) pick(item)
             e.target.value = ''
           }}
         />
-        <button onClick={() => picker.current?.click()} disabled={loading}>
+        {live && choices.length > 0 && (
+          <select
+            aria-label="切换项目工作簿"
+            value=""
+            disabled={loading || fetching}
+            onFocus={() =>
+              listBooks()
+                .then(setChoices)
+                .catch((e) => setPickerError(errorText(e)))
+            }
+            onChange={async (event) => {
+              const option = choices.find((item) => item.id === event.target.value)
+              if (!option) return
+              setFetching(true)
+              try {
+                pick(await fromList(option))
+              } catch (e) {
+                setPickerError(errorText(e))
+              } finally {
+                setFetching(false)
+              }
+            }}
+          >
+            <option value="">{fetching ? '正在打开…' : '切换项目工作簿'}</option>
+            {choices.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name} ·{' '}
+                {item.saved ? '工作副本 v1.' + (item.version - 1) : '资料库原件 v' + item.version}
+                {item.scope && ' · ' + item.scope}
+              </option>
+            ))}
+          </select>
+        )}
+        <button onClick={() => picker.current?.click()} disabled={loading || fetching}>
           <IconUpload size={15} />
           {book ? '更换文件' : '选择 .xlsx'}
         </button>
       </div>
+      {pickerError && (
+        <p role="alert" className="bk-alert">
+          {pickerError}
+        </p>
+      )}
       {error && (
         <p role="alert" className="bk-alert">
           {error}
@@ -72,7 +146,10 @@ export function Workbook(props: BookProps) {
       ) : book ? (
         <Desk {...props} book={book} key={modelId(book, props.notice)} />
       ) : (
-        <p>选择 10 MB 以内的 .xlsx 文件，在此查看公式、试算并下载确认后的副本。文件仅在本机解析。</p>
+        <p>
+          选择 10 MB 以内的 .xlsx 文件，在此查看公式、试算并下载确认后的副本。
+          {live ? '原件会存入当前项目，手动确认后才写入工作副本。' : '文件仅在本机解析。'}
+        </p>
       )}
     </section>
   )
@@ -293,6 +370,13 @@ function Desk({
   }
   function download() {
     if (!approved) return
+    if (book.ledger) {
+      const link = document.createElement('a')
+      link.href = book.ledger.url(book.ledger.version)
+      link.download = book.title
+      link.click()
+      return
+    }
     try {
       const file = new Blob([new Uint8Array(exportCopy(book, approved.inputs))], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -433,6 +517,17 @@ function Desk({
             <span>选中可重算的公式，设为目标</span>
           )}
         </div>
+        {book.ledger && !!goal && (
+          <LinkedModel
+            key={goal}
+            book={book}
+            inputs={inputs}
+            goal={goal}
+            jump={jump}
+            original={original}
+            run={run}
+          />
+        )}
         {broken && (
           <span className="bk-error">
             {broken} · {run.errors.get(broken)}，请修正输入
@@ -482,8 +577,10 @@ function Desk({
             SUM、AVERAGE、MIN、MAX、ROUND、ABS、POWER、NPV。空白引用、数组和不支持的函数均标为待核算。仅显示有数据的行列，日期按底层数字显示。识别实际期、预测期表头，无法识别时须手动确认。
           </p>
           <p>
-            修改只保留在当前预览，下载仅包含确认版。待核算公式的原缓存会清除，请在 Excel
-            中重新计算并核对。切换文件将丢弃未确认修改。
+            {book.ledger
+              ? '本页先在浏览器试算。审批时项目服务独立重算、重开核对，受影响的公式无法核算时不写入。公告仅用作预测假设的参考，不修改实际期。'
+              : '修改只保留在当前预览，下载仅包含确认版。待核算公式的原缓存会清除，请在 Excel 中重新计算并核对。'}
+            切换文件将丢弃未确认修改。
           </p>
         </details>
       </div>

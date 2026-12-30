@@ -53,6 +53,7 @@ function ProjectToolbar({ preparing }: { preparing: boolean }) {
     route: r,
     setHighlight,
     storageFailed,
+    saving,
   } = useDesk()
   const released = currentRelease(p)
   const pinLabel = p.pinned ? '取消置顶' : '置顶研究'
@@ -104,7 +105,7 @@ function ProjectToolbar({ preparing }: { preparing: boolean }) {
       {!storageFailed && (
         <span className="auto-save">
           <IconCheck size={13} />
-          已保存到本机
+          {saving ? '正在保存…' : '已保存到本机'}
         </span>
       )}
       <div className="spacer" />

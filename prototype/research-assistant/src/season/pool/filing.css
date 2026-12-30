@@ -224,3 +224,8 @@
 .rp-file:has(input:disabled) {
   opacity: 0.45;
 }
+
+.filing-check select[aria-label="切换已核对公告"] {
+  width: auto;
+  max-width: 100%;
+}

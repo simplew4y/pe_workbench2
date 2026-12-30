@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { IconArrowUp, IconFileSpreadsheet, IconPaperclip, IconUpload, IconX } from '@tabler/icons-react'
 import { useDesk } from './useDesk'
@@ -201,9 +202,11 @@ export function Intake() {
       () => {
         if (!saving.signal.aborted) deliverBatch.current(pending.text, pending.files, overlay?.previousId)
       },
-      () => {
+      (reason) => {
         if (saving.signal.aborted) return
-        setError('原件未能保存，请检查浏览器的可用空间与存储权限后重试。')
+        setError(
+          '原件未能保存。' + (reason instanceof Error ? reason.message : '请检查存储空间与服务连接后重试。'),
+        )
         submitBatch(undefined)
       },
     )
@@ -343,7 +346,9 @@ export function Intake() {
         </label>
       )}
       <p className="small">
-        原件保存在当前浏览器。助理仅检索提取的文字，超过 10 MB 的文件仅供查看。
+        {live
+          ? '原件保存在本机项目中。发起研究时，所选资料可由配置的模型处理。'
+          : '原件保存在当前浏览器。助理仅检索提取的文字，超过 10 MB 的文件仅供查看。'}
         {extra ? '另有 ' + extra + ' 份已选资料。' : ''}
       </p>
       <div className="form-actions">

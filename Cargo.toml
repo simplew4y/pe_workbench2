@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/pe-core",
+    "crates/pe-excel",
+    "crates/pe-store",
+    "crates/pe-verify",
+    "crates/pe-agent",
+    "crates/pe-server",
+]
+resolver = "2"
+
+exclude = ["crates/pe-server/offline/httpdate"]
+
+[patch.crates-io]
+httpdate = { path = "crates/pe-server/offline/httpdate" }
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+pe-verify = { path = "crates/pe-verify" }
+pe-core = { path = "crates/pe-core" }
+pe-excel = { path = "crates/pe-excel" }
+pe-store = { path = "crates/pe-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust_decimal = { version = "1", default-features = false, features = ["std", "serde", "maths"] }
+quick-xml = "0.42"
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+regex = "1"
+thiserror = "2"

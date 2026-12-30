@@ -1,3 +1,5 @@
+import { live } from './deskApi.ts'
+import { useOriginalSearch, describeHit } from './deskSearch'
 import { importedTicker } from './importedModel'
 import { snapshotFor } from './companyModels'
 import { presetFor, watchFromText } from './routing'
@@ -29,7 +31,7 @@ import {
   validateModel,
   watchName,
 } from './domain'
-import type { Model, WatchRule, Project } from './types'
+import type { Evidence, Model, WatchRule, Project } from './types'
 const Export = lazy(() => import('./Export'))
 function Finder() {
   const [query, type] = useState('')
@@ -56,8 +58,14 @@ function Finder() {
           [e.question, e.answer, e.title, ...e.subjects].some((v) => v.toLowerCase().includes(needle)),
         )
     : []
+  const search = useOriginalSearch(state, needle)
+  function openMaterial(doc: Evidence) {
+    seeSource(doc, undefined, search.hits?.get(doc.ref!)?.at)
+  }
   const materials = needle
-    ? catalog(state).filter((d) => [d.name, d.text].some((v) => v.toLowerCase().includes(needle)))
+    ? catalog(state).filter((d) =>
+        search.hits?.has(d.ref!) || [d.name, d.text].some((v) => v.toLowerCase().includes(needle)),
+      )
     : []
   const projects = state.projects.filter((p) =>
     [
@@ -100,13 +108,16 @@ function Finder() {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               if (discussions.length) recall(discussions[0].id)
               else if (hits.length) continueFrom(hits[0])
-              else if (materials.length) seeSource(materials[0])
+              else if (materials.length) openMaterial(materials[0])
               else if (projects.length) select(projects[0])
             }
           }}
         />
       </div>
-      {!discussions.length && !projects.length && !hits.length && !materials.length && (
+      {search.status && (
+        <p role="status" className="small" title={search.failed.join('、')}>{search.status}</p>
+      )}
+      {!search.pending && !discussions.length && !projects.length && !hits.length && !materials.length && (
         <p className="empty-text">没有匹配的内容。</p>
       )}
       {discussions.map((m) => (
@@ -132,11 +143,11 @@ function Finder() {
         </button>
       ))}
       {materials.map((d) => (
-        <button className="list-row" key={d.ref} onClick={() => seeSource(d)}>
+        <button className="list-row" key={d.ref} onClick={() => openMaterial(d)}>
           <IconFileText />
           <div>
             <h3>{d.name}</h3>
-            <p>{d.location}</p>
+            <p>{describeHit(search.hits?.get(d.ref!), d.location)}</p>
           </div>
           <IconChevronRight />
         </button>
@@ -280,7 +291,11 @@ function ModelForm() {
     </form>
   )
 }
+import { MarketWatchForm } from './deskTracking'
 function WatchForm() {
+  return live ? <MarketWatchForm /> : <OfflineWatchForm />
+}
+function OfflineWatchForm() {
   const { p, state, overlay, open, notify, route } = useDesk()
   const [projectId, select] = useState(overlay?.owner ?? p.id)
   const project = state.projects.find((item) => item.id === projectId) ?? p
@@ -474,6 +489,7 @@ function Confirm() {
       onSubmit={(e) => {
         e.preventDefault()
         if (mode === 'release') {
+          if (live && !p.draft.body.trim()) return notify('请先填写正文，再保存定稿。')
           panel(
             'draft',
             undefined,
@@ -521,7 +537,20 @@ function Confirm() {
 }
 function Help() {
   const { show, state } = useDesk()
-  const [history] = useState(legacyWork)
+  const [history] = useState(() => (live ? [] : legacyWork()))
+  if (live)
+    return (
+      <div className="help-text">
+        <p>在右侧输入研究问题或上传材料。「只保存」只归档资料。用 ⌘ K 搜索，按 / 打开助理，Esc 返回。</p>
+        <p>
+          输入「打开 Excel」选择工作簿，核对数据并审批工作副本。选中稿件可直接提出修改，定稿后仍可恢复为草稿。
+        </p>
+        <p>
+          项目数据保存在本机 Rust
+          服务。已配置模型时，研究问题、必要的上下文和选用的材料会发送到对应模型。个人备注不会进入助理和导出。
+        </p>
+      </div>
+    )
   if (state.personal)
     return (
       <div className="help-text">

@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import { originalsFor } from './viewer/originals'
 import { useEffect, useRef } from 'react'
 import {
@@ -231,7 +232,7 @@ function NavigationItems({ drawer = false }: { drawer?: boolean }) {
           <i>{state.settings.name.trim().slice(0, 1) || <IconUser size={16} />}</i>
           <span>
             {state.settings.name.trim() || '个人工作区'}
-            <small>本地演示</small>
+            <small>{live ? '本机工作台' : '本地演示'}</small>
           </span>
           <IconAdjustmentsHorizontal size={17} />
         </button>

@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import type { Evidence } from './types.ts'
 
 // WeStock · sh688825 · 日线，不复权。静态演示，日期取自最后一个交易日。
@@ -89,25 +90,27 @@ const tencentCloses: [string, number][] = [
 ]
 
 export const signed = (value: number) => (value > 0 ? '+' : '') + value.toFixed(2)
-function closingQuote(history: [string, number][], currency: string, source: string) {
+export function closingQuote(history: [string, number][], currency: string, source: string, sources?: string[]) {
   const [date, price] = history.at(-1)!
-  const previous = history.at(-2)![1]
+  const previous = history.at(-2)?.[1] ?? price
   const delta = price - previous
-  const dayMove = signed((delta / previous) * 100) + '%'
+  const dayMove = history.length === 1 ? '无前值' : signed((delta / previous) * 100) + '%'
   const preview = history.slice(-20).map(([, value]) => value)
-  return { date, price, currency, source, previous, delta, dayMove, history, preview }
+  return { date, price, currency, source, previous, delta, dayMove, history, preview, sources }
 }
 export type ClosingQuote = ReturnType<typeof closingQuote>
 const cxmtQuote = closingQuote(closes, '元', 'WeStock')
 const tencentQuote = closingQuote(tencentCloses, '港元', '腾讯证券')
 
 export function quoteFor(name: string, code?: string) {
+  if (live) return
   if (name === '长鑫科技' && code === '688825.SH') return cxmtQuote
   if (name === '腾讯控股' && (code === '0700.HK' || code === '00700.HK')) return tencentQuote
 }
 
 // Retain only observations available in the two saved WeStock snapshots.
 export function researchQuote(name: string) {
+  if (live) return
   if (name === '长鑫科技')
     return closingQuote([...closes, ['2026-12-25', 36.98], ['2026-12-28', 36.44]], '元', 'WeStock')
   if (name === '腾讯控股')

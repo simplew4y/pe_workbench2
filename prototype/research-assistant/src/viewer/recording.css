@@ -1,0 +1,54 @@
+.desk-recording {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  overflow: auto;
+  padding: clamp(16px, 5cqw, 42px);
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.desk-recording :is(audio, video) {
+  display: block;
+  width: 100%;
+  max-height: 45vh;
+}
+.desk-recording section {
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  padding: 20px 0;
+}
+.desk-recording h3 {
+  font-size: 16px;
+  margin: 0;
+}
+.desk-recording small,
+.desk-recording p {
+  color: var(--sub);
+  font-weight: 400;
+  margin: 10px 0 16px;
+}
+.desk-recording pre {
+  white-space: pre-wrap;
+  font: inherit;
+  line-height: 1.95;
+  user-select: text;
+}
+.recording-tools,
+.desk-recording .recording-line {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+}
+.recording-tools {
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 18px;
+}
+.desk-recording .recording-line {
+  color: var(--ink);
+}
+.recording-line button {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}

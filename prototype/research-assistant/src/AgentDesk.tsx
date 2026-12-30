@@ -1,3 +1,6 @@
+import { live } from './deskApi'
+import { DeskDelivery } from './DeskDelivery'
+import { modelForDesk } from './deskSession'
 import { HistoryButton, PersonalMessage, PersonalTask } from './PersonalViews'
 import { taskLabel } from './researchTask'
 import { Reply, Scenario } from './Assistant'
@@ -147,7 +150,7 @@ function Entry({ f, last }: { f: Finding; last: boolean }) {
   const unassigned = files.filter((d) => !d.entities?.length)
   const workbook = files.find((doc) => doc.imported && f.subjects.includes(doc.imported.name))
   const action = findingAction(p, f)
-  const ready = f.kind === 'study' && p
+  const ready = f.kind === 'study' && p && (!f.run || f.run.phase === 'completed')
   const context = f.subjects.join('、')
   const needsMore =
     f.gap &&
@@ -191,7 +194,7 @@ function Entry({ f, last }: { f: Finding; last: boolean }) {
       {f.why && (
         <p className="finding-reason">
           {f.why}
-          {ready && workbook && !state.removedCompanies?.includes(workbook.imported!.name) && (
+          {!live && ready && workbook && !state.removedCompanies?.includes(workbook.imported!.name) && (
             <button
               className="replay-import"
               onClick={() => {
@@ -207,7 +210,7 @@ function Entry({ f, last }: { f: Finding; last: boolean }) {
         </p>
       )}
       <p className="finding-text">{f.answer}</p>
-      <Reading f={f} />
+      {f.run ? <DeskDelivery item={f} /> : <Reading f={f} />}
       {needsMore && <p className="finding-note">{f.gap}</p>}
       {!!f.previous && !f.demo && (
         <details className="prior">
@@ -534,7 +537,9 @@ function TaskStatus() {
     <div className="agent-tasks" aria-label="后台任务">
       {tasks.map((p) => (
         <button key={p.id} className="agent-task" onClick={() => open(p, 'job')} title={p.job!.title}>
-          <span>{p.name} · 模拟任务</span>
+          <span>
+            {p.name} · {live ? '后台研究' : '模拟任务'}
+          </span>
           <strong>{taskLabel(p, tick)}</strong>
           <IconChevronRight size={14} />
         </button>
@@ -545,6 +550,7 @@ function TaskStatus() {
 
 export function AgentDesk() {
   const {
+    go,
     messages: entries,
     state,
     personal,
@@ -687,6 +693,14 @@ export function AgentDesk() {
                   ? '我会结合这家公司的已有资料和研究记录。'
                   : '可以直接提问，也可以拖入财报、模型或访谈纪要。'}
             </p>
+            {live && modelForDesk(state)?.configured === false && (
+              <p>
+                研究模型尚未配置，原件检索、编辑和测算可用。
+                <button className="text-link" onClick={() => go('memory')}>
+                  查看模型设置
+                </button>
+              </p>
+            )}
             <p className="starter-example">
               {tool
                 ? '选中单元格后提问，或问“这次估值调整的依据是什么？”'
@@ -698,7 +712,9 @@ export function AgentDesk() {
                       ? '选中稿件中的一句话，告诉我“精简这句话”，也可以说“撤销刚才的修改”。'
                       : company
                         ? '试试说“打开工作稿”，或“在资料库搜索' + company.name + '”。'
-                        : '试试说“打开长鑫科技的投资框架”，或“对比三季报实际值和预测”。'}
+                        : live
+                          ? '试试说“添加标的”，或输入“打开 Excel”核对工作簿。'
+                          : '试试说“打开长鑫科技的投资框架”，或“对比三季报实际值和预测”。'}
             </p>
           </div>
         ) : (

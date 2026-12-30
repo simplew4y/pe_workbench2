@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import { WorkbookView } from './WorkbookView'
 import { latestWorkbook } from './importedModel'
 import { CapitalImpact } from './CapitalImpact'
@@ -620,7 +621,11 @@ export function Notes() {
     >
       <div className="eyebrow">{p.name} / 仅自己可见</div>
       <h2>个人备注</h2>
-      <p>单独保存在此浏览器，导出稿件时不会包含这些内容。</p>
+      <p>
+        {live
+          ? '仅保存在本机项目中，不会发送给模型或随稿件导出。'
+          : '单独保存在此浏览器，导出稿件时不会包含这些内容。'}
+      </p>
       {!p.notes.length && <p className="empty-text">还没有个人备注。</p>}
       {p.notes.map((note, i) => (
         <div className="note" key={i}>
@@ -649,7 +654,7 @@ export function JobPane() {
   const result = job.result
   const docs = (result?.sources ?? job.binding?.sources)?.map((i) => p.docs[i]).filter(Boolean) ?? p.docs
   const conflict = jobConflict(p)
-  const localOnly = docs.every((d) => d.local)
+  const localOnly = !live && docs.every((d) => d.local)
   const steps = localOnly
     ? [docs.length ? '查看材料摘录' : '记录待补充资料', '整理研究范围', '列出待核实问题', '准备研究提纲']
     : jobStages
@@ -695,7 +700,7 @@ export function JobPane() {
       }
     >
       <div className="eyebrow">
-        {p.name} / {jobLabels[job.status]} · 模拟任务
+        {p.name} / {jobLabels[job.status]} · {live ? '后台研究' : '模拟任务'}
       </div>
       <h2>
         {waiting
@@ -743,26 +748,34 @@ export function JobPane() {
         </>
       ) : (
         <>
-          <div className="job-progress">
-            <progress max={durationMs} value={elapsed(p, tick)} />
-            <span>{Math.floor((elapsed(p, tick) * 100) / durationMs)}%</span>
-          </div>
-          <div className="stages">
-            {steps.map((label, i) => (
-              <div key={i} className={step >= i ? 'reached' : ''}>
-                {step > i ? (
-                  <IconCheck size={17} />
-                ) : step === i ? (
-                  <IconProgress size={17} />
-                ) : (
-                  <IconClock size={17} />
-                )}
-                {label}
-                {i === 0 && <small>{docs.length} 条依据</small>}
-                {i === 1 && job.decided && <small>{job.decided}</small>}
+          {live ? (
+            <p className="small" role="status">
+              {job.run?.note || jobLabels[job.status]}
+            </p>
+          ) : (
+            <>
+              <div className="job-progress">
+                <progress max={durationMs} value={elapsed(p, tick)} />
+                <span>{Math.floor((elapsed(p, tick) * 100) / durationMs)}%</span>
               </div>
-            ))}
-          </div>
+              <div className="stages">
+                {steps.map((label, i) => (
+                  <div key={i} className={step >= i ? 'reached' : ''}>
+                    {step > i ? (
+                      <IconCheck size={17} />
+                    ) : step === i ? (
+                      <IconProgress size={17} />
+                    ) : (
+                      <IconClock size={17} />
+                    )}
+                    {label}
+                    {i === 0 && <small>{docs.length} 条依据</small>}
+                    {i === 1 && job.decided && <small>{job.decided}</small>}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
           {done ? (
             <>
               <h3>本次结果</h3>
@@ -797,7 +810,11 @@ export function JobPane() {
               )}
             </>
           ) : (
-            <p className="small">演示按本机时间推进。离开页面后，回来时会按经过的时间恢复进度。</p>
+            <p className="small">
+              {live
+                ? '任务由本机服务执行。暂停会中止当前轮次，继续时按原始资料重新研究。'
+                : '演示按本机时间推进。离开页面后，回来时会按经过的时间恢复进度。'}
+            </p>
           )}
         </>
       )}
@@ -952,8 +969,33 @@ function Preview({ w }: { w: Watch }) {
   )
 }
 
+import { DeskTracking } from './deskTracking'
 export function Following() {
   const { p, route: r, show, panel, go } = useDesk()
+  if (live)
+    return (
+      <Pane
+        foot={
+          <>
+            <button className="plain" onClick={() => go('today')}>
+              通知中心
+            </button>
+            <button className="outline" onClick={() => panel('draft')}>
+              回到稿件
+            </button>
+          </>
+        }
+      >
+        {(p.subjects?.length ? p.subjects : [p.name]).map((name) => (
+          <div key={name}>
+            <div className="eyebrow">{name} / 持续观察</div>
+            <DeskTracking company={name} tab="rules" />
+            <DeskTracking company={name} tab="pending" />
+            <DeskTracking company={name} tab="done" />
+          </div>
+        ))}
+      </Pane>
+    )
   const list = [...p.watches].sort((a, b) => Number(b.id === r.watchId) - Number(a.id === r.watchId))
   return (
     <Pane

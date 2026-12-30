@@ -1,3 +1,7 @@
+# 本机工作台
+
+此目录有两个运行入口。Rust 工作台采用 `npm run build:desk` 和同源 API，启动方式、独立数据目录与验收见 [本机接入](../../docs/research-ui.md)。真实工作区禁止使用预置回答、模拟行情、计时完成和自动批准。用户资料和密钥不得写入前端包。下方仅在离线原型和演示模式沿用浏览器内模拟、Sites 交付及特定样例的说明。
+
 # Prototype Instructions
 
 Run the local server yourself and open the preview in the browser available to this environment. Do not give the user server-start instructions when you can run it.

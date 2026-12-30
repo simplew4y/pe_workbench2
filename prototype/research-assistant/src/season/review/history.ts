@@ -3,7 +3,9 @@ import type { Case, Change, Inputs, Result, Source } from '../api.ts'
 
 type Batch = { goal?: string; noticeId?: string; date: string; changes: Change[]; accepted: string[] }
 type Rollback = { goal?: string; date: string; restore: number }
-type Event = Batch | Rollback
+type Event = (Batch | Rollback) & {
+  receipt?: { version: number; sha256: string; baseSha256: string; target: string | null }
+}
 type Snapshot = Map<string, Change>
 export type Review = {
   key: string
@@ -100,7 +102,7 @@ export function openReview(model: Case): Review {
     versions: [new Map()],
   }
   try {
-    state.raw = globalThis.localStorage.getItem(state.key)
+    state.raw = model.ledger?.raw ?? globalThis.localStorage.getItem(state.key)
     if (state.raw === null) return state
     const events: Event[] = JSON.parse(state.raw)
     if (!Array.isArray(events)) throw Error()
@@ -120,6 +122,7 @@ export function openReview(model: Case): Review {
           state.versions.push(apply(model, state.versions[head(state)], event.changes, event.accepted))
       }
     }
+    if (model.ledger && state.versions.length !== model.ledger.version) throw Error()
     state.events = events
     return state
   } catch {
@@ -143,9 +146,19 @@ export function latest(model: Case): { inputs: Inputs; version: string } {
   return { inputs: inputsAt(model, review.versions[head(review)]), version: version(head(review)) }
 }
 
+// SQLite returns JSON object keys in a different order than the proposal.
+function ordered(_: string, value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+}
+
 export function batchStatus(model: Case, review: Review) {
   const last = review.events.at(-1)
-  if (!last || 'restore' in last || JSON.stringify(last.changes) !== JSON.stringify(model.changes))
+  if (
+    !last ||
+    'restore' in last ||
+    JSON.stringify(last.changes, ordered) !== JSON.stringify(model.changes, ordered)
+  )
     return 'pending'
   return last.accepted.length ? 'approved' : 'rejected'
 }
@@ -219,7 +232,7 @@ export async function decide(
   decision: Decision,
   active = () => true,
 ): Promise<Review> {
-  function commit() {
+  async function commit() {
     const current = openReview(model)
     if (review.error || current.error) throw Error(review.error || current.error)
     if (
@@ -232,6 +245,7 @@ export async function decide(
       throw Error('审批已过期，请重新打开模型。')
     const date = new Date().toISOString()
     let event: Event
+    let expectedTarget: number | undefined
     if ('restore' in decision) {
       if (decision.restore === head(current)) throw Error('请选择一个历史版本。')
       const trial = restored(model, current, decision.restore)
@@ -243,6 +257,7 @@ export async function decide(
       if ('accept' in decision) {
         const trial = preview(model, current, decision.accept)
         if (trial.error) throw Error(trial.error)
+        expectedTarget = trial.result.target
       }
       event = {
         date,
@@ -251,6 +266,12 @@ export async function decide(
         changes: model.changes,
         accepted: 'accept' in decision ? decision.accept : [],
       }
+    }
+    if (model.ledger) {
+      await model.ledger.save(event, expectedTarget)
+      const saved = openReview(model)
+      if (saved.error) throw Error(saved.error)
+      return saved
     }
     try {
       globalThis.localStorage.setItem(review.key, JSON.stringify([...current.events, event]))

@@ -356,3 +356,15 @@
     position: relative;
   }
 }
+.desk-alerts {
+  padding: 0 0 22px;
+  border-bottom: 1px solid var(--line);
+}
+.desk-alerts .small, .memory-form .desk-quiet {
+  font-size: 13px;
+  color: var(--sub);
+  line-height: 1.7;
+  margin: 8px 0 0;
+}
+.memory-form .desk-quiet { margin-top: -12px; }
+.desk-alerts .inline-links { flex-wrap: wrap; }

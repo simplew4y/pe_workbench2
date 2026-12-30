@@ -1,3 +1,4 @@
+import { live } from '../deskApi.ts'
 import { isQuestion, isNegative, unquoted } from '../intent.ts'
 
 const dashboardTools = ['model', 'review'] as const
@@ -5,7 +6,7 @@ const fileTools = ['excel', 'book-review'] as const
 
 export function analysisTool({ view, section }: { view: string; section?: string }) {
   if (!section) return
-  if (view === 'dashboard') return dashboardTools.find((key) => key === section)
+  if (!live && view === 'dashboard') return dashboardTools.find((key) => key === section)
   if (view === 'files') return fileTools.find((key) => key === section)
 }
 

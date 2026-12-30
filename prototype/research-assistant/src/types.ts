@@ -14,6 +14,9 @@ export type View =
   | 'project'
   | 'memory'
 export type Settings = {
+  model?: string
+  thinking?: string
+  online?: boolean
   name: string
   focus: string
   format: '晨会稿' | '研究报告'
@@ -38,7 +41,39 @@ export type Evidence = {
   local?: boolean
 }
 export type Model = { revenue: number; costs: number; tax: number; pe: number; shares: number; base: number }
+export type DeskRun = {
+  edit?: import('./workFocus').Cursor & { version: number; kind: Settings['format'] }
+  request?: {
+    requestId: string
+    text: string
+    attachments: string[]
+    attachmentDigests?: string[]
+    inheritAttachments: boolean
+    thinkingMode: string
+    online: boolean
+  }
+  attachments?: { path: string; ref: string; sha256?: string }[]
+  key: string
+  session?: string
+  turn?: string
+  refs: string[]
+  scope?: string
+  phase: 'queue' | 'pending' | 'completed' | 'partial' | 'failed' | 'stopped'
+  sources?: {
+    name: string
+    locator: string
+    ref?: string
+    url?: string
+    version?: number
+    readOnly?: boolean
+    excerpt?: string
+  }[]
+  report?: string
+  model?: string
+  note?: string
+}
 export type Job = {
+  run?: DeskRun
   title: string
   status: 'running' | 'paused' | 'done' | 'cancelled' | 'waiting'
   since: number
@@ -73,7 +108,7 @@ export type Turn = {
 export type Draft = {
   risk?: string
   checked?: number[]
-  citations?: { source: number; quarter: number; location: string }[]
+  citations?: { source: number; quarter?: number; location: string }[]
   // Positions in the append-only project evidence list at the time of this edit.
   sources: number[]
   title: string
@@ -171,6 +206,7 @@ export type Detail = {
   metric?: string
 }
 export type Finding = {
+  run?: DeskRun
   thread?: string
   id: string
   at: number

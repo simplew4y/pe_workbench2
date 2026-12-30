@@ -49,7 +49,7 @@ export function workspaceStart(s: State, hash: string, lastId?: string): Route {
 }
 export const pinProject = (p: Project): Project => ({ ...p, pinned: !p.pinned })
 export const visibleProjects = (s: State) =>
-  [...s.projects].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
+  s.projects.filter(p=>p.id !== '__desk__').sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
 export type InboxRow =
   | { kind: 'decision' | 'result' | 'paused'; p: Project }
   | ({ kind: 'signal' } & EventRef)

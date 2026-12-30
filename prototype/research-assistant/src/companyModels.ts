@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import {
   before,
   after,
@@ -312,6 +313,7 @@ export function importAShares(old: State): State {
 }
 
 export function snapshotFor(p?: Project) {
+  if (live) return
   return p ? models[p.snapshotId ?? p.id] : undefined
 }
 

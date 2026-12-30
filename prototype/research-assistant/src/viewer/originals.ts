@@ -1,8 +1,10 @@
 import { maxSize, readFile } from '../readFiles.ts'
+import { live, projectId } from '../deskApi.ts'
+import { fileDigest as digest, projectOriginal, uploadOriginal } from '../deskStore.ts'
 import type { Evidence, Original, State } from '../types.ts'
 
 export const acceptable =
-  '.pdf,.docx,.xlsx,.csv,.tsv,.md,.txt,.png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.m4a,.mp4,.webm,.srt,.vtt'
+  '.pdf,.docx,.xlsx,.csv,.tsv,.md,.txt,.png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.m4a,.ogg,.flac,.mp4,.webm,.srt,.vtt'
 export const extension = (name: string) => name.split('.').pop()!.toLowerCase()
 export const sizeLabel = (n: number) =>
   n < 1024 ? n + ' B' : n < 1048576 ? Math.ceil(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
@@ -29,6 +31,7 @@ export function personalPreview() {
   )
 }
 export function workspaceKey(key: string) {
+  if (live) return 'desk.' + encodeURIComponent(projectId) + '.' + key
   return personalPreview() ? 'personal.' + key : key
 }
 export function catalogId(ref: string) {
@@ -36,6 +39,7 @@ export function catalogId(ref: string) {
 }
 const headers = { 'X-Workbench-Original': '1' }
 export async function loadCatalog() {
+  if (live) return
   try {
     const response = await fetch('/__originals/index.json', { headers })
     const files: CatalogFile[] = await response.json()
@@ -68,25 +72,27 @@ export async function loadCatalog() {
 
 export function withCatalog(state: State, documents: Evidence[] = projectFiles) {
   if (!documents.length) return state
-  const known = new Map(
-    [...state.projects.flatMap((p) => p.docs), ...(state.loose ?? [])].map((d) => [d.ref, d]),
-  )
+  const present = [...state.projects.flatMap((p) => p.docs), ...(state.loose ?? [])]
+  const known = new Map(present.map((d) => [d.ref, d]))
+  const originals = new Map(present.flatMap((d) => d.original ? [[d.original.id, d] as const] : []))
   const extra: Evidence[] = []
   let fileGroups = state.fileGroups
   for (const doc of documents) {
     const ref = doc.ref
     if (!ref || (state.personal && documents === projectFiles && !personalFiles.has(ref))) continue
-    const existing = known.get(ref)
+    const existing = known.get(ref) ?? (doc.original && originals.get(doc.original.id))
     if (!existing) {
       known.set(ref, doc)
+      if (doc.original) originals.set(doc.original.id, doc)
       extra.push(doc)
     } else if (documents !== projectFiles) {
       // A deliberate import for a second issuer adds a filing, without
       // re-attributing the original or reverting a previous manual move.
-      const current = fileGroups?.[ref]?.companies ?? existing.entities ?? []
+      const key = existing.ref ?? ref
+      const current = fileGroups?.[key]?.companies ?? existing.entities ?? []
       const companies = [...new Set([...current, ...(doc.entities ?? [])])]
       if (companies.length > current.length)
-        fileGroups = { ...fileGroups, [ref]: { companies, at: Date.now() } }
+        fileGroups = { ...fileGroups, [key]: { companies, at: Date.now() } }
     }
   }
   if (!extra.length && fileGroups === state.fileGroups) return state
@@ -95,11 +101,6 @@ export function withCatalog(state: State, documents: Evidence[] = projectFiles) 
 export function originalsFor(d: Evidence): Original[] {
   if (d.original) return [d.original]
   return local.get(d.ref ?? '') ?? []
-}
-
-async function digest(file: File) {
-  const raw = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
-  return Array.from(new Uint8Array(raw), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 export async function storeSource(file: File, signal: AbortSignal): Promise<Original> {
@@ -255,8 +256,12 @@ function transact<T>(
     }
   })
 }
-export function saveOriginals(files: Map<string, File>, signal?: AbortSignal) {
-  if (!files.size) return Promise.resolve()
+export async function saveOriginals(files: Map<string, File>, signal?: AbortSignal) {
+  if (!files.size) return
+  if (live) {
+    for (const [id, file] of files) await uploadOriginal(id, file, signal)
+    return
+  }
   return transact(
     'readwrite',
     (store) => {
@@ -286,7 +291,9 @@ export async function readOriginal(
   file?: Original,
   signal?: AbortSignal,
 ): Promise<File | undefined> {
-  const key = file?.id ?? legacyKey(doc)
+  const key = file?.id ?? doc.original?.id ?? legacyKey(doc)
+  if (live)
+    return projectOriginal(file ?? doc.original ?? { id: key, name: doc.filename ?? doc.name, size: 0 }, signal)
   const localFile =
     local.get(doc.ref ?? '')?.some((f) => f.id === key) ||
     (key === demoOriginal()?.id && (doc.ref === 'workbook-' + key || doc.ref === 'file-' + key))

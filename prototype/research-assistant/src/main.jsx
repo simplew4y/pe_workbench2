@@ -1,3 +1,5 @@
+import { live } from './deskApi.ts'
+import { bootstrapDesk } from './deskSession'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App.tsx'
@@ -24,5 +26,12 @@ function mount() {
     </React.StrictMode>,
   )
 }
-if (import.meta.env.DEV) loadCatalog().then(mount)
+if (live) {
+  document.getElementById('root').textContent = '正在打开本机工作区…'
+  bootstrapDesk()
+    .then(mount)
+    .catch((e) => {
+      document.getElementById('root').textContent = '无法打开本机工作区，请检查服务并刷新。' + e.message
+    })
+} else if (import.meta.env.DEV) loadCatalog().then(mount)
 else mount()

@@ -3,6 +3,9 @@ import { IconDownload, IconMaximize, IconMinimize, IconPaperclip } from '@tabler
 import { sourceLabel } from '../companyModels'
 import type { Evidence, Original } from '../types'
 import { useDesk } from '../useDesk'
+import { live } from '../deskApi'
+import { isRecording } from '../deskStore'
+import { Recording } from './Recording'
 import { extension, originalLabel, originalsFor, readOriginal, restoreOriginal } from './originals'
 
 const PdfFile = lazy(() => import('./PdfFile'))
@@ -254,12 +257,14 @@ function Preview({
     return <GridFile doc={doc} file={file} ext={ext} at={typeof at === 'string' ? at : undefined} />
   if (['txt', 'md', 'srt', 'vtt'].includes(ext))
     return text === undefined ? <Loading /> : <pre className="viewer-text">{text}</pre>
+  if (live && doc.original && isRecording(name))
+    return <Recording key={doc.original.id} file={doc.original} url={url} source={doc.ref} />
   const props = { src: url, onError: () => fail(true) }
   return (
     <div className="viewer-media">
       {['mp4', 'webm'].includes(ext) ? (
         <video controls {...props} />
-      ) : ['mp3', 'wav', 'm4a'].includes(ext) ? (
+      ) : isRecording(name) ? (
         <audio controls {...props} />
       ) : (
         <img alt={name} {...props} />

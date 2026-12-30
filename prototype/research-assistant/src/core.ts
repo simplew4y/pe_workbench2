@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import type {
   Project,
   Settings,
@@ -126,7 +127,7 @@ export function includeFragment(
   if (!d.sources.includes(i)) patch.sources = [...d.sources, i].sort((a, b) => a - b)
   if (point && !d.citations?.some((c) => c.source === i && c.quarter === point.quarter))
     patch.citations = [...(d.citations ?? []), { source: i, ...point }].sort(
-      (a, b) => a.source - b.source || a.quarter - b.quarter,
+      (a, b) => a.source - b.source || (a.quarter ?? 0) - (b.quarter ?? 0),
     )
   return Object.keys(patch).length ? revise(p, patch) : p
 }
@@ -178,13 +179,17 @@ export function memoSections(d: Draft) {
   else list.push(questions)
   return list.filter((s) => s.text.trim())
 }
+export function memoFooter(p: Project) {
+  const version = live ? (currentRelease(p) ? '定稿 V' + p.releases.length : '草稿') : '原型演示'
+  return version + ' · 使用前请核对资料和假设'
+}
 export function memoText(p: Project) {
   return [
     p.name + ' · ' + p.draft.kind,
     p.draft.title,
     ...memoSections(p.draft).map((s) => s.title + '\n' + s.text),
     ...(p.draft.sources.length ? ['资料来源\n' + refs(p).join('\n')] : []),
-    '原型演示 · 请核对原文及假设后使用',
+    memoFooter(p),
   ].join('\n\n')
 }
 export function record(
@@ -279,6 +284,20 @@ export function startJob(p: Project, title: string, at = Date.now(), context: Jo
     unread: false,
     job: {
       title,
+      ...(live && {
+        run: {
+          key: uid(),
+          phase: 'queue' as const,
+          refs: (
+            context.sources ??
+            (context.releaseIndex != null
+              ? p.releases[context.releaseIndex].draft.sources
+              : p.docs.map((_, i) => i))
+          )
+            .map((i) => p.docs[i].ref!)
+            .filter(Boolean),
+        },
+      }),
       binding: jobBinding(p, context),
       decided: p.job?.decided,
       status: 'running',
@@ -290,7 +309,7 @@ export function startJob(p: Project, title: string, at = Date.now(), context: Jo
 }
 export function pauseJob(p: Project, at = Date.now()): Project {
   if (!p.job || p.job.status !== 'running') return p
-  if (elapsed(p, at) >= durationMs) return progressJob(p, at)
+  if (!live && elapsed(p, at) >= durationMs) return progressJob(p, at)
   return { ...p, job: { ...p.job, status: 'paused', elapsed: elapsed(p, at), log: [...p.job.log, '已暂停'] } }
 }
 export function resumeJob(p: Project, at = Date.now(), decision?: string): Project {
@@ -304,6 +323,16 @@ export function resumeJob(p: Project, at = Date.now(), decision?: string): Proje
       status: 'running',
       since: at,
       decided,
+      ...(p.job.run && {
+        run: {
+          ...p.job.run,
+          key: uid(),
+          phase: 'queue',
+          session: undefined,
+          turn: undefined,
+          note: undefined,
+        },
+      }),
       log: [...p.job.log, decision ? '你选择了' + decision : '继续研究'],
     },
   }
@@ -364,7 +393,7 @@ function mainFindings(p: Project) {
   return p.interpretation + '\n' + p.gap
 }
 export function progressJob(p: Project, at = Date.now()): Project {
-  if (!p.job || p.job.status !== 'running' || elapsed(p, at) < durationMs) return p
+  if (live || !p.job || p.job.status !== 'running' || elapsed(p, at) < durationMs) return p
   // Material added later belongs to a new run. Old saved jobs without a
   // binding get a read-only result from their available records on migration.
   const binding = p.job.binding ?? jobBinding(p)

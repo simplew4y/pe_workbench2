@@ -1,4 +1,5 @@
 import type { Dialogue, Finding, Project, State, Turn } from './types.ts'
+import { live } from './deskApi.ts'
 
 type Message = { id: string; at: number } & (
   | { dialogue: Dialogue }
@@ -59,6 +60,9 @@ export function say(
   }
   return {
     ...state,
-    dialogue: [...(state.personal ? (state.dialogue ?? []) : (state.dialogue ?? []).slice(-79)), message],
+    dialogue: [
+      ...(live || state.personal ? (state.dialogue ?? []) : (state.dialogue ?? []).slice(-79)),
+      message,
+    ],
   }
 }

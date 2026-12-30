@@ -1,3 +1,4 @@
+import {live} from './deskApi'
 import { bookFor } from './personal'
 import { useId, useState } from 'react'
 import { IconArrowUpRight, IconChevronRight, IconBell } from '@tabler/icons-react'
@@ -25,33 +26,34 @@ const price = closePrice.toFixed(2)
 function PriceHistory({ quote }: { quote: ClosingQuote }) {
   const { focus } = useDesk()
   const fill = useId()
-  const [days, setDays] = useState(20)
+  const [range, setDays] = useState(20)
+  const days=Math.min(quote.history.length,range)
   const [cursor, setCursor] = useState<number>()
   const data = quote.history.slice(-days)
   function chooseDay(i: number) {
     const [date, price] = data[i]
     const previous = quote.history[quote.history.length - days + i - 1]
-    const change = previous ? '，较上一交易日 ' + signed(price - previous[1]) + ' ' + quote.currency : ''
+    const change = previous ? (live?'，较上条记录 ':'，较上一交易日 ') + signed(price - previous[1]) + ' ' + quote.currency : ''
     focus.setReading({
       location: date + ' 收盘价',
-      text: price.toFixed(2) + ' ' + quote.currency + change + '。' + quote.source + ' · 不复权快照。',
+      text: price.toFixed(2) + ' ' + quote.currency + change + '。' + (quote.sources?.[quote.history.length-days+i]??quote.source) + (live?'。':' · 不复权快照。'),
     })
   }
   const prices = data.map((d) => d[1])
   const low = Math.floor(Math.min(...prices))
   const high = Math.max(low + 1, Math.ceil(Math.max(...prices)))
-  const x = (i: number) => (100 * i) / (days - 1)
+  const x = (i: number) => (100 * i) / Math.max(days - 1,1)
   const y = (v: number) => (100 * (high - v)) / (high - low)
   const line = prices.map((value, i) => (i ? 'L' : 'M') + x(i) + ' ' + y(value)).join(' ')
-  const index = cursor ?? days - 1
+  const index = Math.min(cursor ?? days - 1,days-1)
   const [date, value] = data[index]
   const readout = date.slice(5) + ' · ' + value.toFixed(2) + ' ' + quote.currency
   return (
     <div className="price-history">
       <div className="price-tools">
-        <span>{cursor == null ? '收盘走势 · 不复权' : readout}</span>
+        <span>{cursor == null ? (live?'收盘走势':'收盘走势 · 不复权') : readout}</span>
         <div aria-label="行情区间" role="group">
-          {[5, 20, 60]
+          {[...new Set([5, 20, 60, Math.min(20,quote.history.length)])].sort((a,b)=>a-b)
             .filter((n) => n <= quote.history.length)
             .map((n) => (
               <button
@@ -126,20 +128,20 @@ function PriceHistory({ quote }: { quote: ClosingQuote }) {
 }
 
 export function MarketOverview({ c }: { c: Company }) {
-  const { openCompany, seeSource, open, show, go } = useDesk()
+  const { openCompany, seeSource, open, show, go, market } = useDesk()
   const model = latestWorkbook(c.primary)?.imported
   const { code, quote } = c
   if (!quote) return null
-  const watches = c.owner.watches
+  const watches = live ? market.data.rules.filter(r=>r.name===c.name) : c.owner.watches
   const facts = (
     <>
       <b>{quote.price.toFixed(2)}</b>
       <span className={quote.delta < 0 ? 'price-down' : quote.delta > 0 ? 'price-up' : ''}>
-        {signed(quote.delta)}　{quote.dayMove}
+        {quote.history.length>1?signed(quote.delta)+'　'+quote.dayMove:'无前值'}
       </span>
       <small>
         {quote.date} 收盘快照 · {quote.currency}/股
-        {model ? ' · ' + quote.source : <IconArrowUpRight size={13} />}
+        {model || live ? ' · ' + quote.source : <IconArrowUpRight size={13} />}
       </small>
     </>
   )
@@ -153,7 +155,7 @@ export function MarketOverview({ c }: { c: Company }) {
             <small>{code}</small>
             <IconChevronRight size={15} />
           </button>
-          {model || c.owner.personal ? (
+          {live || model || c.owner.personal ? (
             <div className="stock-price">{facts}</div>
           ) : (
             <button
@@ -165,7 +167,7 @@ export function MarketOverview({ c }: { c: Company }) {
             </button>
           )}
           <button className="stock-model" onClick={() => openCompany(c.name, 'valuation')}>
-            {bookFor(c.owner) ? (
+            {live ? <span>{model?.target!=null?'封面目标价':'估值模型'} <b>{model?.target!=null?priceLabel(model):'查看原表'}</b></span> : bookFor(c.owner) ? (
               <span>
                 每股估值 <b>{c.owner.id === 'tx' ? '484.23 港元' : '51.22 元'}</b>
               </span>
@@ -180,7 +182,7 @@ export function MarketOverview({ c }: { c: Company }) {
             )}
             <IconChevronRight size={14} />
             <small>
-              {bookFor(c.owner)
+              {live ? (model?.target!=null&&model.currency===quote.currency ? '较收盘价 '+premium(String(model.target),quote.price) : model?.method??'按模型原件核对') : bookFor(c.owner)
                 ? '12 月 28 日 · 三表复核版'
                 : model
                   ? model.method
@@ -188,7 +190,7 @@ export function MarketOverview({ c }: { c: Company }) {
             </small>
           </button>
         </div>
-        <PriceHistory quote={quote} />
+        {quote.history.length>1?<PriceHistory quote={quote} />:<div className="small">尚缺其他交易日，无法计算区间走势。</div>}
       </div>
       <footer>
         <button onClick={() => openCompany(c.name, 'thesis')}>
@@ -197,7 +199,7 @@ export function MarketOverview({ c }: { c: Company }) {
         </button>
         <button
           onClick={() =>
-            c.owner.personal
+            live ? (watches.length?go('today','rules'):show('watch',{owner:c.owner.id})):c.owner.personal
               ? go('today', 'rules')
               : watches.length
                 ? open(c.owner, 'follow')
@@ -220,6 +222,7 @@ export function MarketOverview({ c }: { c: Company }) {
 
 export function QuoteSummary({ compare = false }: { compare?: boolean }) {
   const { seeSource } = useDesk()
+  if(live)return null
   return (
     <button className="quote-summary" onClick={() => seeSource(marketDoc)}>
       <span>{quoteDate} 收盘快照</span>

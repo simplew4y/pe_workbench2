@@ -1,4 +1,5 @@
 import { asksPrice } from './market.ts'
+import { securityCode } from './securityCode.ts'
 import type { Evidence, Lens } from './types.ts'
 
 export const lenses: Record<Lens, { label: string; pattern: RegExp; gap: string; need: string }> = {
@@ -117,6 +118,19 @@ const suffix =
   /(?:股份有限公司|有限责任公司|有限公司|新能源(?:汽车)?|科技集团|科技|精密|软件|设备|医药|电气|电力|证券|生物|光电|制药|控股|集团|保险|重工|食品|医疗|器械|电子|能源|汽车|股份|银行|实业|智能|制造|信息技术|半导体|通信|机械|光学|化工|光伏|建材|传媒|物流|家居|网络|新材料|公司)/
 function cleanName(raw: string) {
   let v = strip(raw).replace(corpEnd, '')
+  // Year/report headings also follow evidence instructions. Only accept
+  // plausible issuer names from this heuristic. Exact known names bypass it.
+  if (
+    /的$|(?:附件|上传|所附|随附|提供|这份|上述|下列|披露|报告期|同口径|原文|可比期间)/.test(v) ||
+    /^(?:仅|只|按|依据|基于|参照|参考|结合|使用|利用|沿用|按照|同一|同样|同类|对照|截至|假定|比较期|连续|20\d{2}年)/.test(v)
+  )
+    return ''
+  if (
+    /^(?:改写|扩写|重写|润色|缩写|重新措辞|查一下|请查|查询|检索|搜一下|阅读|选取|撰写|提炼|梳理|复述|说明|找出|解读|逐条|归纳|评估|验证|质疑)/.test(
+      v,
+    )
+  )
+    return ''
   // A worksheet, a cell or a valuation term can precede “的” or “估值” in follow-ups.
   if (
     /^(?:读|解释|概括|总结|查看|核对|分析|检查|看看)?(?:本页|这里|这[段份个版句张家条页一天]|选中|所选|上一版|上一个|光标|工作稿|这家|哪个|当前|刚才)/.test(
@@ -182,6 +196,8 @@ export function creationTarget(text: string) {
 }
 export function identify(text: string, known: string[] = [], mode: 'question' | 'document' = 'question') {
   const creation = mode === 'question' ? creationTarget(text) : undefined
+  if (creation && (securityCode(creation) || /^\d{6}$/.test(creation)))
+    return [securityCode(creation) || creation]
   if (creation !== undefined) text = creation ? '关注' + creation : ''
   const target =
     mode === 'question'

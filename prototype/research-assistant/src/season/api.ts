@@ -24,7 +24,17 @@ export type Result = {
   balance?: number
   outputs: { label: string; ref: string; value: number; unit?: string }[]
 }
+export type BookLedger = {
+  id: string
+  scope: string
+  readonly raw: string
+  readonly version: number
+  readonly hash: string
+  url: (version: number) => string
+  save: (event: object, expectedTarget?: number) => Promise<void>
+}
 export type Case = {
+  ledger?: BookLedger
   id: string
   name: string
   period: string
@@ -58,6 +68,7 @@ export type ReviewProps = {
   onDone: () => void
 }
 export type BookProps = {
+  issuer?: { name: string; allowed: Set<string>; excluded: Set<string> }
   stale?: boolean
   onFile?: (file: File) => void
   onDirty?: () => void

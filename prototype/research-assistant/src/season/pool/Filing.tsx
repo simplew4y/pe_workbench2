@@ -3,14 +3,11 @@ import { entries, gap } from './actuals'
 import { useState } from 'react'
 import { IconAlertTriangle } from '@tabler/icons-react'
 import type { Notice } from '../api'
-import { classify, format, type Report } from './report'
+import { classify, format, eligible, type Report } from './report'
 import { summarize, filingEvidence } from './extract'
 import { removePacket, snapshot } from './monitor'
 
 type Props = { row: Report; onWorkbook: (file: File, notice: Notice) => void }
-function eligible(row: Report) {
-  return row.triggered && !!row.notice.facts.length && !row.conflicts.length && !row.error
-}
 function headline(row: Report) {
   if (row.error) return '试算失败'
   if (row.conflicts.length) return '数据冲突'

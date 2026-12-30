@@ -1,5 +1,5 @@
 import { officeText } from './officeText.ts'
-import { memoSections, refs } from './core.ts'
+import { memoFooter, memoSections, refs } from './core.ts'
 import type { Project } from './types.ts'
 export async function docFile(p: Project) {
   const { Document, Paragraph, TextRun, Packer } = await import('docx')
@@ -25,12 +25,43 @@ export async function docFile(p: Project) {
           ...(p.draft.sources.length
             ? [body('资料来源', 24, true), ...refs(p).map((s) => body(s, 19, false, '605D59'))]
             : []),
-          body('原型演示 · 使用前请核对资料和假设', 18, false, '77736D'),
+          body(memoFooter(p), 18, false, '77736D'),
         ],
       },
     ],
   })
   return Packer.toBlob(doc)
+}
+// Let PowerPoint wrap lines. Only add hard breaks between paragraphs.
+function slidePages(text: string) {
+  const pages: string[] = []
+  let used = 0
+  for (const paragraph of officeText(text).split('\n')) {
+    const chars = Array.from(paragraph)
+    for (let start = 0; start < chars.length; ) {
+      let end = Math.min(start + 150, chars.length)
+      if (end < chars.length) {
+        let boundary = end
+        while (boundary > start && !/[。！？；，、\s]/u.test(chars[boundary - 1])) boundary--
+        if (boundary === start && /[\d.,%]/.test(chars[end])) {
+          boundary = end
+          while (boundary > start && /[\d.,]/.test(chars[boundary - 1])) boundary--
+        }
+        if (boundary > start) end = boundary
+      }
+      const chunk = chars.slice(start, end).join('')
+      const lines = Math.ceil((end - start) / 30)
+      if (!used || used + lines > 5) {
+        pages.push(chunk)
+        used = lines
+      } else {
+        pages[pages.length - 1] += '\n' + chunk
+        used += lines
+      }
+      start = end
+    }
+  }
+  return pages
 }
 export async function slidesFile(p: Project) {
   const { default: Pptx } = await import('pptxgenjs')
@@ -40,15 +71,9 @@ export async function slidesFile(p: Project) {
   ppt.title = officeText(p.draft.title)
   const sections = memoSections(p.draft)
   if (p.draft.sources.length) sections.push({ title: '资料来源', text: refs(p).join('\n') })
-  const pages = sections.flatMap(({ title, text }) => {
-    const lines = officeText(text)
-      .split('\n')
-      .flatMap((line) => line.match(/.{1,28}/gu) || [''])
-    const out = []
-    for (let i = 0; i < lines.length; i += 5)
-      out.push({ title: title + (i > 0 ? '（续）' : ''), text: lines.slice(i, i + 5).join('\n') })
-    return out
-  })
+  const pages = sections.flatMap(({ title, text }) =>
+    slidePages(text).map((part, i) => ({ title: title + (i > 0 ? '（续）' : ''), text: part })),
+  )
   for (const [i, page] of [{ title: officeText(p.draft.title), text: '' }, ...pages].entries()) {
     const slide = ppt.addSlide()
     slide.background = { color: '111110' }
@@ -89,7 +114,7 @@ export async function slidesFile(p: Project) {
         valign: 'top',
         fit: 'shrink',
       })
-    slide.addText('原型演示 · 使用前请核对资料和假设', {
+    slide.addText(memoFooter(p), {
       x: 0.85,
       y: 6.72,
       w: 9.8,

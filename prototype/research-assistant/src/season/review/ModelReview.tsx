@@ -208,6 +208,14 @@ function ReviewPanel({ model, initialVersion, onSource, onInspect, onInputs, onD
             {model.demo ? '演示 · ' : ''}
             {model.title} · 当前 {currentVersion}
           </small>
+          {model.ledger && (
+            <p className="mr-line">
+              <small title={model.ledger.hash}>项目副本 · {model.ledger.hash.slice(0, 12)}</small>
+              <a className="mr-link" href={model.ledger.url(selected + 1)} download>
+                下载 {visibleVersion}
+              </a>
+            </p>
+          )}
         </div>
         <button className="outline" onClick={onDone}>
           <IconArrowLeft size={15} />
@@ -357,6 +365,14 @@ function ReviewPanel({ model, initialVersion, onSource, onInspect, onInputs, onD
                       ? '采纳 ' + e.accepted.length + ' 项'
                       : '拒绝本批'}
                 </p>
+                {e.receipt && (
+                  <small title={e.receipt.sha256}>
+                    {e.receipt.target !== null
+                      ? '已重算并重开核对 · ' + e.goal + ' = ' + e.receipt.target + ' · '
+                      : ''}
+                    {e.receipt.baseSha256.slice(0, 12)} → {e.receipt.sha256.slice(0, 12)}
+                  </small>
+                )}
                 {'changes' in e &&
                   e.changes.map((c, j) => (
                     <details key={j}>
@@ -374,7 +390,10 @@ function ReviewPanel({ model, initialVersion, onSource, onInspect, onInputs, onD
       )}
       {pending && (
         <div className="mr-actions">
-          <small>仅保存勾选项，其余建议不采纳。原文件不变。</small>
+          <small>
+            {model.ledger && '预测假设 · 项目服务将重算并核对副本。'}
+            仅保存勾选项，其余建议不采纳。原文件不变。
+          </small>
           <button className="outline" disabled={blocked || stale} onClick={() => submit({ reject: true })}>
             拒绝本批
           </button>

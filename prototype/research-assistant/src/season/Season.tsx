@@ -1,3 +1,4 @@
+import { live } from '../deskApi'
 import { workspaceKey } from '../viewer/originals'
 import { filingEvidence } from './pool/extract'
 import { useLayoutEffect, useSyncExternalStore, useRef, useState } from 'react'
@@ -40,16 +41,34 @@ export default function AnalysisTools() {
     go,
     toggleNav,
     recentFirms,
+    firms,
     seeSource,
     archiveSources,
     setToolLabel,
     toolAction,
     workbookFile,
+    updateIssuer,
     setWorkbookFile,
     reply,
     modelLink,
     setModelLink,
   } = useDesk()
+  // A manual change of filing group must not re-assign model ownership.
+  const issuer = updateIssuer
+    ? { name: updateIssuer, allowed: new Set<string>(), excluded: new Set<string>() }
+    : undefined
+  if (issuer)
+    for (const firm of firms) {
+      for (const doc of [...firm.docs, ...firm.materials]) {
+        if (!doc.original?.name.toLowerCase().endsWith('.xlsx')) continue
+        const explicit = doc.entities?.filter(Boolean) ?? []
+        const own = explicit.length
+          ? explicit.length === 1 && explicit[0] === issuer.name
+          : firm.name === issuer.name
+        if (own) issuer.allowed.add(doc.original.id)
+        else issuer.excluded.add(doc.original.id)
+      }
+    }
   const active = !!section
   const bookReview = section === 'book-review'
   const tab = bookReview ? 'review' : section
@@ -65,6 +84,10 @@ export default function AnalysisTools() {
   const previousRows = useRef(localRows)
   useLayoutEffect(() => {
     if (previousRows.current === localRows) return
+    if (snapshot().restoredRows === localRows) {
+      previousRows.current = localRows
+      return
+    }
     const before = new Set(
       previousRows.current.flatMap((row) => row.packets.map((p) => row.name + '|' + p.sample.original?.id)),
     )
@@ -344,7 +367,7 @@ export default function AnalysisTools() {
           </p>
         )}
         <div hidden={tab !== 'excel'}>
-          {!workbookFile && (
+          {!live && !workbookFile && !updateIssuer && (
             <div className="example-book">
               <span>
                 本机示例 · {notice.name} · {version}
@@ -358,10 +381,15 @@ export default function AnalysisTools() {
             </div>
           )}
           <Intake
+            key={updateIssuer}
+            issuer={updateIssuer}
+            file={!book?.ledger || attached?.demo ? undefined : workbookFile}
+            boundId={attached?.id}
             companies={recentFirms.map(({ name, code }) => ({ name, code: code ?? '' }))}
             onWorkbook={openBook}
           />
           <Workbook
+            issuer={issuer}
             file={workbookFile}
             onFile={openBook}
             notice={attached}

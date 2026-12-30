@@ -1,3 +1,6 @@
+import { live } from './deskApi.ts'
+import { describeHit } from './deskSearch'
+import { projectMaterials } from './deskStore'
 import { materialLabel } from './viewer/OriginalView'
 import { useState, type DragEvent } from 'react'
 import {
@@ -28,7 +31,7 @@ export default function Library() {
     state,
     firms,
     seeSource,
-    pickFiles,
+    pickFiles, archiveSources, notify,
     selectRefs,
     show,
     fileUnder,
@@ -36,11 +39,11 @@ export default function Library() {
     choose,
     filters,
   } = useDesk()
-  const { filter, select, query, setQuery, collapsed, fold } = filters
+  const { filter, select, query, setQuery, collapsed, fold, search } = filters
   const [drag, setDrag] = useState<Move>()
   const [over, hover] = useState<string>()
   const [last, setLast] = useState<LastMove>()
-  const groups = fileGroups(state, filter, query)
+  const groups = fileGroups(state, filter, query, search.hits)
   const filtering = filter !== '全部' || !!query.trim()
   const count = new Set(groups.flatMap((g) => g.docs.map((d) => d.ref))).size
   const visible = groups.filter((g) => !filtering || g.docs.length)
@@ -69,6 +72,7 @@ export default function Library() {
   }
   function row(doc: Evidence, from: string) {
     const ref = doc.ref!
+    const hit = search.hits?.get(ref)
     const included = selected.includes(ref)
     const shared = filedUnder(state, doc).filter((n) => n !== from)
     const origin = originalIssuer(doc, from)
@@ -91,14 +95,14 @@ export default function Library() {
           checked={included}
           onChange={() => choose(included ? selected.filter((x) => x !== ref) : [...selected, ref])}
         />
-        <button className="list-row" onClick={() => seeSource(doc)} title={doc.name}>
+        <button className="list-row" onClick={() => seeSource(doc, undefined, hit?.at)} title={doc.name}>
           <DocIcon doc={doc} />
           <div>
             <h3>{doc.name}</h3>
             <p>
               {origin && '原始标的 ' + origin + ' · '}
               {shared.length > 0 && '同时归入 ' + shared.join('、') + ' · '}
-              {doc.location}
+              {describeHit(hit, doc.location)}
             </p>
           </div>
           <span className="detail">{materialLabel(doc)}</span>
@@ -127,6 +131,15 @@ export default function Library() {
       <div className="headline">
         <h1>资料库</h1>
         <div className="action-group">
+          {live && <button className="plain" onClick={async () => {
+            try {
+              const files = await projectMaterials()
+              const known = new Set([...state.projects.flatMap(p => p.docs), ...state.loose ?? []].map(d => d.original?.id))
+              const additions = files.filter(d => !known.has(d.original?.id))
+              archiveSources(additions)
+              notify(additions.length ? '从本项目载入 ' + additions.length + ' 份材料' : '本项目没有新的材料')
+            } catch(e) {notify((e as Error).message)}
+          }}>同步项目资料</button>}
           <button className="plain" onClick={() => show('attach')}>
             粘贴原文
           </button>
@@ -168,6 +181,9 @@ export default function Library() {
         <span>共 {count} 份资料</span>
         <span>拖动资料或点击「移动」更改分组</span>
       </div>
+      {search.status && (
+        <p role="status" className="small" title={search.failed.join('、')}>{search.status}</p>
+      )}
       {visible.map(({ name, docs }) => {
         const closed = collapsed.includes(name)
         const code = firms.find((c) => c.name === name)?.code
@@ -207,7 +223,7 @@ export default function Library() {
           </div>
         )
       })}
-      {!count && filtering && (
+      {!count && filtering && !search.pending && (
         <p className="empty-text">
           {query
             ? '没有找到匹配的资料。'

@@ -1,3 +1,6 @@
+import { live } from './deskApi'
+import { DeskSettings, DeskProjects } from './DeskDelivery'
+import { DesktopNotifications } from './deskNotifications'
 import { useState } from 'react'
 import { IconArrowRight, IconBrain, IconChevronRight, IconCheck, IconNotes } from '@tabler/icons-react'
 import { useDesk } from './useDesk'
@@ -18,7 +21,10 @@ export function Memory() {
           <h1>偏好与记忆</h1>
         </div>
       </div>
-      <p className="lede">助理会沿用你关心的指标和写作习惯。偏好和研究记录仅保存在当前浏览器。</p>
+      <p className="lede">
+        助理会沿用你关心的指标和写作习惯。
+        {live ? '偏好和研究记录保存在本机项目中。' : '偏好和研究记录仅保存在当前浏览器。'}
+      </p>
       <div className="memory-layout">
         <form
           className="memory-form"
@@ -28,6 +34,7 @@ export function Memory() {
             notify('偏好已保存，后续研究会沿用')
           }}
         >
+          {live && <DeskSettings settings={v} patch={(patch) => set({ ...v, ...patch })} />}
           <label>
             如何称呼你
             <input
@@ -57,15 +64,27 @@ export function Memory() {
           </label>
           <label>
             默认交付形式
-            <select value={v.format} onChange={(e) => set({ ...v, format: e.target.value as typeof v.format })}>
+            <select
+              value={v.format}
+              onChange={(e) => set({ ...v, format: e.target.value as typeof v.format })}
+            >
               <option>晨会稿</option>
               <option>研究报告</option>
             </select>
           </label>
           <label className="check-label">
-            <input type="checkbox" checked={v.quiet} onChange={(e) => set({ ...v, quiet: e.target.checked })} />
+            <input
+              type="checkbox"
+              checked={v.quiet}
+              onChange={(e) => set({ ...v, quiet: e.target.checked })}
+            />
             仅在达到跟踪条件时提醒
           </label>
+          {live && (
+            <p className="desk-quiet">
+              适用于本项目的行情规则。取消勾选并保存后，未达到条件时每个周期也会收到一次行情更新。后续达到条件仍会单独提醒。
+            </p>
+          )}
           <div className="form-actions">
             <button type="button" className="plain" onClick={() => set(defaults)}>
               恢复默认设置
@@ -77,6 +96,8 @@ export function Memory() {
           </div>
         </form>
         <section>
+          {live && <DesktopNotifications />}
+          {live && <DeskProjects />}
           <h2>之前的判断</h2>
           <input
             className="memory-search"
@@ -86,6 +107,7 @@ export function Memory() {
             aria-label="查找判断或个人备注"
           />
           {state.projects
+            .filter((p) => p.id !== '__desk__')
             .filter((p) =>
               [p.name, p.previous, ...p.notes, ...p.releases.map((r) => r.draft.body)].some((s) =>
                 s.includes(q.trim()),

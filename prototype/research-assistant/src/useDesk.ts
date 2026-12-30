@@ -1,3 +1,13 @@
+import { usePlans } from './DeskPlans'
+import { desktopAlert } from './deskNotifications'
+import { isNegative, isQuestion } from './intent'
+import { live, projectId } from './deskApi'
+import { asksRewrite, applyRewrite, rewriteRequest } from './deskRewrite'
+import { acceptEdit } from './draftEdit'
+import { initialDesk, useDeskResearch, modelForDesk } from './deskSession'
+import { saveDesk } from './deskStore'
+import { readOriginal } from './viewer/originals'
+import { useDeskMarket, withDeskMarket } from './deskMarket'
 import { queueReply } from './personalReply'
 import { usePersonal } from './usePersonal'
 import {
@@ -72,7 +82,7 @@ import {
   subjectsOf,
   latest,
 } from './organize.ts'
-import { detectTopic, identify, wantsStorage } from './intent.ts'
+import { creationTarget, detectTopic, identify, wantsStorage } from './intent.ts'
 import { matchProject } from './routing.ts'
 import {
   adopt,
@@ -91,7 +101,8 @@ import {
 const LEGACY_KEY = 'workbench.research-assistant.v4'
 const PREVIOUS_KEY = 'workbench.research-assistant.v5'
 export const STORE_KEY = 'workbench.research-assistant.v6.ashare'
-const storeKey = () => (personalPreview() ? 'workbench.personal.local.v1' : STORE_KEY)
+const storeKey = () =>
+  live ? 'pe.desk.' + projectId : personalPreview() ? 'workbench.personal.local.v1' : STORE_KEY
 type Modal =
   | 'search'
   | 'connections'
@@ -146,6 +157,7 @@ export function legacyWork() {
 }
 
 function read() {
+  if (live) return initialDesk()
   try {
     const current = JSON.parse(localStorage.getItem(storeKey()) || 'null') as State | null
     if (personalPreview()) {
@@ -251,7 +263,14 @@ export const jobLabels = {
 export function useController() {
   const [state, setState] = useState<State>(() => withCatalog(read()))
   const [dark, setDark] = useState(savedTheme)
-  const { firms, recentFirms, listedFirms, removedFirms } = useMemo(() => companyLists(state), [state])
+  const market = useDeskMarket()
+  const plans = usePlans(market.refresh)
+  const { firms, recentFirms, listedFirms, removedFirms } = useMemo(
+    () => withDeskMarket(companyLists(state), state.companySort, market.data),
+    [state, market.data],
+  )
+  const [stored, setStored] = useState(state)
+  const { stopRun, retryRun } = useDeskResearch(state, setState, stored)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#101010' : '#ffffff')
@@ -361,6 +380,12 @@ export function useController() {
   const [toolLabel, setToolLabel] = useState('')
   const toolAction = useRef<((text: string) => boolean) | null>(null)
   const [workbookFile, setWorkbookFile] = useState<File>()
+  const [updateIssuer, setUpdateIssuer] = useState<string>()
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    if (!tool) setUpdateIssuer(undefined)
+  }, [tool])
+  const bookOrder = useRef(0)
   const pageLabel =
     focus.label ||
     (tool && toolLabel) ||
@@ -432,7 +457,11 @@ export function useController() {
   const impactProject = state.projects.find((item) => snapshotFor(item) === models.cxmt)
   const newImpact = !!impactProject && !state.readCapitalChange
   const attentionCount =
-    inbox.length + Number(newImpact) + personalNotices(state).filter((m) => !m.read).length
+    plans.pending.length +
+    market.pending.length +
+    inbox.length +
+    Number(newImpact) +
+    personalNotices(state).filter((m) => !m.read).length
   useEffect(() => {
     if (!newImpact) return
     if (
@@ -453,7 +482,17 @@ export function useController() {
         previousJobs.current.some((old) => old.id === project.id && old.job?.status === 'running'),
     )
     previousJobs.current = state.projects
-    if (finished.length) notify(finished.map((p) => p.name).join('、') + ' 的模拟任务已完成，结果待审阅。')
+    if (live && document.hidden) {
+      for (const project of finished) {
+        const key = project.job?.run?.key
+        if (key) void desktopAlert('job-' + key, '有新的研究结果待审阅。')
+      }
+    }
+    if (finished.length)
+      notify(
+        finished.map((p) => p.name).join('、') +
+          (live ? ' 的研究任务已完成，结果待审阅。' : ' 的模拟任务已完成，结果待审阅。'),
+      )
   }, [state.projects, notify])
   const events = notices(state.projects, state.settings.quiet)
   const navigate = (next: Route, replace = false) => {
@@ -651,6 +690,16 @@ export function useController() {
     if (privateRequest(question)) return
     const collaborating = route.talking
     const batch = [...files, ...(collaborating ? selected : [])]
+    const focused = focus.doc ?? (linkedSource != null ? p.docs[linkedSource] : undefined)
+    const named = live
+      ? identify(
+          question,
+          firms.map((c) => c.name),
+        )
+      : []
+    const contextOwners = focused?.entities ?? (company ? [company.name] : subjectsOf(p))
+    const sameScope = !named.length || named.some((name) => contextOwners.includes(name))
+    if (live && !batch.length && focused && sameScope) batch.push(focused)
     const text = collaborating && storeOnly && batch.length ? '只保存资料' : question
     if (!batch.length && !text.trim()) return
     if (
@@ -721,7 +770,25 @@ export function useController() {
       question: text,
       followUpTopic: sameTopic,
       files: batch,
-      selectedOnly: !!collaborating && selected.length > 0,
+      selectedOnly:
+        (!!collaborating && selected.length > 0) || (live && !!focused && batch.includes(focused)),
+      scope:
+        live &&
+        sameScope &&
+        !files.length &&
+        route.view !== 'memory' &&
+        (route.view !== 'project' || route.panel !== 'notes')
+          ? [
+              focus.label,
+              focus.reading?.text,
+              focus.cursor &&
+                (focus.cursor.value.slice(focus.cursor.start, focus.cursor.end) || focus.cursor.value),
+              focus.version?.body,
+            ]
+              .filter(Boolean)
+              .join('\n')
+              .slice(0, 12000)
+          : undefined,
       context: globalView || explicitFocus ? undefined : p.id,
       previousId: prior,
       freshThread: !prior,
@@ -729,7 +796,8 @@ export function useController() {
         prior && explicitFocus
           ? undefined
           : (company?.name ??
-            (!prior &&
+            (!live &&
+            !prior &&
             !batch.length &&
             firms.length === 1 &&
             (asksPrice(text) ||
@@ -768,9 +836,27 @@ export function useController() {
       notify(entry.kind === 'saved' ? entry.answer : '已整理 · ' + entry.title)
     }
   }
+  function adoptRewrite(f: Finding) {
+    if (!focus.draft || focus.draft.id !== f.owner || focus.doc)
+      return notify('请先回到对应工作稿再采用建议。')
+    try {
+      const next = applyRewrite(focus.draft, f)
+      remember(focus.draft, next)
+      save(next)
+      focus.clearSelection()
+      setHighlight(f.run!.edit!.field)
+      notify(next === focus.draft ? '建议与现有稿件相同。' : '已采用改写，可以撤销。')
+    } catch (e) {
+      notify((e as Error).message)
+    }
+  }
   function takeFinding(f: Finding, format?: Settings['format']) {
     const target = state.projects.find((item) => item.id === f.owner)
     if (!target) return
+    if (live && f.run && (f.run.phase !== 'completed' || !f.answer.trim())) {
+      notify('本轮尚无核验完成的回答，工作稿保持不变。')
+      return
+    }
     let next = withFinding(target, f)
     if (format && next.draft.kind !== format) next = revise(next, { kind: format })
     remember(target, next)
@@ -786,6 +872,8 @@ export function useController() {
   }
   const currentProject = route.view === 'project' ? p : company?.primary
   const { act, runTask, resetActions, assumptions, setAssumptions, filters } = useWorkspaceActions({
+    market,
+    show,
     state,
     setState,
     route,
@@ -813,6 +901,17 @@ export function useController() {
   function command(text: string, project = p, forceContext = false) {
     text = text.trim()
     if (privateRequest(text)) return
+    const prior = messages.at(-1)
+    if (
+      live &&
+      prior &&
+      'dialogue' in prior &&
+      creationTarget(prior.dialogue.question) === '' &&
+      /^[\p{L}\d.]{2,28}$/u.test(text) &&
+      !/^(?:不|先|取消|打开|查看|返回|停止|换|放弃|添加|新建|创建|算了|继续|没|暂)/.test(text) &&
+      !isQuestion(text)
+    )
+      text = '添加标的 ' + text
     if (
       state.personal &&
       text &&
@@ -834,6 +933,71 @@ export function useController() {
         return
       }
     }
+    const update =
+      /(?:更新|重估|调整|修订|重算|刷新|调一下).{0,28}(?:估值模型|模型|底稿|工作簿)|(?:模型|底稿|工作簿).{0,16}(?:更新|调模|重算)|(?:按|根据).{0,24}调模/.test(
+        text,
+      ) &&
+      !isNegative(text) &&
+      !isQuestion(text)
+    if (
+      live &&
+      !forceContext &&
+      !excluded.length &&
+      !comparison &&
+      !tool &&
+      (update || analysisCommand(text) === 'excel')
+    ) {
+      const names = identify(
+        text,
+        firms.map((c) => c.name),
+      )
+      const explicit = firms.filter((c) => names.includes(c.name) || text.includes(c.name))
+      const owner = company ?? firms.find((c) => c.owner.id === (currentProject?.id ?? active?.owner))
+      const issuer =
+        explicit.length === 1
+          ? explicit[0]
+          : explicit.length || names.length
+            ? undefined
+            : (owner ?? (firms.length === 1 ? firms[0] : undefined))
+      if (update && !issuer) return reply(text, '请先打开目标公司或明确指定一个已有标的。')
+      const books = (selected.length ? selected : (issuer?.materials ?? [])).filter((d) =>
+        d.original?.name.toLowerCase().endsWith('.xlsx'),
+      )
+      if (
+        update &&
+        books.some((book) => !issuer?.materials.some((d) => d.original?.id === book.original?.id))
+      )
+        return reply(text, '选中的工作簿未归入目标公司，请先核对资料归属。')
+      const request = ++bookOrder.current
+      const load = (file?: File) => {
+        if (request !== bookOrder.current) return
+        setUpdateIssuer(update ? issuer?.name : undefined)
+        setWorkbookFile(file)
+        go('files', 'excel')
+        const name = file
+          ? '已打开「' + file.name + '」。'
+          : books.length > 1
+            ? '当前有多份工作簿，请先选择要核对的版本。'
+            : '请选择要核对的工作簿。'
+        reply(
+          text,
+          name + (update ? '核对公告和预测输入后，逐项批准才会生成新的工作副本。' : '原件保持只读。'),
+          'Excel 底稿',
+        )
+      }
+      if (books.length !== 1) {
+        load()
+        return
+      }
+      const book = books[0]
+      void readOriginal(book, book.original)
+        .then((file) => {
+          if (!file) throw Error('请重新选择原件。')
+          load(file)
+        })
+        .catch((error) => notify(error.message))
+      return
+    }
     if (!forceContext && !chosen.length && !excluded.length && !focus.source && !comparison) {
       if (analysisCommand(text) === 'excel') {
         go('files', 'excel')
@@ -846,6 +1010,34 @@ export function useController() {
       anchor(undefined)
       linkSource()
       return
+    }
+    if (
+      live &&
+      !forceContext &&
+      !anchored &&
+      !selected.length &&
+      !excluded.length &&
+      focus.draft &&
+      !focus.doc
+    ) {
+      if (active?.run?.edit && acceptEdit.test(text)) return adoptRewrite(active)
+      if (asksRewrite(text) && modelForDesk(state)?.configured !== false) {
+        if (
+          identify(
+            text,
+            firms.map((c) => c.name),
+            'document',
+          ).some((n) => !subjectsOf(focus.draft!).includes(n))
+        )
+          return reply(text, '指令提到了其他标的。请打开对应工作稿，当前稿件未改动。')
+        try {
+          const item = rewriteRequest(focus.draft, text, focus.cursor)
+          setState((old) => ({ ...old, entries: [...(old.entries ?? []), item] }))
+        } catch (e) {
+          reply(text, (e as Error).message)
+        }
+        return
+      }
     }
     // Keep quoted replacement text out of the command parser, including requests
     // that mention exporting or tracking as part of the text being written.
@@ -860,7 +1052,7 @@ export function useController() {
       return
     }
     if (!text) return
-    if (!forceContext && linkedSource != null) {
+    if (!live && !forceContext && linkedSource != null) {
       const result = sourceTurn(project, linkedSource, text.trim(), linkedQuarter)
       linkSource()
       open(result, route.panel, { talking: true })
@@ -977,6 +1169,7 @@ export function useController() {
         return
       }
     }
+    if (live) return receive(text)
     const result = runCommand(target, text, state.settings)
     if (result.project.turns.at(-1)?.answer.startsWith('这句请求超出') && !forceContext) {
       receive(text)
@@ -1073,6 +1266,29 @@ export function useController() {
     }
   }, [route.view, p.id])
   useEffect(() => {
+    if (live) {
+      if (state === initialDesk()) return
+      let active = true
+      setSaving(true)
+      void saveDesk(state)
+        .then(() => {
+          if (active) {
+            setStored(state)
+            setSaving(false)
+            setStorageFailed(false)
+          }
+        })
+        .catch((error) => {
+          if (active) {
+            setSaving(false)
+            setStorageFailed(true)
+            notify(error.message)
+          }
+        })
+      return () => {
+        active = false
+      }
+    }
     try {
       localStorage.setItem(storeKey(), JSON.stringify(state))
       setStorageFailed(false)
@@ -1081,7 +1297,7 @@ export function useController() {
     }
   }, [state])
   useEffect(() => {
-    if (!running.length) return
+    if (live || !running.length) return
     function advance() {
       const now = Date.now()
       setTick(now)
@@ -1162,6 +1378,17 @@ export function useController() {
   }, [state, overlay, drawer, inspector, reference, comparison, route, compact])
   return {
     state,
+    plans,
+    addSubject() {
+      revealAgent()
+      if (!inputText.trim()) setInputText('添加标的 ')
+      requestAnimationFrame(() => input.current?.focus())
+    },
+    market,
+    updateIssuer,
+    saving,
+    stopRun,
+    retryRun,
     personal,
     readMessage,
     openMessage,
@@ -1250,6 +1477,7 @@ export function useController() {
     rememberAssistantChange: remember,
     receive,
     takeFinding,
+    adoptRewrite,
     choose,
     chosen,
     selected,

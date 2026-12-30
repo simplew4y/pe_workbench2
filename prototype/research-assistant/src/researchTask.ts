@@ -1,3 +1,4 @@
+import { live } from './deskApi.ts'
 import { isNegative, isQuestion, unquoted } from './intent.ts'
 import {
   adoptJob,
@@ -53,6 +54,7 @@ export function taskIntent(text: string) {
 export function taskLabel(p: Project, now: number) {
   const job = p.job
   if (!job) return ''
+  if (job.run && job.status === 'running') return job.run.note ?? '正在处理'
   if (job.status === 'running') return '进行中 · ' + Math.floor((elapsed(p, now) * 100) / durationMs) + '%'
   if (job.status === 'paused') return '已暂停'
   if (job.status === 'waiting') return '待确认'
@@ -156,7 +158,7 @@ export function taskCommand(d: TaskDesk, text: string) {
     const bound = next.job!.binding!
     return reply(
       p.name +
-        ' 已开始后台整理（本机模拟）。按' +
+        (live ? ' 已提交后台研究。按' : ' 已开始后台整理（本机模拟）。按') +
         bound.version +
         '及启动时的 ' +
         bound.sources.length +

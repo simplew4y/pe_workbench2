@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:desk": "tsc --noEmit && vite build --mode desk --outDir dist/desk",
+    "test:desk": "PE_TEST_WEB=$PWD/dist/desk node --test --test-concurrency=1 tests/desk-*.local.mjs tests/desk-*.integration.mjs",
     "build": "tsc --noEmit && vite build && node scripts/prepare-sites-build.mjs",
     "preview": "vite preview",
     "test:sites": "node --test tests/sites-worker.test.mjs",
@@ -27,6 +29,7 @@
     "pptxgenjs": "^4.0.1",
     "react": "19.2.0",
     "react-dom": "19.2.0",
+    "saxes": "5.0.1",
     "ssf": "0.11.2",
     "vite": "6.4.6",
     "wavesurfer.js": "^7.12.12"

@@ -1,3 +1,5 @@
+import { live } from './deskApi.ts'
+import { securityCode } from './securityCode.ts'
 import { analysisTool } from './season/navigation.ts'
 import { begin, catalog, subjectsOf, threadOf } from './organize.ts'
 import { unique } from './intent.ts'
@@ -48,10 +50,37 @@ function projectActivity(p: Project, name: string) {
   return last
 }
 
+// Keep every turn in the timeline. These labels only organise completed
+// deliveries in the UI; they are never passed to the research model.
+export function studyCategory(f: Finding) {
+  if (/投资框架|研究框架|投资逻辑|投研框架/.test(f.question)) return '投资框架'
+  if (/估值|调模|目标价|折现|市盈率|市净率|\b(?:DCF|SOTP|WACC)\b/i.test(f.question)) return '估值分析'
+  return '公司研究'
+}
+export function verifiedStudies(history: Finding[]) {
+  const completed = history.filter(
+    (f) => !f.demo && f.kind === 'study' && f.run?.phase === 'completed' && f.answer.trim(),
+  )
+  return {
+    completed,
+    latest: completed[0],
+    research: completed.find((f) => studyCategory(f) === '公司研究'),
+    framework: completed.find((f) => studyCategory(f) === '投资框架' && f.subjects.length === 1),
+    valuation: completed.find((f) => studyCategory(f) === '估值分析'),
+    preparing: history.find(
+      (f) =>
+        studyCategory(f) === '投资框架' &&
+        f.subjects.length === 1 &&
+        (f.run?.phase === 'pending' || f.run?.phase === 'queue'),
+    ),
+  }
+}
+
 // An index over existing work, never a new company copy or a copy of its manuscript.
 export function companies(state: State) {
-  const work = state.projects
-  const studies = (state.entries ?? []).filter((f) => f.kind === 'study').reverse()
+  const work = live ? state.projects.filter((p) => p.id !== '__desk__') : state.projects
+  const entries = (state.entries ?? []).slice().reverse()
+  const studies = entries.filter((f) => f.kind === 'study')
   const names = unique([
     ...work.filter((p) => p.pinned).flatMap(subjectsOf),
     ...studies.filter((f) => !f.demo).flatMap((f) => f.subjects),
@@ -59,48 +88,56 @@ export function companies(state: State) {
     ...work.flatMap(subjectsOf),
   ])
   const docs = catalog(state)
-  return names.map((name) => {
-    const related = work.filter((p) => subjectsOf(p).includes(name))
-    const primary = related.find((p) => subjectsOf(p).length === 1)
-    const linked = studies.filter((f) => f.subjects.includes(name))
-    const recent = linked[0]
-    const owner = primary ?? related.find((p) => p.id === recent?.owner) ?? related[0]
-    const title = recent && (!recent.demo || !primary) ? recent.title : owner.draft.title
-    const summary = recent && (!recent.demo || !primary) ? recent.answer : owner.draft.body
-    const code = primary?.personal
-      ? primary.id === 'cx'
-        ? '688825.SH'
-        : '00700.HK'
-      : (importedTicker(primary) ?? snapshotFor(primary)?.code)
-    const materials = docs.filter((d) => filedUnder(state, d).includes(name))
-    const activityAt = Math.max(
-      ...related.map((p) => projectActivity(p, name)),
-      ...materials.map((d) => state.fileGroups?.[d.ref!]?.at ?? 0),
-      ...(state.entries ?? [])
-        .filter(
-          (e) =>
-            !e.demo &&
-            e.subjects.includes(name) &&
-            (e.kind === 'study' || (e.kind === 'saved' && e.files.length > 0)),
-        )
-        .map((e) => e.at),
-    )
-    return {
-      name,
-      code,
-      quote: primary?.personal ? researchQuote(name) : quoteFor(name, code),
-      addedAt: Math.min(...related.map((p) => p.created)),
-      activityAt,
-      primary,
-      owner,
-      related,
-      studies: linked,
-      title,
-      summary,
-      materials,
-      docs: docs.filter((d) => d.entities?.includes(name)),
-    }
-  })
+  return names
+    .filter((name) => !live || work.some((p) => subjectsOf(p).includes(name)))
+    .map((name) => {
+      const related = work.filter((p) => subjectsOf(p).includes(name))
+      const primary = related.find((p) => subjectsOf(p).length === 1)
+      const linked = (live ? entries : studies).filter((f) => f.subjects.includes(name))
+      const recent = live ? verifiedStudies(linked).latest : linked[0]
+      const owner = primary ?? related.find((p) => p.id === recent?.owner) ?? related[0]
+      const title =
+        recent && (!recent.demo || !primary) ? recent.title : live ? '暂无已核验研究' : owner.draft.title
+      const summary =
+        recent && (!recent.demo || !primary)
+          ? recent.answer
+          : live
+            ? '可以添加资料，或请投研助理核对具体问题。'
+            : owner.draft.body
+      const code = primary?.personal
+        ? primary.id === 'cx'
+          ? '688825.SH'
+          : '00700.HK'
+        : (importedTicker(primary) ?? (live ? securityCode(name) || undefined : snapshotFor(primary)?.code))
+      const materials = docs.filter((d) => filedUnder(state, d).includes(name))
+      const activityAt = Math.max(
+        ...related.map((p) => projectActivity(p, name)),
+        ...materials.map((d) => state.fileGroups?.[d.ref!]?.at ?? 0),
+        ...(state.entries ?? [])
+          .filter(
+            (e) =>
+              !e.demo &&
+              e.subjects.includes(name) &&
+              (e.kind === 'study' || (e.kind === 'saved' && e.files.length > 0)),
+          )
+          .map((e) => e.at),
+      )
+      return {
+        name,
+        code,
+        quote: primary?.personal ? researchQuote(name) : quoteFor(name, code),
+        addedAt: Math.min(...related.map((p) => p.created)),
+        activityAt,
+        primary,
+        owner,
+        related,
+        studies: linked,
+        title,
+        summary,
+        materials,
+        docs: docs.filter((d) => d.entities?.includes(name)),
+      }
+    })
 }
 export type Company = ReturnType<typeof companies>[number]
 

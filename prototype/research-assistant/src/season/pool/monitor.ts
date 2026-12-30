@@ -1,3 +1,4 @@
+import { deskRequest, live } from '../../deskApi.ts'
 import { workspaceKey, storeSource } from '../../viewer/originals.ts'
 import { matchFile, type Directory, type Issuers } from './folder.ts'
 import { readPacket, type Kind, type Packet } from './extract.ts'
@@ -25,6 +26,7 @@ function unpack(raw: string | null): Saved {
 let lastRaw: string | null = null
 function initial(): Saved {
   let data = unpack(null)
+  if (live) return data
   try {
     lastRaw = localStorage.getItem(key)
     data = unpack(lastRaw)
@@ -41,6 +43,8 @@ let state = {
   storageError: '',
   folder: '',
   checking: false,
+  loading: live,
+  restoredRows: undefined as Report[] | undefined,
   summary: '',
 }
 const subscribers = new Set<() => void>()
@@ -57,6 +61,23 @@ function show(next: Partial<typeof state>) {
   state = { ...state, ...next }
   subscribers.forEach((f) => f())
 }
+let revision: string | undefined
+const filingsPath = '/api/desk-book/filings'
+async function hydrate() {
+  try {
+    const { raw, revision: current } = await deskRequest<{ raw: string | null; revision: string }>(
+      filingsPath,
+    )
+    const local = raw === null ? empty() : (JSON.parse(raw) as Channel)
+    if (!Array.isArray(local.rows) || !Array.isArray(local.alerts)) throw Error('公告数据格式无效。')
+    revision = current
+    saved = { ...saved, local }
+    show({ ...saved, loading: false, restoredRows: local.rows, storageError: '' })
+  } catch (e) {
+    show({ loading: false, storageError: '项目公告读取失败，请刷新后重试。' + (e as Error).message })
+  }
+}
+if (live) void hydrate()
 // Writers share a lock and verify the exact snapshot used to prepare the change.
 function refresh() {
   try {
@@ -70,12 +91,13 @@ function refresh() {
     show({ storageError: '无法读取其他标签页的数据，请检查浏览器存储。' })
   }
 }
-if (typeof window !== 'undefined')
+if (!live && typeof window !== 'undefined')
   window.addEventListener('storage', (e) => {
     if (e.key === key || !e.key) refresh()
   })
 
 export function stillBound(id: string) {
+  if (live) return saved.local.rows.some((row) => row.id === id)
   try {
     const raw = localStorage.getItem(key)
     if (raw !== lastRaw) return unpack(raw).local.rows.some((row) => row.id === id)
@@ -87,6 +109,21 @@ export function stillBound(id: string) {
 function persist(next: Partial<Saved>, active = () => true) {
   const before = lastRaw
   const { signal } = imports
+  if (live) {
+    const local = next.local
+    if (!revision || !local || !active() || signal.aborted) return Promise.resolve(false)
+    return deskRequest<{ revision: string }>(filingsPath, { revision, raw: JSON.stringify(local) }, signal)
+      .then((result) => {
+        revision = result.revision
+        saved = { ...saved, local }
+        show({ ...saved, storageError: '' })
+        return true
+      })
+      .catch((e) => {
+        show({ storageError: '未保存公告变更。' + e.message })
+        return false
+      })
+  }
   function write() {
     if (signal.aborted || !active()) return false
     const data = { ...saved, ...next }

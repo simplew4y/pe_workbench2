@@ -12,3 +12,15 @@ projects/*/exports/
 
 # Generated CopilotKit pilot bundle (npm run build:copilot-pilot)
 ui/copilot-pilot/pilot.bundle.js
+
+# Rust workbench build, local settings and research data
+/target/
+/data_rs/
+/data_research/
+*.sqlite*
+.env
+.env.*
+!.env.example
+.venv/
+.DS_Store
+*.log

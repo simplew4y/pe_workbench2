@@ -1,3 +1,5 @@
+import { live } from './deskApi.ts'
+import { stageResearch } from './deskStage.ts'
 import { asksWorkbook, latestWorkbook, workbookAnswer } from './importedModel.ts'
 import { catalog, projectSources } from './filing.ts'
 import { adjustment, allotment } from './cxmtImpact.ts'
@@ -113,7 +115,8 @@ export function latest(s: State, subjects: string[], topic?: Lens) {
     .find((e) => e.kind === 'study' && same(e.subjects, subjects) && (!topic || topic === e.topic))
 }
 export function addEntry(s: State, entry: Finding) {
-  return { ...s, entries: [...(s.entries ?? []).slice(-79), entry] }
+  const history = s.entries ?? []
+  return { ...s, entries: [...(live ? history : history.slice(-79)), entry] }
 }
 export function refsFor(s: State, refs: string[]) {
   const map = new Map(catalog(s).map((d) => [d.ref, d]))
@@ -121,6 +124,7 @@ export function refsFor(s: State, refs: string[]) {
 }
 
 export type Input = {
+  scope?: string
   followUpTopic?: string
   question: string
   files?: Evidence[]
@@ -214,11 +218,12 @@ export function respond(state: State, input: Input): State {
       why: '',
       gap: '',
       title: '开始研究',
-      answer:
-        '直接拖入财报、表格或访谈纪要，我会找出公司和值得看的变化。也可以先告诉我你关心什么，比如「长鑫科技的收盘价与模型估值相差多少」，之后再补资料。',
+      answer: live
+        ? '可以直接拖入财报、表格或访谈纪要，核对原文、编辑工作稿或跟踪变化。也可以告诉我你想研究的公司和问题。'
+        : '直接拖入财报、表格或访谈纪要，我会找出公司和值得看的变化。也可以先告诉我你关心什么，比如「长鑫科技的收盘价与模型估值相差多少」，之后再补资料。',
     })
   }
-  const remark = !input.files?.length && !clarify ? observation(q, fromWords) : undefined
+  const remark = !live && !input.files?.length && !clarify ? observation(q, fromWords) : undefined
   const uploading = !!input.files?.length || !!remark
   const carrying = recent && !uploading && (clarify || (recent.kind === 'saved' && !fromWords.length))
   const fresh = incoming(
@@ -233,7 +238,7 @@ export function respond(state: State, input: Input): State {
       if (d.original && !d.entities?.length && !corpus.includes(d)) d.entities = [input.company]
   }
   const fromFiles = unique(fresh.flatMap((d) => d.entities ?? [])).filter(allowed)
-  const domestic = fromFiles.filter((name) => !outsideMarket(name))
+  const domestic = live ? fromFiles : fromFiles.filter((name) => !outsideMarket(name))
   const cover = fresh.find((d) => d.imported)?.imported
   const singleModel = !!cover && fromFiles.length === 1
   const named =
@@ -334,12 +339,17 @@ export function respond(state: State, input: Input): State {
     demo: input.demo,
   }
   // Overseas companies are opt-in through an identified workbook only.
-  const outside = subjects.some(
-    (n) =>
-      outsideMarket(n) &&
-      !fresh.some((d) => d.imported?.name === n) &&
-      !state.projects.some((p) => p.name === n && latestWorkbook(p)),
-  )
+  const outside =
+    !live &&
+    subjects.some(
+      (n) =>
+        outsideMarket(n) &&
+        !fresh.some((d) => d.imported?.name === n) &&
+        !state.projects.some((p) => p.name === n && latestWorkbook(p)),
+    )
+  if (live && !storage && !subjects.length && q && !clarify && (!fresh.length || input.selectedOnly)) {
+    return stageResearch(state, base, fresh, [], input.scope)
+  }
   if (storage || !subjects.length || outside) {
     const kept = [
       ...(state.loose ?? []),
@@ -392,6 +402,14 @@ export function respond(state: State, input: Input): State {
   const available = (restricted ? files : candidates).filter((d) => intersects(d.entities ?? [], subjects))
   // A direct upload or a question about the user's material should not be answered
   // from the built-in example. Preserve explicit scope for mixed selections.
+  if (live)
+    return stageResearch(
+      state,
+      base,
+      files,
+      restricted ? [] : candidates.filter((d) => !pinned.includes(d)).concat(pinned),
+      input.scope,
+    )
   const personal = available.filter((d) => !d.snapshot)
   const usePersonal =
     personal.length > 0 &&
@@ -560,7 +578,9 @@ function usedIndices(p: Project, f: Finding) {
   return f.used.map((ref) => p.docs.findIndex((d) => d.ref === ref)).filter((i) => i >= 0)
 }
 export function findingAction(p: Project | undefined, f: Finding) {
-  if (!p || f.owner !== p.id || f.kind !== 'study' || !f.used.length) return 'open'
+  if (f.run && (f.run.phase !== 'completed' || !f.answer.trim())) return 'open'
+  if (!p || f.owner !== p.id || f.kind !== 'study' || (!f.used.length && f.run?.phase !== 'completed'))
+    return 'open'
   if (!p.draft.body.includes(f.answer)) return 'write'
   return usedIndices(p, f).some((i) => !p.draft.sources.includes(i)) ? 'cite' : 'open'
 }
@@ -568,7 +588,15 @@ export function withFinding(p: Project, f: Finding): Project {
   const action = findingAction(p, f)
   if (action === 'open') return p
   const allSources = unique([...p.draft.sources, ...usedIndices(p, f)]).sort((a, b) => a - b)
-  if (action === 'cite') return revise(p, { sources: allSources })
+  const citations = [...(p.draft.citations ?? [])]
+  for (const row of f.run?.sources ?? []) {
+    if (!row.ref || !row.locator || row.readOnly) continue
+    const source = p.docs.findIndex((d) => d.ref === row.ref)
+    if (source < 0 || citations.some((c) => c.source === source && c.location === row.locator)) continue
+    citations.push({ source, location: row.locator })
+  }
+  const evidence = citations.length ? { citations } : {}
+  if (action === 'cite') return revise(p, { sources: allSources, ...evidence })
   // It is only safe to replace a pristine auto-generated draft. User-edited and
   // published work gets an append-only revision once the user chooses to write.
   if (
@@ -585,10 +613,12 @@ export function withFinding(p: Project, f: Finding): Project {
       challenge: f.gap,
       questions: f.gap,
       sources: usedIndices(p, f),
+      ...evidence,
     })
   }
   return revise(p, {
     body: [p.draft.body, f.answer].filter(Boolean).join('\n\n'),
     sources: allSources,
+    ...evidence,
   })
 }

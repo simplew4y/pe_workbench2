@@ -1,0 +1,70 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { startMarket } from './desk-market-fixture.mjs'
+
+test('saved project preference controls actual updates, deduplication and threshold alerts', async (t) => {
+  const { page, origin, errors, click, importCsv } = await startMarket(t)
+  await click('添加跟踪')
+  await page.getByLabel('阈值（元）').fill('11')
+  await page.getByLabel('提醒频率').selectOption('每周')
+  await click('保存跟踪')
+  await page.locator('.dm-rule').first().waitFor()
+  const company = page.url()
+  const setQuiet = async (value) => {
+    await click('偏好与记忆')
+    const quiet = page.getByRole('checkbox', { name: /仅在达到跟踪条件时提醒/ })
+    await quiet.waitFor()
+    assert.equal(await quiet.isChecked(), !value)
+    await quiet.setChecked(value)
+    const response = page.waitForResponse(
+      (r) => r.request().method() === 'PUT' && new URL(r.url()).pathname === '/api/desk-store',
+    )
+    await click('保存偏好')
+    assert.equal((await response).status(), 200)
+    await page.reload()
+    await quiet.waitFor()
+    assert.equal(await quiet.isChecked(), value)
+    await page.goto(company)
+    await page.locator('.dm-source').first().waitFor()
+  }
+  assert.equal((await importCsv('2024-01-04,13')).notices.length, 0)
+  await setQuiet(false)
+  const update = (await importCsv('2024-01-05,14')).notices
+  assert.equal(update.length, 1)
+  assert.equal(update[0].meta.triggered, false)
+  assert.equal(update[0].level, 'info')
+  assert.equal((await importCsv('2024-01-05,14')).notices.length, 1)
+  await page.goto(origin + '/#today/pending')
+  const info = page.locator('.desk-market .dm-rule').filter({ hasText: '跟踪动态' }).first()
+  await info.getByText(/尚未低于/).waitFor()
+  await info.getByRole('button', { name: '标为已读' }).click()
+  await info.getByText(/已读，待处理/).waitFor()
+  await page.reload()
+  await info.getByText(/已读，待处理/).waitFor()
+  await info.getByRole('button', { name: '标为已处理' }).click()
+  await info.waitFor({ state: 'hidden' })
+  await click('已处理')
+  await info.getByText(/未达到提醒条件 · 已处理/).waitFor()
+  await page.goto(company)
+  await page.locator('.dm-source').first().waitFor()
+  assert.equal((await importCsv('2024-01-08,12')).notices.length, 2)
+  assert.equal((await importCsv('2024-01-09,13')).notices.length, 2)
+  const crossed = (await importCsv('2024-01-10,10')).notices
+  assert.equal(crossed.length, 3)
+  assert.equal(crossed[0].meta.triggered, true)
+  assert.equal(crossed[0].level, 'warning')
+  await setQuiet(true)
+  assert.equal((await importCsv('2024-01-15,13')).notices.length, 3)
+  const result = (await importCsv('2024-01-16,9')).notices
+  assert.equal(result.length, 4)
+  assert.equal(result[0].meta.triggered, true)
+  await page.goto(origin + '/#today/pending')
+  await page.reload()
+  const alerts = page.locator('.desk-market .dm-rule')
+  await alerts
+    .first()
+    .getByText(/已达到提醒条件 · 未读/)
+    .waitFor()
+  assert.equal(await alerts.count(), 3)
+  assert.deepEqual(errors, [])
+})

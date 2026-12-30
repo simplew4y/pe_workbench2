@@ -21,6 +21,8 @@ test('word file includes current scenario, sources and questions but no private 
   for (const text of [p.draft.title, '晨会追问', '情景测算', '¥30.00', '资料来源']) assert.ok(xml.includes(text))
   assert.ok(!xml.includes('不能带入'))
   assert.ok(!memoText(p).includes('不能带入'))
+  assert.match(xml, /原型演示/)
+  assert.match(memoText(p), /原型演示/)
 })
 test('slide deck includes all public sections and excludes notes', async () => {
   const zip = unzipSync(new Uint8Array(await (await slidesFile(p)).arrayBuffer()))
@@ -29,6 +31,18 @@ test('slide deck includes all public sections and excludes notes', async () => {
   assert.ok(slides.length >= 5)
   for (const text of [p.draft.title, '晨会追问', '情景测算', '资料来源']) assert.ok(xml.includes(text))
   assert.ok(!xml.includes('不能带入'))
+})
+
+test('PowerPoint keeps paragraphs together and preserves amounts at page breaks', async () => {
+  const sentence = '本月发货量增长，但回款周期延长。'.repeat(5)
+  const amount = '1,235,480.52'
+  const body = sentence + '\n' + '应'.repeat(144) + amount + '元。'
+  const blob = await slidesFile({ ...p, draft: { ...p.draft, body } })
+  const zip = unzipSync(new Uint8Array(await blob.arrayBuffer()))
+  const xml = Object.keys(zip).filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k)).map((k) => read(zip, k))
+  assert.ok(xml.some((page) => page.includes(sentence)))
+  assert.ok(xml.some((page) => page.includes(amount + '元。')))
+  assert.equal(xml.join('').match(/应{144}/g)?.length, 1)
 })
 
 test('all Office exports preserve valid text and filter illegal XML characters', async () => {

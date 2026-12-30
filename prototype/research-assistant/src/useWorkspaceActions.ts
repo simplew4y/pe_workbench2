@@ -1,3 +1,7 @@
+import { live as marketLive } from './deskApi.ts'
+import type { useDeskMarket } from './deskMarket'
+import { useOriginalSearch } from './deskSearch'
+import { marketIntent } from './deskMarketIntent'
 import { creationTarget, isQuestion, isNegative, unquoted } from './intent'
 import { taskCommand } from './researchTask'
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react'
@@ -41,6 +45,7 @@ import type { Route } from './workspace'
 import type { Evidence, Finding, Panel, Project, State, View, WatchRule } from './types'
 
 type Desk = {
+  market: ReturnType<typeof useDeskMarket>
   state: State
   setState: Dispatch<SetStateAction<State>>
   route: Route
@@ -52,13 +57,14 @@ type Desk = {
   active?: Finding
   comparison?: Comparison
   setComparison: (value?: Comparison) => void
-  seeSource: (doc: Evidence) => void
+  seeSource: (doc: Evidence, quote?: string, at?: number | string) => void
   closeSource: () => void
   open: (p: Project, panel: Panel) => void
   openCompany: (name: string, section?: string) => void
   go: (view: View) => void
   save: (p: Project) => void
   reply: (text: string, answer: string, scope?: string, ref?: string) => void
+  show: (type: 'watch', props: { owner: string; text: string }) => void
   showWork: () => void
   highlight: (field: string) => void
   remember: (before: Project, after: Project) => void
@@ -91,7 +97,7 @@ const panels: [RegExp, Panel, string][] = [
   [/全部依据|资料列表/, 'sources', '依据'],
 ]
 const mutating =
-  /确认|归档|移到|移入|移动到|归入|归到|分到|划到|定稿|导出|下载|写入|写进|写到|加入|放进|加到|补到|整理成|做成|生成|创建|新建|新增|添加标的|转换为/
+  /确认(?:定稿|跟踪|提醒|执行|调整|修改|操作)|归档|移到|移入|移动到|归入|归到|分到|划到|定稿|导出|下载|写入|写进|写到|加入|放进|加到|补到|整理成|做成|生成|(?:创建|新建|新增|添加)(?:一?[个家])?(?:新的?)?(?:研究|投资|关注)?(?:标的|项目|任务|跟踪|稿件|提醒)|转换为/
 const confirm = /^(?:好[的啊]?[，, ]*)?(?:确认|确定)(定稿|跟踪|提醒)?[。！!]*$/
 const watchIntent = /跟踪|监控|提醒|盯住|追踪/
 const exportIntent =
@@ -101,6 +107,7 @@ export function useWorkspaceActions(d: Desk) {
   const { state, route, focus, firms, selected, active, comparison } = d
   const [query, setQuery] = useState('')
   const [filter, select] = useState('全部')
+  const search = useOriginalSearch(state, route.view === 'files' ? query : '', filter)
   const [collapsed, fold] = useState<string[]>([])
   const [assumptions, store] = useState<Record<string, Assumptions>>({})
   function setAssumptions(id: string, value: Assumptions) {
@@ -185,12 +192,38 @@ export function useWorkspaceActions(d: Desk) {
           '」。原文、原始标的和引用保留。可以说“撤销归档”。',
       )
     }
+    if (marketLive && !selected.length) {
+      const result = marketIntent(text, {
+        firms,
+        context:
+          route.company ??
+          d.current?.name ??
+          (active?.subjects.length === 1 ? active.subjects[0] : undefined),
+        selected: focus.reading?.location,
+        series: d.market.data.series,
+        rules: d.market.data.rules,
+        error: d.market.error,
+      })
+      if (result) {
+        if (d.market.busy) return answer('行情数据正在更新，请稍后再试。')
+        if (!result.change) return answer(result.message, result.scope)
+        void d.market
+          .save('status', result.change)
+          .then(() => answer(result.message, result.scope))
+          .catch((e) =>
+            answer('未能更新跟踪规则。' + (e instanceof Error ? e.message : '请稍后重试。'), result.scope),
+          )
+        return true
+      }
+    }
     const needle = lookup(request)
     if (needle != null) {
       select('全部')
       fold([])
       setQuery(needle)
       d.go('files')
+      if (marketLive && needle && catalog(state).some((doc) => doc.original))
+        return answer('已在资料库搜索“' + needle + '”。本机原件逐份核对，结果会显示在列表中。', '资料库')
       const count = new Set(
         fileGroups(state, '全部', needle).flatMap((group) => group.docs.map((doc) => doc.ref)),
       ).size
@@ -209,14 +242,16 @@ export function useWorkspaceActions(d: Desk) {
       }
     }
     function read(doc: Evidence) {
-      d.seeSource(doc)
+      const hit = !comparison && route.view === 'files' && doc.ref ? search.hits?.get(doc.ref) : undefined
+      d.seeSource(doc, undefined, hit?.at)
       return answer('已打开《' + doc.name + '》，可以选中段落继续问。', doc.name, doc.ref)
     }
     const index = ordinal(request)
     if (navigating && index != null && (comparison || route.view === 'files')) {
+      if (!comparison && search.pending) return answer('正在搜索原件，列表顺序还会变化。请等搜索完成再指定序号。')
       const docs = comparison
         ? comparison.items.map((item) => item.doc)
-        : fileGroups(state, filter, query)
+        : fileGroups(state, filter, query, search.hits)
             .filter((g) => !collapsed.includes(g.name))
             .flatMap((g) => g.docs)
       return docs[index] ? read(docs[index]) : answer('当前列表里没有这一项。')
@@ -301,6 +336,8 @@ export function useWorkspaceActions(d: Desk) {
       }
       if (tab) {
         if (!target) return needSubject()
+        if (marketLive && tab[1] === 'model')
+          return answer('请在资料库打开 Excel 底稿，选择工作簿后进行情景测算。')
         d.open(target, tab[1])
         return answer('已打开' + target.name + '的' + tab[2] + '。', target.name)
       }
@@ -347,6 +384,7 @@ export function useWorkspaceActions(d: Desk) {
       if (matches.length >= 2) return show(compareCompanies(matches))
       if (/三季|实际|预测|预期差/.test(request) && /预测|预期|实际/.test(request)) {
         if (!target) return needSubject()
+        if (marketLive) return answer('请在 Excel 底稿中核对同口径的实际值和预测值。')
         const data = compareForecast(target)
         return data ? show(data) : answer('当前资料缺少同口径的实际与预测数据。')
       }
@@ -371,6 +409,8 @@ export function useWorkspaceActions(d: Desk) {
       (matches.length > 0 && /定稿$/.test(request) && !comparing)
     ) {
       if (!target) return needSubject()
+      if (marketLive && !target.draft.body.trim())
+        return answer('工作稿正文为空。请先写入已核验的研究结果或补充正文，再定稿。')
       if (currentRelease(target))
         return answer('当前内容已定稿 V' + target.releases.length + '，无需重复定稿。')
       if (focus.version || focus.source) return answer('当前内容只读。请先打开工作稿再定稿。')
@@ -428,6 +468,15 @@ export function useWorkspaceActions(d: Desk) {
     ) {
       if (!target) return needSubject()
       const content = clarifyWatch ? waiting!.text + '，' + request : request
+      if (marketLive) {
+        if (isQuestion(text)) return answer('行情提醒在“通知中心 → 跟踪规则”中管理。未修改任何规则。')
+        if (!/收盘价|股价|现价|涨跌幅|涨幅|跌幅/.test(content))
+          return answer('行情跟踪支持收盘价和涨跌幅。请说明指标及条件，其他研究事项可以交给后台任务。')
+        if (/分钟|实时|盘中|连续|累计|同比|环比/.test(content))
+          return answer('当前按已收盘的日线逐项核对，暂不支持该条件。')
+        d.show('watch', { owner: target.id, text: content })
+        return answer('请核对行情来源和提醒条件，点击“保存跟踪”后生效。', target.name)
+      }
       const rule = watchRequest(target, content)
       if (!rule) {
         if (!/低于|小于|不足|跌破|高于|超过|大于|突破|升至/.test(request))
@@ -455,6 +504,9 @@ export function useWorkspaceActions(d: Desk) {
         /上调|下调|上升|提高|增加|下降|降低|调高|调低|减少|降|涨|加|减/.test(request) &&
         /假如|如果|假设|调整|再|测算|情景|折现率|市盈率/.test(request))
     const writing = /写进|写入|加入|放进|加到|写到|补到/.test(request)
+    if (marketLive && (adjustment || (writing && /情景|测算结果|测算值/.test(request)))) {
+      return answer('请在资料库打开 Excel 底稿，选择工作簿并核对假设后再测算。当前未修改工作稿或原始文件。')
+    }
     let adjusted: Assumptions | undefined
     if (adjustment) {
       if (!target) return needSubject()
@@ -501,6 +553,9 @@ export function useWorkspaceActions(d: Desk) {
       if (comparison && !focus.source && writing) {
         next = writeComparison(state, target, comparison)
       } else if (study && (writing || !focus.draft)) {
+        if (marketLive && (study.run?.phase !== 'completed' || !study.answer.trim())) {
+          return answer('本轮尚无核验完成的回答，工作稿保持不变。', target.name)
+        }
         next = withFinding(target, study)
       } else if (!format) return answer('没有可以直接写入的本次研究结论。请选择原文，或先说明要研究的问题。')
       if (format && next.draft.kind !== format) next = revise(target, { ...next.draft, kind: format })
@@ -522,6 +577,6 @@ export function useWorkspaceActions(d: Desk) {
     resetActions,
     assumptions,
     setAssumptions,
-    filters: { query, setQuery, filter, select, collapsed, fold },
+    filters: { query, setQuery, filter, select, collapsed, fold, search },
   }
 }

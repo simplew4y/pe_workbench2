@@ -1,3 +1,6 @@
+import { DeskPlans } from './DeskPlans'
+import { live } from './deskApi.ts'
+import { DeskTracking } from './deskTracking'
 import {
   DesktopPermission,
   PersonalBanner,
@@ -80,6 +83,8 @@ const notificationTabs = [
 function Inbox() {
   const {
     inbox,
+    plans,
+    market,
     open,
     save,
     review,
@@ -108,8 +113,8 @@ function Inbox() {
     <main className="wrap list-view inbox-view">
       <div className="headline">
         <h1>通知中心</h1>
-        {state.personal && <DesktopPermission />}
-        {!state.personal && tab === 'rules' && (
+        {(live || state.personal) && <DesktopPermission />}
+        {!live && !state.personal && tab === 'rules' && (
           <button className="primary" onClick={() => show('watch')}>
             <IconPlus />
             添加跟踪
@@ -127,11 +132,17 @@ function Inbox() {
             {key === 'pending'
               ? ' ' + attentionCount
               : key === 'running'
-                ? ' ' + (running.length + work.length)
+                ? ' ' + (running.length + work.length + plans.running.length)
                 : ''}
           </button>
         ))}
       </div>
+      {live && (
+        <>
+          <DeskTracking tab={tab} />
+          <DeskPlans tab={tab} />
+        </>
+      )}
       {tab === 'pending' && (
         <>
           <ValuationNotice />
@@ -235,7 +246,9 @@ function Inbox() {
           {work.map((j) => (
             <PersonalTask key={j.id} job={j} />
           ))}
-          {!running.length && !work.length && <p className="empty-text">没有正在进行的任务。</p>}
+          {!running.length && !plans.running.length && !work.length && (
+            <p className="empty-text">没有正在进行的任务。</p>
+          )}
           {running.map((p) => (
             <button className="list-row" key={p.id} onClick={() => open(p, 'job')}>
               <IconListDetails />
@@ -245,7 +258,7 @@ function Inbox() {
                 <progress
                   aria-label="研究进度"
                   max={100}
-                  value={Math.floor((elapsed(p, tick) * 100) / durationMs)}
+                  value={live ? undefined : Math.floor((elapsed(p, tick) * 100) / durationMs)}
                 />
               </div>
               <IconChevronRight />
@@ -256,9 +269,11 @@ function Inbox() {
       {tab === 'done' && (
         <section>
           <PersonalUpdates read />
-          {!personal.notices.some((m) => m.read) && !resolved.length && !finished.length && (
-            <p className="empty-text">还没有已处理的提醒或已结束的任务。</p>
-          )}
+          {!personal.notices.some((m) => m.read) &&
+            !resolved.length &&
+            !market.done.length &&
+            !plans.done.length &&
+            !finished.length && <p className="empty-text">还没有已处理的提醒或已结束的任务。</p>}
           {resolved.map(({ p, w, index, event }) => (
             <button key={p.id + w.id + event.at} className="list-row" onClick={() => review(p, w.id, index)}>
               <IconBell />
@@ -287,7 +302,7 @@ function Inbox() {
           ))}
         </section>
       )}
-      {tab === 'rules' && (
+      {!live && tab === 'rules' && (
         <section>
           {state.personal ? (
             <>
@@ -465,7 +480,9 @@ export function App() {
         <Navigation />
         {c.storageFailed && (
           <div className="storage" role="alert">
-            浏览器无法保存本次修改，离开前请导出。
+            {live
+              ? '本机未能保存修改，可能与另一窗口冲突。请保留草稿，刷新后核对最新版本。'
+              : '浏览器无法保存本次修改，离开前请导出。'}
           </div>
         )}
         <WorkSurface>

@@ -1,3 +1,5 @@
+import { live } from './deskApi'
+import { MarketAttention } from './deskTracking'
 import { PersonalTask, PersonalUpdates } from './PersonalViews'
 import { bookFor, frameworkFor } from './personal'
 import { latestWorkbook } from './importedModel'
@@ -35,7 +37,7 @@ import { quantity, revise, currentRelease } from './core'
 import { isPreparing, questions, type InboxRow } from './workspace'
 import { signed, type ClosingQuote } from './market'
 import { snapshotFor, models } from './companyModels'
-import type { Company } from './board'
+import { verifiedStudies, type Company } from './board'
 
 export function DeskActions() {
   const { dark, setDark } = useDesk()
@@ -70,7 +72,7 @@ export function Shortcuts({ onPick }: { onPick?: () => void }) {
     : company
       ? [company.name]
       : (active?.subjects ?? [])
-  const name = subjects[0] ?? firms[0]?.name ?? '长鑫科技'
+  const name = subjects[0] ?? firms[0]?.name ?? (live ? '当前公司' : '长鑫科技')
   const trackingName = company?.name ?? state.projects.find((pr) => pr.id === state.discussing)?.name ?? name
   const peer = subjects[1] ?? firms.find((c) => c.name !== name)?.name
   function fill(question: string) {
@@ -147,7 +149,7 @@ export function Shortcuts({ onPick }: { onPick?: () => void }) {
       >
         <small>选择工作稿，整理为研究报告</small>
         {state.projects
-          .filter((p) => !isPreparing(p))
+          .filter((p) => p.id !== '__desk__' && !isPreparing(p))
           .map((p) => (
             <button key={p.id} onClick={() => open(revise(p, { kind: '研究报告' }), 'draft')}>
               <IconFileText size={16} />
@@ -163,7 +165,7 @@ export function Shortcuts({ onPick }: { onPick?: () => void }) {
       </Popover>
       <button
         onClick={() =>
-          state.personal
+          !live && state.personal
             ? fill(
                 trackingName === '腾讯控股'
                   ? '帮我跟踪腾讯的现金流和 AI 投入'
@@ -180,14 +182,16 @@ export function Shortcuts({ onPick }: { onPick?: () => void }) {
 }
 
 export function seriesFor(c: Company) {
-  return snapshotFor(c.primary)?.series
+  return live ? undefined : snapshotFor(c.primary)?.series
 }
 export function Sparkline({ values, markEnd = false }: { values: number[]; markEnd?: boolean }) {
   const id = useId()
   const min = Math.min(...values),
     span = Math.max(...values) - min || 1
   const y = (v: number) => 38 - ((v - min) * 31) / span
-  const path = values.map((v, i) => (i ? 'L' : 'M') + (i * 150) / (values.length - 1) + ' ' + y(v)).join(' ')
+  const path = values
+    .map((v, i) => (i ? 'L' : 'M') + (i * 150) / Math.max(1, values.length - 1) + ' ' + y(v))
+    .join(' ')
   return (
     <svg className="desk-spark" viewBox="0 0 150 50" preserveAspectRatio="none" aria-hidden="true">
       <defs>
@@ -222,7 +226,7 @@ export function QuotePreview({ quote }: { quote: ClosingQuote }) {
   const { date, price, currency, delta, dayMove, preview, source } = quote
   const direction = delta > 0 ? 'price-up' : delta < 0 ? 'price-down' : ''
   return (
-    <span className="quote-preview" title={source + ' · ' + date + ' 收盘快照 · 不复权'}>
+    <span className="quote-preview" title={source + ' · ' + date + ' 收盘快照' + (live ? '' : ' · 不复权')}>
       <span className="quote-numbers">
         <small>{date.slice(5).replace('-', '/')} 收盘价</small>
         <b>
@@ -230,21 +234,25 @@ export function QuotePreview({ quote }: { quote: ClosingQuote }) {
         </b>
         <span
           className={direction}
-          aria-label={'单日涨跌 ' + signed(delta) + ' ' + currency + '，' + dayMove}
+          aria-label={
+            preview.length === 1
+              ? '无前值'
+              : (live ? '相对上条涨跌 ' : '单日涨跌 ') + signed(delta) + ' ' + currency + '，' + dayMove
+          }
         >
-          {signed(delta)}　{dayMove}
+          {preview.length > 1 ? signed(delta) + '　' + dayMove : '无前值'}
         </span>
       </span>
       <span className={'quote-trend ' + direction}>
         <small>近 {preview.length} 日</small>
-        <Sparkline values={preview} markEnd />
+        {preview.length > 1 && <Sparkline values={preview} markEnd />}
       </span>
     </span>
   )
 }
 function CompanyCards({ c }: { c: Company }) {
   const { openCompany, arrival } = useDesk()
-  const snapshot = snapshotFor(c.primary)
+  const snapshot = live ? undefined : snapshotFor(c.primary)
   const imported = latestWorkbook(c.primary)?.imported
   const series = snapshot?.series
   const { code, quote } = c
@@ -274,7 +282,24 @@ function CompanyCards({ c }: { c: Company }) {
       <QuotePreview quote={quote} />
     </button>
   )
-  const metrics = c.owner.personal ? (
+  const { framework, preparing, completed } = verifiedStudies(c.studies)
+  const metrics = live ? (
+    <>
+      {priceCard || card('收盘行情', '接入行情', 'overview')}
+      {imported?.target != null
+        ? card(
+            '封面目标价',
+            <>
+              {imported.target} <em>{imported.currency}</em>
+            </>,
+            'valuation',
+          )
+        : completed.length
+          ? card('已核验研究', completed.length + ' 条', 'history')
+          : sources}
+      {card('投资框架', preparing ? '整理中' : framework ? '已整理' : '待整理', 'thesis')}
+    </>
+  ) : c.owner.personal ? (
     <>
       {priceCard}
       {bookFor(c.owner)
@@ -375,11 +400,11 @@ function CompanyCards({ c }: { c: Company }) {
 }
 
 function WatchList() {
-  const { listedFirms, go, overlay, arrival } = useDesk()
+  const { listedFirms, go, overlay, arrival, addSubject } = useDesk()
   // Keep the A-share default. Surface other listings only when explicitly imported.
   const replaying = overlay?.replay?.imported?.name
   const rows = listedFirms.filter(
-    (c) => c.name !== replaying && (!outsideMarket(c.name) || latestWorkbook(c.primary)),
+    (c) => c.name !== replaying && (live || !outsideMarket(c.name) || latestWorkbook(c.primary)),
   )
   const active = rows.find((c) => c.name === arrival?.name)
   const visible = rows.slice(0, 4)
@@ -400,8 +425,12 @@ function WatchList() {
           <CompanyCards key={c.name} c={c} />
         ))}
         {!visible.length && !replaying && (
-          <button className="no-updates" onClick={() => go('companies')}>
-            暂无研究标的，前往列表恢复 <IconArrowRight size={14} />
+          <button
+            className="no-updates"
+            onClick={() => (live && !listedFirms.length ? addSubject() : go('companies'))}
+          >
+            {live && !listedFirms.length ? '添加标的，输入公司名称或证券代码' : '暂无研究标的，前往列表恢复'}{' '}
+            <IconArrowRight size={14} />
           </button>
         )}
       </div>
@@ -465,7 +494,7 @@ function Notice({ item }: { item: InboxRow }) {
 }
 export function ValuationNotice() {
   const { impactProject, newImpact, openCompany } = useDesk()
-  if (!impactProject) return null
+  if (live || !impactProject) return null
   return (
     <button
       className="notice-row valuation-notice"
@@ -502,6 +531,7 @@ function Attention() {
         <PersonalTask job={j} key={j.id} />
       ))}
       <PersonalUpdates compact />
+      {live && <MarketAttention />}
       {inbox.slice(0, newImpact ? 2 : 3).map((item) => (
         <Notice key={item.kind === 'signal' ? item.w.id + ':' + item.event.at : item.p.id} item={item} />
       ))}
@@ -528,9 +558,25 @@ function Attention() {
   )
 }
 function Drafts() {
-  const { state, go, open, openCompany, active } = useDesk()
+  const { state, go, open, openCompany, active, continueFrom } = useDesk()
   const drafts = state.projects
-    .filter((p) => !isPreparing(p))
+    .filter(
+      (p) =>
+        p.id !== '__desk__' &&
+        !isPreparing(p) &&
+        (!live ||
+          p.releases.length ||
+          p.draft.body.trim() ||
+          p.past.length ||
+          state.entries?.some(
+            (f) =>
+              f.owner === p.id &&
+              !f.demo &&
+              f.kind === 'study' &&
+              f.run?.phase === 'completed' &&
+              f.answer.trim(),
+          )),
+    )
     .sort((a, b) => Number(b.id === active?.owner) - Number(a.id === active?.owner))
     .slice(0, 3)
   if (!drafts.length) return null
@@ -545,20 +591,32 @@ function Drafts() {
       {drafts.map((p) => {
         const question = questions(p.draft).find((_, i) => !p.draft.checked?.includes(i))
         const released = currentRelease(p)
+        const outcome =
+          live && !p.draft.body.trim() && !p.past.length && !released
+            ? verifiedStudies((state.entries ?? []).filter((f) => f.owner === p.id).reverse()).latest
+            : undefined
         return (
           <button
             key={p.id}
             className="working-row"
-            onClick={() => (p.personal ? openCompany(p.name, 'history') : open(p, 'draft'))}
+            onClick={() =>
+              outcome ? continueFrom(outcome) : p.personal ? openCompany(p.name, 'history') : open(p, 'draft')
+            }
           >
             <i>
               <IconFileDescription size={18} />
             </i>
             <span>
               <b>{p.name}</b>
-              <small>{p.personal ? p.draft.title : question || p.draft.title}</small>
+              <small>{outcome?.title || (p.personal ? p.draft.title : question || p.draft.title)}</small>
             </span>
-            <span>{p.personal ? '历史对话' : p.draft.kind + ' · ' + (released ? '已定稿' : '草稿')}</span>
+            <span>
+              {outcome
+                ? '已核验研究'
+                : p.personal
+                  ? '历史对话'
+                  : p.draft.kind + ' · ' + (released ? '已定稿' : '草稿')}
+            </span>
             <IconChevronRight size={16} />
           </button>
         )

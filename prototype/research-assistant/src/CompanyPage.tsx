@@ -1,3 +1,5 @@
+import { live } from './deskApi'
+import { MarketSource, DeskTracking } from './deskTracking'
 import { StudyHistory, StudyOverview } from './PersonalViews'
 import { frameworkFor } from './personal'
 import { OriginalView } from './viewer/OriginalView'
@@ -23,7 +25,9 @@ import {
   IconPencil,
   IconReportAnalytics,
 } from '@tabler/icons-react'
-import { sections, type Company } from './board'
+import { sections, studyCategory, verifiedStudies, type Company } from './board'
+import { DeskDelivery } from './DeskDelivery'
+import type { Finding } from './types'
 import { activeWatch, endDate, dateLabel, quantity, currentRelease, watchName } from './core'
 import { DocIcon } from './Navigation'
 import { CompanyIcon } from './CompanyIcon'
@@ -69,6 +73,90 @@ function MaterialList({ c, short = false }: { c: Company; short?: boolean }) {
   )
 }
 
+function findingStatus(f: Finding) {
+  if (!f.run) return f.kind === 'saved' || f.files.length ? '资料归档' : '操作记录'
+  const status = {
+    queue: '等待处理',
+    pending: '研究中',
+    completed: '已核验',
+    failed: '未完成',
+    partial: '未通过核验',
+    stopped: '已停止',
+  }
+  return studyCategory(f) + ' · ' + status[f.run.phase]
+}
+
+function Result({ item, full = false }: { item: Finding; full?: boolean }) {
+  const { continueFrom } = useDesk()
+  const long = !full && item.answer.length > 350
+  return (
+    <>
+      <h3>{item.title.length > 100 ? item.title.slice(0, 100) + '…' : item.title || item.question}</h3>
+      <small>
+        {dateLabel(item.at)} · {findingStatus(item)}
+      </small>
+      <p style={{ whiteSpace: 'pre-wrap' }}>{long ? item.answer.slice(0, 350) + '…' : item.answer}</p>
+      <DeskDelivery item={item} />
+      <button className="text-link mt" onClick={() => continueFrom(item)}>
+        {long ? '查看完整分析' : '回到对话'} <IconArrowUpRight size={14} />
+      </button>
+    </>
+  )
+}
+
+function InvestmentFramework({ c }: { c: Company }) {
+  const { receive, openCompany, storeOnly, selected, excluded, revealAgent, notify, continueFrom } = useDesk()
+  const { framework, preparing } = verifiedStudies(c.studies)
+  const latest = c.studies.find((f) => f.run && f.subjects.length === 1 && studyCategory(f) === '投资框架')
+  function ask() {
+    if (preparing) return continueFrom(preparing)
+    if (storeOnly || selected.length || excluded.length) {
+      revealAgent()
+      notify('请先处理助理输入框中已选资料、排除项或只保存设置，避免误用其他资料。')
+      return
+    }
+    receive(
+      '请为「' +
+        c.name +
+        '」整理投资框架。结合现有资料，分别说明商业模式和盈利驱动、关键判断与反面证据、需要持续跟踪的指标和判断失效的条件。标注资料日期与原文位置，把已披露事实、假设和待核实事项分开，缺少依据时明确说明。',
+    )
+  }
+  return (
+    <>
+      <section className="company-brief">
+        <div className="block-title">
+          <h2>投资框架</h2>
+          <button onClick={ask}>
+            {preparing ? '查看整理进度' : '整理投资框架'} <IconSparkles size={15} />
+          </button>
+        </div>
+        {latest && latest !== framework && (
+          <button className="text-link mt" onClick={() => continueFrom(latest)}>
+            最近一次 · {findingStatus(latest)} · 查看记录 <IconArrowUpRight size={14} />
+          </button>
+        )}
+        {framework ? (
+          <Result item={framework} full />
+        ) : (
+          <p>尚无已核验的投资框架。整理时会使用当前公司的资料，并按你的研究偏好分析。</p>
+        )}
+      </section>
+      <section>
+        <div className="block-title">
+          <h2>相关资料</h2>
+          <button onClick={() => openCompany(c.name, 'sources')}>
+            查看全部 <IconChevronRight size={15} />
+          </button>
+        </div>
+        <MaterialList c={c} short />
+      </section>
+      <button className="text-link" onClick={() => openCompany(c.name, 'history')}>
+        查看研究历程 <IconChevronRight size={15} />
+      </button>
+    </>
+  )
+}
+
 function History({ c, short = false }: { c: Company; short?: boolean }) {
   const { open, continueFrom } = useDesk()
   return (
@@ -79,7 +167,8 @@ function History({ c, short = false }: { c: Company; short?: boolean }) {
           <div>
             <h3>{f.question || f.title}</h3>
             <p>
-              {f.subjects.join('、')} · {f.answer}
+              {f.subjects.join('、')} · {live ? findingStatus(f) : f.answer}
+              {live && f.run?.phase === 'completed' && ' · ' + f.answer}
             </p>
           </div>
           <span className="detail">{dateLabel(f.at)}</span>
@@ -117,9 +206,11 @@ function History({ c, short = false }: { c: Company; short?: boolean }) {
 function Figures({ c }: { c: Company }) {
   const { seeSource, openCompany } = useDesk()
   const series = seriesFor(c)
-  const details = c.studies.flatMap((s) => s.rows).filter((row) => row.name === c.name)
-  const tables = c.docs.filter((d) => d.rows?.length)
-  const report = c.docs.find((d) => d.ref === 'cxmt-snapshot-0')
+  const details = (live ? verifiedStudies(c.studies).completed : c.studies)
+    .flatMap((s) => s.rows)
+    .filter((row) => row.name === c.name)
+  const tables = (live ? c.materials : c.docs).filter((d) => d.rows?.length)
+  const report = !live && c.docs.find((d) => d.ref === 'cxmt-snapshot-0')
   return (
     <>
       {series && (
@@ -209,12 +300,15 @@ function Figures({ c }: { c: Company }) {
 function CompanyBody({ c }: { c: Company }) {
   const { route, open, openCompany, show, continueFrom } = useDesk()
   const p = c.owner
-  const latest = c.studies[0]
+  const { latest: verified, valuation, research } = verifiedStudies(c.studies)
+  const latest = live ? verified : c.studies[0]
   const focus = latest && (!latest.demo || !c.primary) ? latest : undefined
   const summary = c.summary
   const section = route.section
   const series = seriesFor(c)
-  const checks = questions(p.draft).filter((_, i) => !p.draft.checked?.includes(i))
+  const checks = (live && !p.past.length && !p.draft.body.trim() ? [] : questions(p.draft)).filter(
+    (_, i) => !p.draft.checked?.includes(i),
+  )
   const watches = c.related.flatMap((item) =>
     item.watches
       .filter((w) => !item.subjects || item.subjects.length === 1 || w.metric.startsWith(c.name + ' · '))
@@ -274,6 +368,7 @@ function CompanyBody({ c }: { c: Company }) {
     )
   if (section === 'financials') return <Figures c={c} />
   const local = latestWorkbook(c.primary)
+  if (live && section === 'thesis') return <InvestmentFramework c={c} />
   if (section === 'thesis')
     return (
       <>
@@ -310,16 +405,22 @@ function CompanyBody({ c }: { c: Company }) {
         <div className="block-title">
           <h2>
             <IconSparkles />
-            {focus ? '最近分析' : '当前判断'}
+            {live ? (verified ? '最新已核验研究' : '公司研究') : focus ? '最近分析' : '当前判断'}
           </h2>
           <button onClick={() => tab('thesis')}>
             投资框架
             <IconChevronRight />
           </button>
         </div>
-        <h3>{c.title}</h3>
-        <p>{summary}</p>
-        {focus && (
+        {live && verified ? (
+          <Result item={verified} />
+        ) : (
+          <>
+            <h3>{c.title}</h3>
+            <p>{summary}</p>
+          </>
+        )}
+        {!live && focus && (
           <button className="text-link" onClick={() => continueFrom(focus)}>
             回看分析 <IconArrowUpRight size={14} />
           </button>
@@ -331,13 +432,26 @@ function CompanyBody({ c }: { c: Company }) {
           </div>
         )}
       </section>
+      {live &&
+        [research, valuation].map(
+          (item) =>
+            item &&
+            item !== verified && (
+              <section key={item.id}>
+                <h2>{studyCategory(item)}</h2>
+                <Result item={item} />
+              </section>
+            ),
+        )}
       <section>
         <div className="block-title">
-          <h2>关键指标与跟踪</h2>
-          <button onClick={() => show('watch', { owner: p.id })}>
-            <IconBell />
-            添加跟踪
-          </button>
+          <h2>{live ? '数据与依据' : '关键指标与跟踪'}</h2>
+          {!live && (
+            <button onClick={() => show('watch', { owner: p.id })}>
+              <IconBell />
+              添加跟踪
+            </button>
+          )}
         </div>
         {local?.imported && (
           <button className="list-row" onClick={() => tab('valuation')}>
@@ -363,20 +477,36 @@ function CompanyBody({ c }: { c: Company }) {
             <IconChevronRight size={16} />
           </button>
         )}
-        {watches.map(({ item, w }) => (
-          <button key={w.id} className="list-row" onClick={() => open(item, 'follow', { watchId: w.id })}>
-            <IconBell />
+        {!live &&
+          watches.map(({ item, w }) => (
+            <button key={w.id} className="list-row" onClick={() => open(item, 'follow', { watchId: w.id })}>
+              <IconBell />
+              <div>
+                <h3>{watchName(w)}</h3>
+                <p>
+                  {w.frequency}检查 ·{' '}
+                  {activeWatch(w) ? '模拟跟踪' : endDate(w) <= Date.now() ? '已到期' : '已暂停'}
+                </p>
+              </div>
+              <IconChevronRight />
+            </button>
+          ))}
+        {live && !local && c.materials.some((d) => d.rows?.length) && (
+          <button className="list-row" onClick={() => tab('financials')}>
+            <IconReportAnalytics />
             <div>
-              <h3>{watchName(w)}</h3>
+              <h3>附件中的表格</h3>
               <p>
-                {w.frequency}检查 ·{' '}
-                {activeWatch(w) ? '模拟跟踪' : endDate(w) <= Date.now() ? '已到期' : '已暂停'}
+                {c.materials
+                  .filter((d) => d.rows?.length)
+                  .map((d) => d.name)
+                  .join('、')}
               </p>
             </div>
             <IconChevronRight />
           </button>
-        ))}
-        {!series && !local && !watches.length && (
+        )}
+        {!series && !local && !watches.length && (!live || !c.materials.some((d) => d.rows?.length)) && (
           <button className="text-link" onClick={() => tab('financials')}>
             从原始资料核对指标 <IconArrowRight size={15} />
           </button>
@@ -464,14 +594,16 @@ export function CompanyPage() {
       ) : (
         <div className="profile-body">
           {route.section === 'overview' && <MarketOverview key={c.name} c={c} />}
+          {live && route.section === 'overview' && <MarketSource key={c.name} company={c} />}
           <CompanyBody c={c} />
+          {live && route.section === 'overview' && <DeskTracking company={c.name} tab="rules" />}
         </div>
       )}
     </main>
   )
 }
 export function Directory() {
-  const { listedFirms, removedFirms, openCompany, changeMembership } = useDesk()
+  const { listedFirms, removedFirms, openCompany, changeMembership, addSubject } = useDesk()
   const [filter, setFilter] = useState('')
   const [deleted, setDeleted] = useState(false)
   const viewingDeleted = deleted && removedFirms.length > 0
@@ -490,6 +622,11 @@ export function Directory() {
       <div className="headline">
         <div className="company-tools">
           <h1>研究标的</h1>
+          {live && (
+            <button className="text-link" onClick={addSubject}>
+              添加标的
+            </button>
+          )}
           {removedFirms.length > 0 && (
             <button
               className="deleted-toggle"

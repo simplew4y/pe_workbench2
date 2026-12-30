@@ -2,7 +2,7 @@ import { unzipSync, zipSync, strToU8 } from 'fflate'
 import { evaluateBook, point, rectangle } from './formula.ts'
 import type { RawCell } from './formula.ts'
 import { period } from './edits.ts'
-import type { Case, Inputs, Change, Notice, Result } from '../api.ts'
+import type { Case, Inputs, Change, Notice, Result, BookLedger } from '../api.ts'
 
 function nodes(root: Document | Element, name: string) {
   return Array.from(root.getElementsByTagNameNS('*', name))
@@ -178,9 +178,10 @@ export async function readBook(file: File) {
   return { id, title: file.name, sheets, cells, engine, initial, original, goal, parts }
 }
 
-export type Book = Awaited<ReturnType<typeof readBook>>
+export type Book = Awaited<ReturnType<typeof readBook>> & { ledger?: BookLedger }
 
 export function modelId(book: Book, notice?: Notice) {
+  if (book.ledger) return book.ledger.id
   return (
     book.id +
     (notice
@@ -263,13 +264,14 @@ export function makeCase(book: Book, goal: string, changes: Change[], notice?: N
   }
   return {
     id,
+    ledger: book.ledger,
     title,
     initial,
     changes,
     calculate,
     goal,
     noticeId: notice?.id,
-    name: notice?.name ?? title,
+    name: notice?.name ?? (book.ledger?.scope || title),
     code: notice?.code ?? '',
     period: notice?.period ?? '本机工作簿',
     currency: target?.percent

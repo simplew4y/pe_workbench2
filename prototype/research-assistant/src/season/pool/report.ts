@@ -157,3 +157,28 @@ export function message(entry: Alert, channel: string) {
     '触发于 ' + new Date(at).toLocaleString('zh-CN') + '，请复核毛利率及估值假设。',
   ].join('\n')
 }
+
+export function eligible(row: Report) {
+  return row.triggered && !!row.notice.facts.length && !row.conflicts.length && !row.error
+}
+
+// Order by fiscal period, not import order. Annual, Q4 and H2 filings can
+// share an end date but do not describe the same measurement window.
+export function latestFiling(rows: Report[], issuer: string, codes: string[] = []) {
+  const reports = rows.filter((item) => !item.demo && item.name === issuer)
+  if (!reports.length) return { reason: '请补充这家公司的公告或财报，填写报告期后导入核对。' }
+  if (new Set([...codes, ...reports.map((r) => r.code)].filter(Boolean)).size > 1)
+    return { reason: '公司代码不唯一，请核对代码和报告期，再选择公告。' }
+  const dates = reports.map((r) => {
+    const period = /^(\d{4})(?:Q([1-4])|H([12]))?$/.exec(r.period)
+    return period && Number(period[1]) * 4 + (Number(period[2]) || Number(period[3]) * 2 || 4)
+  })
+  const newest = Math.max(...dates.map((date) => date ?? 0))
+  const matches = reports.filter((_, index) => dates[index] === newest)
+  if (dates.includes(null) || matches.length !== 1)
+    return { reason: '无法确定唯一的最新报告期，请从已核对的公告中选择。' }
+  const current = matches[0]
+  if (!eligible(current))
+    return { reason: current.period + ' 资料尚未通过核对，请检查披露、冲突和三表差额。', current }
+  return { current, ready: current }
+}

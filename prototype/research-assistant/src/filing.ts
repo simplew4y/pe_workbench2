@@ -71,7 +71,7 @@ export function moveFile(state: State, ref: string, from: string, to: string, at
   return setFiling(state, ref, { companies, at })
 }
 
-export function fileGroups(state: State, filter = '全部', query = '') {
+export function fileGroups(state: State, filter = '全部', query = '', hits?: ReadonlyMap<string, unknown>) {
   const docs = [...originals(state).values()]
   const groups = new Map<string, Evidence[]>()
   for (const name of destinations(state, docs)) groups.set(name, [])
@@ -87,6 +87,7 @@ export function fileGroups(state: State, filter = '全部', query = '') {
     const names = filedUnder(state, doc)
     const matched =
       !needle ||
+      hits?.has(doc.ref!) ||
       [doc.name, doc.text, doc.location, ...originalsFor(doc).map((f) => f.name)].some((v) =>
         v.toLowerCase().includes(needle),
       )
