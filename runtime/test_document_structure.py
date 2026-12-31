@@ -59,6 +59,20 @@ class NavigationTests(unittest.TestCase):
                               "开篇", choices, "总结"], [], norm)
             self.assertNotIn(3, nav.headings)
 
+    def test_amount_rows_respect_scope_and_page_boundary(self):
+        nav = Navigation(["合并利润表", "营业成本    10.5    9.6\n母公司利润表\n营业成本   15   14",
+                          "营业成本    12    9"], [], norm)
+        self.assertEqual(nav.row_hint(2, "合并营业成本")[-1], 0)
+        self.assertEqual(nav.row_hint(2, "母公司营业成本")[-1], 2)
+        self.assertIsNone(nav.row_hint(3, "合并营业成本"))
+        self.assertIsNone(nav.row_hint(2, "合并营业收入"))
+
+    def test_amount_rows_are_not_bookmark_evidence(self):
+        nav = Navigation(["合并利润表", "其他事项", "营业成本    99    12"],
+                         [[1, "其他事项", 2]], norm)
+        self.assertIsNone(nav.row_hint(3, "合并营业成本"))
+        self.assertIsNone(nav.match(3, ["营业成本"]))
+
 
 if __name__ == "__main__":
     unittest.main()

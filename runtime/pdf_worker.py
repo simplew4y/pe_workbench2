@@ -137,7 +137,9 @@ def read(req):
             raw = doc[item["page"] - 1].get_text("text", sort=True)
             lines = [normal(x) for x in raw.splitlines()]
             heading = nav.match(item["page"], item["terms"])
-            focus = [heading.line] if heading else []
+            focus = item.get("focus", [])
+            if heading and heading.line not in focus:
+                focus.append(heading.line)
             for term in item["terms"]:
                 line = next((i for i,s in enumerate(lines) if term in s), None)
                 if line is not None and line not in focus:

@@ -5,9 +5,9 @@ navigation separate from the page text, table coordinates and fact receipts.
 """
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 import math
-from dataclasses import dataclass
 import re
 
 _LIST_TITLE = re.compile(r"^(?:目录|目次|索引|(?:tableof)?contents|index|目录及释义)$")
@@ -94,6 +94,7 @@ class Navigation:
         # Index only short lines. The PDF text is already in reading order.
         self.headings = defaultdict(list)
         self.contents = set()
+        self.rows = defaultdict(list)
         self._body = defaultdict(list)
         self._listed = []
         self._norm = normalize
@@ -126,6 +127,11 @@ class Navigation:
                 continue
             if not re.search(r"[a-z\u3400-\u9fff]", norm):
                 continue
+            # Numeric rows are retrieval cues only. Never synthesize a cell
+            # or carry financial scope into any verification receipt.
+            label_row = re.match(r"(.{2,48}?)\s+[-+(（−]?\d[\d,，.]*%?\s+[-+(（−]?\d", title)
+            if label_row and len(self.rows[page]) < 100:
+                self.rows[page].append((i, self._norm(label_row[1])))
             row = _ENTRY.fullmatch(line)
             if row:
                 name = self._norm(row[1])
@@ -137,7 +143,7 @@ class Navigation:
         if len(rows) >= 2 and (label or sum(bool(_LABEL.match(s)) for _, s in rows) >= 3):
             entries.update(i for i, _ in rows)
             self._listed.extend((page, s) for _, s in rows)
-            if len(rows) * 2 >= len(lines) and not long_body:
+            if len(rows) * 2 >= len(lines) and not long_body and not self.rows.get(page):
                 self.contents.add(page)
         for i, title, norm in lines:
             if i in entries or len(norm) < 2:
@@ -206,6 +212,41 @@ class Navigation:
         for key in sorted(used):
             h = used[key]
             self.headings[h.page].append(h)
+
+    def row_hint(self, page, query):
+        """Rank actual rows above incidental mentions; permit short continuations."""
+        if not self.rows.get(page) or page in self.contents:
+            return None
+        # A column heading at the foot of the previous page can be followed
+        # by amounts on the next one. Reset at a different section.
+        statement = None
+        for prior in (page-2, page-1):
+            if self.headings.get(prior):
+                statement = self.headings[prior][-1]
+        here = iter(self.headings.get(page, ()))
+        nxt = next(here, None)
+        best = None
+        for line, label in self.rows[page]:
+            while nxt and nxt.line < line:
+                statement = nxt
+                nxt = next(here, None)
+            if not statement or not _STATEMENT.fullmatch(_SIMPLE.sub("", statement.norm)):
+                continue
+            term = re.sub(r"^(?:[（(]?\d+[）).、]|[一二三四五六七八九十]+、|其中[:：]|加[:：]|减[:：])+", "", label)
+            if not (2 <= len(term) <= 40 and term in query and re.search(r"[a-z\u3400-\u9fff]", term)):
+                continue
+            parent = re.search(r"母公司|个别|parentcompany", statement.norm)
+            group = re.search(r"合并|综合|consolidated", statement.norm)
+            ask_parent = re.search(r"母公司(?!股东|所有者)|个别|parentcompany", query)
+            ask_group = re.search(r"合并|综合|consolidated", query)
+            if (ask_group and not ask_parent and parent) or (ask_parent and not ask_group and group):
+                continue
+            # No forced default scope. Reward an explicit request more.
+            multiplier = 1.85 if (ask_group and group) or (ask_parent and parent) else 1.35
+            hint = (multiplier, len(term), term, line)
+            if not best or hint[:2] > best[:2]:
+                best = hint
+        return best
 
     def outline(self):
         result = []

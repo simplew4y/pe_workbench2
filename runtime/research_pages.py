@@ -90,6 +90,7 @@ def select_pages(query, pages, limit, nav=None):
         topics = [["经营情况","业务回顾","主要会计数据","业绩摘要","财务摘要","financialhighlights"]]
     grams = sorted(_features(query, pages), key=lambda g: -g[1])[:36]
     candidates = {}
+    row_lines = {}
     # Early sections of long filings typically discuss operations, whereas
     # the notes are useful for reconciliations and transaction details.
     broad = re.search("框架|概述|概括|总结|驱动|业务|经营情况",query)
@@ -116,6 +117,11 @@ def select_pages(query, pages, limit, nav=None):
                 title = re.sub(r"^\d+[、.]", "", h.norm)
                 if len(title) >= 4 and (title in query or (len(query) >= 4 and query in title)):
                     matches[("heading", title)] = (h.norm, 55.)
+        hint = nav.row_hint(page, query) if nav else None
+        if hint:
+            factor, _, term, line = hint
+            matches[("row", term)] = (term, 10.)
+            row_lines[page] = line
         if not matches and page not in explicit:
             continue
         weight = .48 if "目录" in text[:100] or text.count("....")>8 else 1
@@ -126,6 +132,8 @@ def select_pages(query, pages, limit, nav=None):
         if broad and page <= max(20, len(pages)*.24):
             weight *= 1.35
         weight *= period_weight(query,text)
+        if hint:
+            weight *= factor
         if re.search("品牌|矩阵|爆款|ip|依赖",query) and re.search("按品牌|按ip|艺术家ip|品牌收入|ip收入|授权ip|licensedip",text) and text.count("%")>=4:
             matches["brand_breakdown"]=("收入",13.)
         if re.search("分红|派息|股息|股利",query) and re.search(r"每(?:10|十)股派|每股派息",text):
@@ -176,7 +184,10 @@ def select_pages(query, pages, limit, nav=None):
         matches,_ = candidates.pop(best)
         seen.update(matches.keys())
         cues = [t for t,_ in sorted(matches.values(),key=lambda x:-x[1])]
-        selected.append({"page":best,"terms":list(dict.fromkeys(cues))[:8]})
+        item = {"page":best,"terms":list(dict.fromkeys(cues))[:8]}
+        if best in row_lines:
+            item["focus"] = [row_lines[best]]
+        selected.append(item)
     if not selected and any(pages):
         selected=[{"page":next(i for i,p in enumerate(pages,1) if p),"terms":[]}]
     return selected
