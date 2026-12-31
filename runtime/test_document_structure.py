@@ -39,6 +39,26 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual([r[2] for r in nav.outline()], [1, 2])
         self.assertIsNone(nav.match(2, ["合并"]))
 
+    def test_one_ocr_error_is_confined_between_known_neighbours(self):
+        nav = Navigation(["目录\n行业分析……2\n市场价格波动情况……3\n审计报告……5",
+                          "市场价格波功情况", "行业分析", "市场价格波功情况", "审计报告"], [], norm)
+        self.assertEqual(nav.headings[4][0].source, "fuzzy")
+        self.assertEqual(nav.headings[4][0].title, "市场价格波功情况")
+        self.assertNotIn(2, nav.headings)
+
+    def test_repeated_titles_can_be_disambiguated_by_order(self):
+        nav = Navigation(["Index\nOpening .... 2\nOverview .... 3\nClosing .... 4",
+                          "Opening", "Overview", "Closing", "Overview"], [], norm)
+        self.assertEqual(nav.headings[3][0].source, "window")
+        self.assertNotIn(5, nav.headings)
+
+    def test_nearby_periods_and_ambiguous_edits_are_rejected(self):
+        for choices in ["2023年经营成果与管理层分析",
+                        "2024年经营成果与管里层分析\n2024年经营成果与管里层分析"]:
+            nav = Navigation(["目录\n开篇……2\n2024年经营成果与管理层分析……3\n总结……5",
+                              "开篇", choices, "总结"], [], norm)
+            self.assertNotIn(3, nav.headings)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,10 @@
 Page labels in a contents list are hints, never physical addresses. Keep
 navigation separate from the page text, table coordinates and fact receipts.
 """
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
+import math
 from dataclasses import dataclass
 import re
 
@@ -31,6 +34,51 @@ def _depth(s):
     return min(6, 1 + m[1].count(".")) if m else 1
 
 
+
+def _grams(text):
+    # Character bigrams also work for Chinese and OCR-damaged word breaks.
+    return Counter(text[i:i+2] for i in range(len(text)-1))
+
+
+def _fuzzy(name, candidates):
+    """BM25 on the open interval between two confirmed neighbours only."""
+    key = _key(name)
+    if len(key) < 7 or len(candidates) > 450:
+        return None
+    query = _grams(key)
+    matches = []
+    df = Counter()
+    for row in candidates:
+        body = _key(row[3])
+        if abs(len(key)-len(body)) > len(key) * .25:
+            continue
+        # Do not blur years, section numbers or accounting scopes.
+        if re.findall(r"item\d+[a-z]?|part[ivx]+|\d+", name) != re.findall(r"item\d+[a-z]?|part[ivx]+|\d+", row[3]):
+            continue
+        if any((s in key) != (s in body) for s in ("母公司", "合并", "parentcompany", "consolidated")):
+            continue
+        doc = _grams(body)
+        df.update(doc.keys())
+        matches.append((row, body, doc))
+    if not matches:
+        return None
+    n = len(matches)
+    avg = sum(len(body)-1 for _, body, _ in matches) / n
+    rank = []
+    for row, body, doc in matches:
+        k = 1.2 * (.25 + .75 * (len(body)-1)/avg)
+        score = sum(math.log((n+1)/(df[t]+.5)) * doc[t] * 2.2 / (doc[t]+k)
+                    for t in query if t in doc)
+        rank.append((score, row, body))
+    rank.sort(key=lambda x: -x[0])
+    score, row, body = rank[0]
+    if len(rank) > 1 and score <= rank[1][0] * 1.25:
+        return None
+    if score > 0 and SequenceMatcher(None, key, body).ratio() >= .875:
+        return row
+    return None
+
+
 @dataclass(frozen=True)
 class Heading:
     page: int
@@ -46,7 +94,6 @@ class Navigation:
         # Index only short lines. The PDF text is already in reading order.
         self.headings = defaultdict(list)
         self.contents = set()
-        self.entries = set()
         self._body = defaultdict(list)
         self._listed = []
         self._norm = normalize
@@ -58,14 +105,20 @@ class Navigation:
 
     def _scan(self, page, raw):
         lines = []
+        entries = set()
+        long_body = False
         rows = []
         label = False
         for i, line in enumerate(raw.splitlines()):
             line = line.strip()
-            if not line or len(line) > 512:
+            if len(line) > 512:
+                long_body = True
+                continue
+            if not line:
                 continue
             title = " ".join(line.split())
             if len(title) > 140:
+                long_body = True
                 continue
             norm = self._norm(title)
             if _LIST_TITLE.fullmatch(norm):
@@ -82,12 +135,12 @@ class Navigation:
             lines.append((i, title, norm))
         # A repeated "Table of Contents" link alone is a running header.
         if len(rows) >= 2 and (label or sum(bool(_LABEL.match(s)) for _, s in rows) >= 3):
-            self.entries.update((page, i) for i, _ in rows)
+            entries.update(i for i, _ in rows)
             self._listed.extend((page, s) for _, s in rows)
-            if len(rows) * 2 >= len(lines) and not any(len(l.strip()) > 140 for l in raw.splitlines() if len(l.split()) > 3):
+            if len(rows) * 2 >= len(lines) and not long_body:
                 self.contents.add(page)
         for i, title, norm in lines:
-            if (page, i) in self.entries or len(norm) < 2:
+            if i in entries or len(norm) < 2:
                 continue
             key = _key(norm)
             if key:
@@ -106,14 +159,45 @@ class Navigation:
             key = _key(self._norm(title))
             # A stale or off-by-one bookmark must not confer credibility.
             hits = [r for r in self._body.get(key, ()) if r[0] == page]
-            if len(hits) == 1:
+            if len(hits) == 1 and page not in self.contents:
                 add(hits[0], max(1, min(level, 8)), "bookmark")
 
-        for origin, name in self._listed:
+        # Preserve the identity of repeated titles, e.g. "Overview" in two
+        # different chapters. Resolve them only inside *their own* interval.
+        exact = {}
+        for j, (origin, name) in enumerate(self._listed):
             hits = [r for r in self._body.get(_key(name), ()) if r[0] >= origin]
             if len(hits) == 1:
+                exact[j] = hits[0]
                 add(hits[0], _depth(name), "contents")
 
+        if 2 <= len(exact) < len(self._listed):
+            ordered = sorted(row for group in self._body.values() for row in group)
+            positions = [r[:2] for r in ordered]
+            indices = list(exact)
+            for left, right in zip(indices, indices[1:]):
+                if right-left < 2 or right-left > 20:
+                    continue
+                lower, upper = exact[left][:2], exact[right][:2]
+                if lower >= upper or upper[0] - lower[0] > 40:
+                    continue
+                start, stop = bisect_right(positions, lower), bisect_left(positions, upper)
+                if stop-start > 1600:
+                    continue
+                for j in range(left+1, right):
+                    origin, name = self._listed[j]
+                    window = [r for r in ordered[start:stop] if r[0] >= origin
+                              and r[0] not in self.contents and r[:2] not in used]
+                    same = [r for r in window if _key(name) == _key(r[3])]
+                    if len(same) == 1:
+                        hit = same[0]
+                    elif not same:
+                        hit = _fuzzy(name, window)
+                    else:
+                        hit = None
+                    if hit:
+                        add(hit, _depth(name), "window" if same else "fuzzy")
+                        start = bisect_right(positions, hit[:2])
         for group in self._body.values():
             for row in group:
                 norm = _SIMPLE.sub("", row[3])
