@@ -89,6 +89,12 @@ class Heading:
     source: str
 
 
+# Keep navigation work bounded on oversized or pathological PDFs. Text
+# indexing continues for the rest of the document.
+_MAX_LINES = 65_000
+_MAX_ENTRIES = 1200
+
+
 class Navigation:
     def __init__(self, pages, bookmarks, normalize):
         # Index only short lines. The PDF text is already in reading order.
@@ -98,9 +104,17 @@ class Navigation:
         self._body = defaultdict(list)
         self._listed = []
         self._norm = normalize
+        remaining = _MAX_LINES
         for p, raw in enumerate(pages, 1):
-            self._scan(p, raw)
-        self._align(bookmarks)
+            if remaining < 0:
+                continue
+            remaining -= raw.count("\n") + 1
+            if remaining >= 0:
+                self._scan(p, raw)
+        # Never infer that a heading is unique from a truncated search.
+        if remaining < 0:
+            self._listed.clear()
+        self._align(bookmarks[:2000])
         self._body.clear()
         self._listed.clear()
 
@@ -121,11 +135,11 @@ class Navigation:
             if len(title) > 140:
                 long_body = True
                 continue
+            if not re.search(r"[A-Za-z\u3400-\u9fff]", title):
+                continue
             norm = self._norm(title)
             if _LIST_TITLE.fullmatch(norm):
                 label = True
-                continue
-            if not re.search(r"[a-z\u3400-\u9fff]", norm):
                 continue
             # Numeric rows are retrieval cues only. Never synthesize a cell
             # or carry financial scope into any verification receipt.
@@ -142,7 +156,8 @@ class Navigation:
         # A repeated "Table of Contents" link alone is a running header.
         if len(rows) >= 2 and (label or sum(bool(_LABEL.match(s)) for _, s in rows) >= 3):
             entries.update(i for i, _ in rows)
-            self._listed.extend((page, s) for _, s in rows)
+            room = _MAX_ENTRIES - len(self._listed)
+            self._listed.extend((page, s) for _, s in rows[:room])
             if len(rows) * 2 >= len(lines) and not long_body and not self.rows.get(page):
                 self.contents.add(page)
         for i, title, norm in lines:
@@ -160,7 +175,9 @@ class Navigation:
             self.contents.discard(p)
 
         for level, title, page in bookmarks:
-            if page <= 0 or not title or len(title) > 180:
+            if not isinstance(page, int) or not isinstance(level, int) or page <= 0:
+                continue
+            if not isinstance(title, str) or not title or len(title) > 180:
                 continue
             key = _key(self._norm(title))
             # A stale or off-by-one bookmark must not confer credibility.
@@ -173,7 +190,7 @@ class Navigation:
         exact = {}
         for j, (origin, name) in enumerate(self._listed):
             hits = [r for r in self._body.get(_key(name), ()) if r[0] >= origin]
-            if len(hits) == 1:
+            if len(hits) == 1 and (hits[0][0] == origin or hits[0][0] not in self.contents):
                 exact[j] = hits[0]
                 add(hits[0], _depth(name), "contents")
 

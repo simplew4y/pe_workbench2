@@ -73,6 +73,22 @@ class NavigationTests(unittest.TestCase):
         self.assertIsNone(nav.row_hint(3, "合并营业成本"))
         self.assertIsNone(nav.match(3, ["营业成本"]))
 
+    def test_budget_exhaustion_does_not_certify_a_partial_match(self):
+        from unittest.mock import patch
+        with patch("document_structure._MAX_LINES", 4):
+            nav = Navigation(["目录\n经营分析……2\n管理报告……3", "经营分析", "经营分析"], [], norm)
+        self.assertEqual(nav.outline(), [])
+
+    def test_row_selection_keeps_explicit_pages_and_line_numbers(self):
+        from research_pages import select_pages
+        lines = ["合并资产负债表\n存货   300    200", "母公司资产负债表\n存货   200    100"]
+        nav = Navigation(lines, [], norm)
+        pages = [norm(x) for x in lines]
+        parent = select_pages("母公司存货是多少", pages, 1, nav)[0]
+        self.assertEqual((parent["page"], parent["focus"]), (2, [1]))
+        first = select_pages("第1页的母公司存货是多少", pages, 1, nav)[0]
+        self.assertEqual(first["page"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

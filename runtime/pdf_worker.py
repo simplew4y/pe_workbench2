@@ -22,14 +22,18 @@ def normal(text):
 def document(file):
     return pymupdf.open(file)
 
+def native_outline(doc):
+    try:
+        return doc.get_toc()
+    except (RuntimeError, ValueError, TypeError, IndexError):
+        return []
+
+
 @lru_cache(maxsize=12)
 def catalog(file):
     """Extract text once on first retrieval. Direct page reads remain lazy."""
     doc = document(file)
-    try:
-        bookmarks = doc.get_toc()
-    except (RuntimeError, ValueError, TypeError):
-        bookmarks = []
+    bookmarks = native_outline(doc)
     pages = []
 
     def source():
@@ -114,13 +118,20 @@ def read(req):
     file, mode = req["blob"], req["mode"]
     doc = document(file)
     if mode == "overview":
-        return {"pages": len(doc), "title": doc.metadata.get("title"), "outline": catalog(file)[1].outline()}
+        outline = catalog(file)[1].outline()
+        if not outline:
+            # Retain navigation for scans and bookmarks that paraphrase the
+            # title. Unconfirmed targets never influence search or ranking.
+            return {"pages": len(doc), "title": doc.metadata.get("title"),
+                    "outline": native_outline(doc)[:110], "outline_source": "native_unchecked"}
+        return {"pages": len(doc), "title": doc.metadata.get("title"),
+                "outline": outline, "outline_source": "body_headings"}
     if mode == "summary":
         stats = []
         for page in doc:
             length = len(page.get_text("text", sort=True).strip())
             stats.append({"page": page.number + 1, "chars": length, "scanned": length == 0})
-        return {"pages": len(doc), "title": doc.metadata.get("title"), "outline": doc.get_toc()[:110],
+        return {"pages": len(doc), "title": doc.metadata.get("title"), "outline": native_outline(doc)[:110],
                 "pageStats": stats, "chars": sum(p["chars"] for p in stats),
                 "scannedPages": sum(p["scanned"] for p in stats)}
     if mode == "locate":
