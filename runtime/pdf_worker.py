@@ -8,6 +8,7 @@ import pymupdf
 from opencc import OpenCC
 from table_cells import bind_table, report_identity
 from research_pages import period_cues, select_pages
+from document_structure import Navigation
 
 converter = OpenCC("t2s")
 @lru_cache(maxsize=1)
@@ -22,9 +23,36 @@ def document(file):
     return pymupdf.open(file)
 
 @lru_cache(maxsize=12)
-def index(file):
+def catalog(file):
+    """Extract text once on first retrieval. Direct page reads remain lazy."""
     doc = document(file)
-    return [normal(p.get_text("text",sort=True)) for p in doc]
+    try:
+        bookmarks = doc.get_toc()
+    except (RuntimeError, ValueError, TypeError):
+        bookmarks = []
+    pages = []
+
+    def source():
+        for page in doc:
+            raw = page.get_text("text", sort=True)
+            pages.append(normal(raw))
+            yield raw
+
+    stream = source()
+    try:
+        nav = Navigation(stream, bookmarks, normal)
+    except (RuntimeError, ValueError, TypeError, IndexError):
+        # Broken outlines cannot block ordinary keyword retrieval.
+        for _ in stream:
+            pass
+        if len(pages) != len(doc):
+            raise
+        nav = Navigation([], [], normal)
+    return pages, nav
+
+
+def index(file):
+    return catalog(file)[0]
 
 def wrapped_rows(text, tables):
     """Map a wrapped row to its ORIGINAL physical lines, never infer a name
@@ -86,7 +114,7 @@ def read(req):
     file, mode = req["blob"], req["mode"]
     doc = document(file)
     if mode == "overview":
-        return {"pages": len(doc), "title": doc.metadata.get("title"), "outline": doc.get_toc()[:110]}
+        return {"pages": len(doc), "title": doc.metadata.get("title"), "outline": catalog(file)[1].outline()}
     if mode == "summary":
         stats = []
         for page in doc:
@@ -97,7 +125,8 @@ def read(req):
                 "scannedPages": sum(p["scanned"] for p in stats)}
     if mode == "locate":
         indexed = index(file)
-        selection = select_pages(normal(req["question"]), indexed, req["count"])
+        nav = catalog(file)[1]
+        selection = select_pages(normal(req["question"]), indexed, req["count"], nav)
         if not selection and indexed and not any(indexed):
             # No ranked hit exists. Read a physical page solely to diagnose
             # the lack of extractable text before answering the user.
@@ -107,7 +136,8 @@ def read(req):
             # physical-page read. Preserve the original script for quotations.
             raw = doc[item["page"] - 1].get_text("text", sort=True)
             lines = [normal(x) for x in raw.splitlines()]
-            focus = []
+            heading = nav.match(item["page"], item["terms"])
+            focus = [heading.line] if heading else []
             for term in item["terms"]:
                 line = next((i for i,s in enumerate(lines) if term in s), None)
                 if line is not None and line not in focus:
@@ -121,17 +151,26 @@ def read(req):
         if not terms: raise ValueError("provide at least one keyword")
         if len(terms)>12: raise ValueError("maximum twelve keywords")
         candidates = []
-        for i, text in enumerate(index(file)):
+        texts, nav = catalog(file)
+        wants_toc = any(t in ("目录", "索引", "contents", "tableofcontents", "index") for t in terms)
+        for i, text in enumerate(texts):
             present = [t for t in terms if t in text]
             if not present: continue
-            score = (len(present), sum(min(8,text.count(t)) for t in present))
+            score = (wants_toc or i+1 not in nav.contents, len(present),
+                     nav.match(i+1, present) is not None, sum(min(8,text.count(t)) for t in present))
             candidates.append((score, i, present))
-        candidates.sort(key=lambda x: (-x[0][0],-x[0][1],x[1]))
+        candidates.sort(key=lambda x: x[0], reverse=True)
         hits = []
         for _, i, matched in candidates[:10]:
             raw = doc[i].get_text("text",sort=True)
+            heading = nav.match(i+1, matched)
             blocks = [x.strip() for x in raw.splitlines() if any(t in normal(x) for t in matched)]
-            hits.append({"page":i+1,"matched":matched,"excerpt":" / ".join(blocks[:5])[:480]})
+            hit = {"page":i+1,"matched":matched,"excerpt":" / ".join(blocks[:5])[:480]}
+            if heading:
+                hit["heading"] = heading.title
+            elif i+1 in nav.contents:
+                hit["role"] = "contents"
+            hits.append(hit)
         return {"pages":len(doc),"hits":hits,"matchCount":len(candidates)}
     page=int(req.get("page",1))
     if not 1<=page<=len(doc): raise ValueError("physical page outside document")

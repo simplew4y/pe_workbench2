@@ -79,7 +79,7 @@ def period_weight(query, text):
         return .5
     return 1
 
-def select_pages(query, pages, limit):
+def select_pages(query, pages, limit, nav=None):
     """Return a short, diverse queue. The caller must still read these pages."""
     limit = min(10, max(1, int(limit)))
     query = query[:600]
@@ -109,6 +109,13 @@ def select_pages(query, pages, limit):
             matches["cover"]=("首页",20.)
         if page==2 and len(pages)<=6 and re.search("交易|公告|原文|核验",query):
             matches["details"]=("事项明细",7.)
+        # A user naming the whole section should land on the actual heading.
+        # Bookmarks, page labels and cross-references alone are insufficient.
+        if nav:
+            for h in nav.headings.get(page, ()):
+                title = re.sub(r"^\d+[、.]", "", h.norm)
+                if len(title) >= 4 and (title in query or (len(query) >= 4 and query in title)):
+                    matches[("heading", title)] = (h.norm, 55.)
         if not matches and page not in explicit:
             continue
         weight = .48 if "目录" in text[:100] or text.count("....")>8 else 1
@@ -156,6 +163,8 @@ def select_pages(query, pages, limit):
             weight *= 1.8
             if "已报告" in text and "调整" in text:
                 matches["reconciliation"]=("已报告",12.)
+        if nav and page in nav.contents and not re.search(r"目录|索引|contents|index", query):
+            weight *= .07
         candidates[page] = (matches,weight)
     seen = Counter()
     selected = []
